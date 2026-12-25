@@ -1,0 +1,6 @@
+ALTER SESSION SET CURRENT_SCHEMA=FIA;
+
+BEGIN
+  dbms_scheduler.drop_job(job_name => 'SCHED_LOAD_INB_SHIPMENTS_CM');
+END;
+/

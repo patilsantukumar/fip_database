@@ -1,0 +1,17 @@
+create or replace TYPE       "INVOICE_REC_OB"                                          AS OBJECT
+(     inv_id               INTEGER,
+      invoice_no           VARCHAR2 (20 Byte),
+      carrier_id           INTEGER,
+      incoterm_id          INTEGER,
+      shiptype_id          INTEGER,
+      ship_mode_id         INTEGER,
+      final_dest_ctry_id   INTEGER,
+      origin_ctry_id       INTEGER,
+      dest_port_id         INTEGER,
+      origin_port_id       INTEGER,
+      factory_id           INTEGER,
+      shipment_date        DATE,
+      error_status         VARCHAR2(3),
+      status               NUMBER,
+      active_status        VARCHAR2(3)
+);

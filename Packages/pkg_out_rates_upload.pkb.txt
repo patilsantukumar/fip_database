@@ -1,0 +1,3336 @@
+create or replace PACKAGE BODY pkg_out_rates_upload
+IS
+
+PROCEDURE sp_master_data
+IS
+BEGIN
+
+	--Channel
+	FOR channel IN (SELECT UPPER(TRIM(channel_name)) channel_name,channel_id FROM t_channel WHERE active_status='Y')
+	LOOP
+		gv_nt_channel(channel.channel_name):=channel.channel_id;
+	END LOOP;
+
+	--Warehouse
+	FOR warehouse IN (SELECT warehouse_id,UPPER(TRIM(warehouse_code)) warehouse_code FROM t_warehouse)
+	LOOP
+		gv_nt_warehouse(warehouse.warehouse_code):=warehouse.warehouse_id;
+	END LOOP;
+
+	--Country
+	FOR country IN (SELECT UPPER(TRIM(country_code)) country_code,country_id FROM t_country)
+	LOOP
+		gv_nt_country(country.country_code):=country.country_id;
+	END LOOP;
+
+	--Currency
+	FOR currency IN (SELECT UPPER(TRIM(currency)) currency,currency_id FROM t_currency)
+	LOOP
+		gv_nt_currency(currency.currency):=currency.currency_id;
+	END LOOP;
+
+	--Carrier
+	FOR carrier IN (SELECT UPPER(TRIM(carrier_name)) carrier_name,carrier_id FROM t_carrier WHERE inb_outb_id=0)
+	LOOP
+		gv_nt_carrier(carrier.carrier_name):=carrier.carrier_id;
+	END LOOP;
+
+	FOR carrier1 IN (SELECT UPPER(TRIM(carrier_name_in_rates)) carrier_name_in_ratess,UPPER(TRIM(fip_carrier_name)) fip_carrier_names
+	FROM  t_out_carrier_name_mapping)
+	LOOP
+		gv_nt_carrier_names(carrier1.carrier_name_in_ratess):=carrier1.fip_carrier_names;
+	END LOOP;
+
+	--Service Type:
+	FOR service IN (SELECT carrier_id,warehouse_id,shiptype_id,service_name,service_id 	FROM t_service WHERE active_status='Y')
+	LOOP
+		gv_nt_service_id(service.carrier_id||'#'||service.warehouse_id||'#'||service.shiptype_id||'#'||UPPER(TRIM(service.service_name))):=service.service_id;
+	END LOOP;
+
+
+EXCEPTION
+	WHEN OTHERS THEN
+		NULL;
+END sp_master_data;
+
+
+PROCEDURE sp_out_rate_pallet
+(
+	pi_batch_id						IN VARCHAR2,
+	pi_file_name					IN VARCHAR2
+)
+IS
+	lv_error_message 	VARCHAR2(1000);
+	lv_channel_id		NUMBER;
+	lv_origin_country	NUMBER;
+	lv_warehouse_id		NUMBER;
+	lv_dest_country		NUMBER;
+	lv_currency			NUMBER;
+	lv_carrier_id		NUMBER;
+	lv_count			NUMBER;
+	lv_service_id		NUMBER;
+	lv_rate_seq			NUMBER;
+	lv_service_name		VARCHAR2(100);
+	lv_error_exists		NUMBER:=0;
+BEGIN
+
+	FOR pallet IN (SELECT * FROM t_out_rate_pallet_stg WHERE batch_id = pi_batch_id AND status = gv_inprocess_status)
+	LOOP
+		lv_error_message 	:=NULL;
+		lv_channel_id		:=NULL;
+		lv_origin_country	:=NULL;
+		lv_warehouse_id		:=NULL;
+		lv_dest_country		:=NULL;
+		lv_currency			:=NULL;
+		lv_carrier_id		:=NULL;
+		lv_service_id		:=NULL;
+
+		BEGIN
+			--Channel id
+			IF pallet.channel IS NOT NULL THEN
+				BEGIN
+					lv_channel_id:=gv_nt_channel(UPPER(TRIM(pallet.channel)));
+				EXCEPTION
+					WHEN OTHERS THEN
+						lv_error_message:='Channel doesnt exist in DB /';
+				END;
+			ELSE
+					lv_error_message:='Channel should not empty /';
+			END IF;
+
+			--Supplier --Means Carrier
+			IF pallet.supplier IS NOT NULL THEN
+				BEGIN
+					--First check in mapping table if not exists then check in carrier table
+					lv_carrier_id:=gv_nt_carrier(gv_nt_carrier_names(UPPER(TRIM(pallet.supplier))));
+				EXCEPTION
+					WHEN OTHERS THEN
+						BEGIN
+							lv_carrier_id:=gv_nt_carrier(UPPER(TRIM(pallet.supplier)));
+						EXCEPTION
+							WHEN OTHERS THEN
+								lv_error_message:=lv_error_message||'Supplier doesnt exist in DB /';
+						END;
+				END;
+			ELSE
+					lv_error_message:=lv_error_message||'Supplier should not empty /';
+			END IF;
+			--origin country
+			IF pallet.origin_country IS NOT NULL
+			THEN
+				BEGIN
+					lv_origin_country:=gv_nt_country(UPPER(TRIM(pallet.origin_country)));
+				EXCEPTION
+					WHEN OTHERS THEN
+						lv_error_message:=lv_error_message||'Origin Country doesnt exist in DB /';
+				END;
+			ELSE
+				lv_error_message:=lv_error_message||'Origin Country Should not empty /';
+			END IF;
+
+			--Destination country
+			IF pallet.dest_country IS NOT NULL THEN
+				BEGIN
+					lv_dest_country:=gv_nt_country(UPPER(TRIM(pallet.dest_country)));
+				EXCEPTION
+					WHEN OTHERS THEN
+						lv_error_message:=lv_error_message||'Destination Country doesnt exist in DB /';
+				END;
+			ELSE
+				lv_error_message:=lv_error_message||'Destination Country Should not empty /';
+			END IF;
+
+			--warehouse id
+			IF pallet.origin_dc IS NOT NULL THEN
+				BEGIN
+					lv_warehouse_id:=gv_nt_warehouse(UPPER(TRIM(pallet.origin_dc)));
+				EXCEPTION
+					WHEN OTHERS THEN
+						lv_error_message:=lv_error_message||'Warehouse doesnt exist in DB /';
+				END;
+			ELSE
+				lv_error_message:=lv_error_message||'Origin DC should not empty /';
+			END IF;
+
+			IF pallet.dest_zip IS NULL THEN
+				lv_error_message:=lv_error_message||'Dest zip should not empty /';
+			END IF;
+
+			--currency id
+			IF pallet.currency IS NOT NULL
+			THEN
+				BEGIN
+					lv_currency:=gv_nt_currency(UPPER(TRIM(pallet.currency)));
+				EXCEPTION
+					WHEN OTHERS THEN
+						lv_error_message:=lv_error_message||'Currency doesnt exist in DB /';
+				END;
+			ELSE
+				lv_error_message:=lv_error_message||'Currency should not empty /';
+			END IF;
+
+			--Service Type Mapping
+			BEGIN
+				EXECUTE IMMEDIATE 'SELECT fip_service_type FROM t_out_rates_services_mapping WHERE ship_type_id=:1 AND UPPER(TRIM(rates_service_type))=:2
+				AND carrier_id=:3 AND warehouse_id=:4'
+				INTO lv_service_name USING 2,UPPER(TRIM(pallet.service_type)),lv_carrier_id,lv_warehouse_id;
+			EXCEPTION
+				WHEN OTHERS THEN
+					lv_service_name:=UPPER(TRIM(pallet.service_type));
+			END;
+
+			dbms_output.put_line('lv_service_name:'||lv_service_name||' '||lv_carrier_id||','||lv_warehouse_id);
+
+			IF lv_service_name IS NOT NULL THEN
+				--Service id
+				BEGIN
+					--dbms_output.put_line('lv_service_name:'||lv_service_name||' lv_carrier_id'||lv_carrier_id||' lv_warehouse_id'||lv_warehouse_id||' ');
+					lv_service_id:=gv_nt_service_id(lv_carrier_id||'#'||lv_warehouse_id||'#'||2||'#'||UPPER(TRIM(lv_service_name)));
+				EXCEPTION
+					WHEN OTHERS THEN
+					    dbms_output.put_line('error:'||sqlerrm);
+						lv_error_message:=lv_error_message||'Service Name(Type) doesnt exist in DB /';
+				END;
+			ELSE
+				lv_error_message:=lv_error_message||'Service Name(Type) should not empty /';
+			END IF;
+
+			IF pallet.pallet_1  IS NULL OR pallet.pallet_10  IS NULL OR  pallet.pallet_11  IS NULL OR  pallet.pallet_12  IS NULL OR pallet.pallet_13  IS NULL OR
+				pallet.pallet_14  IS NULL OR pallet.pallet_15  IS NULL OR pallet.pallet_16  IS NULL OR pallet.pallet_17  IS NULL OR pallet.pallet_18  IS NULL OR
+				pallet.pallet_19  IS NULL OR pallet.pallet_2  IS NULL OR pallet.pallet_20  IS NULL OR pallet.pallet_21  IS NULL OR pallet.pallet_22  IS NULL OR
+				pallet.pallet_23  IS NULL OR pallet.pallet_24  IS NULL OR pallet.pallet_25  IS NULL OR pallet.pallet_26  IS NULL OR pallet.pallet_27  IS NULL OR
+				pallet.pallet_28  IS NULL OR pallet.pallet_29  IS NULL OR pallet.pallet_3  IS NULL OR pallet.pallet_30  IS NULL OR pallet.pallet_4  IS NULL OR
+				pallet.pallet_5  IS NULL OR pallet.pallet_6  IS NULL OR pallet.pallet_7  IS NULL OR pallet.pallet_8  IS NULL OR pallet.pallet_9  IS NULL
+			THEN
+				lv_error_message:=lv_error_message||'/'||' Pallet (1-30) values should not empty';
+			END IF;
+
+			IF pallet.valid_from IS NULL OR pallet.valid_to IS NULL THEN
+				lv_error_message:=lv_error_message||'/'||' Valid From or To Should not empty';
+			END IF;
+
+			IF pallet.valid_from > pallet.valid_to THEN
+				lv_error_message:=lv_error_message||'/'||' Valid From should not greater than Valid to date';
+			END IF;
+
+
+			UPDATE 	t_out_rate_pallet_stg
+			SET 	warehouse_id = lv_warehouse_id,
+					currency_id = lv_currency ,
+					origin_country_id = lv_origin_country,
+					dest_country_id = lv_dest_country ,
+					carrier_id = lv_carrier_id,
+					channel_id = lv_channel_id,
+					shiptype_id = 2,
+					service_type_id = lv_service_id,
+					status = CASE WHEN lv_error_message IS NOT NULL THEN gv_error_status ELSE status END,
+					error_message = lv_error_message
+			WHERE  id  = pallet.id AND batch_id = pallet.batch_id;
+			COMMIT;
+
+			IF lv_error_message IS NOT NULL THEN
+					lv_error_exists:=1;
+			END IF;
+
+		EXCEPTION
+			WHEN OTHERS THEN
+				lv_error_message:=SUBSTR(SQLERRM,1,500);
+				UPDATE 	t_out_rate_pallet_stg
+				SET 	status = gv_error_status,
+						error_message = lv_error_message
+				WHERE  id  = pallet.id AND batch_id = pallet.batch_id;
+				lv_error_exists:=1;
+				COMMIT;
+		END;
+
+	END LOOP;
+
+	--Duplicate Combination
+	EXECUTE IMMEDIATE 'UPDATE t_out_rate_pallet_stg SET status = '||gv_error_status||',error_message=error_message||''/Duplicate Rows exist''
+	WHERE rowid NOT IN (
+	SELECT max(rowid) FROM t_out_rate_pallet_stg WHERE batch_id=:2
+	GROUP BY '||gv_pallet_duplicate_record||') AND batch_id=:4' USING pi_batch_id,pi_batch_id;
+	COMMIT;
+
+	--Rates Insertion Eligibility Check:
+
+	EXECUTE IMMEDIATE 'SELECT COUNT(1) FROM t_out_rate_pallet_stg WHERE batch_id=:2 AND status=:3'INTO lv_count  USING pi_batch_id,gv_error_status;
+
+	--If there is no errors in previous Process
+	IF lv_count = 0 THEN
+		FOR pallet IN (SELECT * FROM t_out_rate_pallet_stg WHERE batch_id = pi_batch_id AND status = gv_inprocess_status)
+		LOOP
+			BEGIN
+				--Check Combination already exists or not
+				--If exists then inactive the existing rates
+				EXECUTE IMMEDIATE 'UPDATE t_rates rate SET active_status=''N'',
+						last_modified_by ='''||pallet.created_by||''',
+						modification_date = SYSDATE
+				WHERE 	active_status=:3
+						AND shiptype_id =:4
+						AND carrier_id =:5
+						AND service_id =:6
+						AND channel_id =:7
+						AND origin_country_id =:8
+						AND warehouse_id =:9
+						AND destination_country_id=:10
+						AND (
+							   (validity_start  BETWEEN :11 and :13)
+								OR
+								( validity_end  BETWEEN :14 and :15)
+								OR
+								( validity_start  BETWEEN :16 and :17)
+								OR
+								( validity_end  BETWEEN :18 and :19)
+							)
+						AND Postal_Codes=:20
+						RETURNING rates_id INTO :21
+						' USING 'Y',pallet.shiptype_id,pallet.carrier_id,pallet.service_type_id,
+						pallet.channel_id,pallet.origin_country_id,pallet.warehouse_id,pallet.dest_country_id,
+						pallet.valid_from, pallet.valid_to,pallet.valid_from, pallet.valid_to,pallet.valid_from, pallet.valid_to,
+						pallet.valid_from, pallet.valid_to,pallet.dest_zip
+						RETURNING BULK COLLECT INTO gv_nt_rates_id_val;
+
+				IF gv_nt_rates_id_val.COUNT>0 THEN
+					FORALL i IN gv_nt_rates_id_val.FIRST..gv_nt_rates_id_val.COUNT SAVE EXCEPTIONS
+					EXECUTE IMMEDIATE 'UPDATE t_rates_details s SET s.active_status=''N'' WHERE s.rates_id=:1 AND active_status=''Y''' USING gv_nt_rates_id_val(i);
+				END IF;
+
+
+				--Insert into Rates table
+				EXECUTE IMMEDIATE 'INSERT INTO t_rates(
+				rates_id,  shiptype_id, carrier_id, service_id, channel_id,  origin_country_id,
+				origin_warehouse_code, destination_country_id, zone_id, postal_codes, pallet_id,
+				validity_start, validity_end, currency_id, key_account,
+				creation_date, modification_date, last_modified_by, active_status, warehouse_id,key_surc_key_cit,key_surc_top_ind,origin_zip,allocation_per,
+				market_id,origin_city)
+				VALUES(:1,:2,:3,:4,:5,:6,:7,:8,:9,:10,:11,:12,:13,:14,:15,:16,:17,:18,:19,:20,:22,:23,:24,:25,99,:26) RETURNING rates_id INTO :21'
+				USING rates_seq.NEXTVAL,pallet.shiptype_id,pallet.carrier_id,pallet.service_type_id,
+						pallet.channel_id,pallet.origin_country_id,pallet.origin_dc, pallet.dest_country_id,'',pallet.dest_zip,'',
+						pallet.valid_from, pallet.valid_to,pallet.currency_id,'',SYSDATE,SYSDATE,pallet.created_by,'Y',pallet.warehouse_id,
+						pallet.key_surc_key_cit,pallet.key_surc_top_ind,pallet.origin_zip ,pallet.allocation,pallet.origin_city
+						RETURNING INTO lv_rate_seq;
+
+			--Insert into detail table
+				---Normal Cost type
+			EXECUTE IMMEDIATE 'INSERT INTO t_rates_details
+			(
+				rates_det_id,rates_id,shiptype_id,rate_unit,low_unit_val,high_unit_val,ship_rate,currency_id,creation_date,
+				modification_date,last_modified_by,active_status,cost_type_id
+			)
+				SELECT rates_det_seq.NEXTVAL,'||lv_rate_seq||',2,''perPallet'',low_unit,high_unit,unit_val,'||pallet.currency_id||',SYSDATE,SYSDATE,'''||pallet.created_by||''',''Y'',
+				'||gv_pallet_normal_1_30||' cost_type
+				FROM
+				(
+					SELECT 1 low_unit, 1 high_unit, pallet_1 unit_val FROM  t_out_rate_pallet_stg WHERE batch_id =:1 AND id=:2 AND pallet_1 IS NOT NULL
+					UNION
+					SELECT 2 low_unit, 2 high_unit, pallet_2 FROM  t_out_rate_pallet_stg WHERE batch_id =:3 AND id=:4 AND pallet_2 IS NOT NULL
+					UNION
+					SELECT 3 low_unit, 3 high_unit, pallet_3 FROM  t_out_rate_pallet_stg WHERE batch_id =:5 AND id=:6 AND pallet_3 IS NOT NULL
+					UNION
+					SELECT 4 low_unit, 4 high_unit, pallet_4 FROM  t_out_rate_pallet_stg WHERE batch_id =:7 AND id=:8 AND pallet_4 IS NOT NULL
+					UNION
+					SELECT 5 low_unit, 5 high_unit, pallet_5 FROM  t_out_rate_pallet_stg WHERE batch_id =:9 AND id=:10 AND pallet_5 IS NOT NULL
+					UNION
+					SELECT 6 low_unit, 6 high_unit, pallet_6 FROM  t_out_rate_pallet_stg WHERE batch_id =:11 AND id=:12 AND pallet_6 IS NOT NULL
+					UNION
+					SELECT 7 low_unit, 7 high_unit, pallet_7 FROM  t_out_rate_pallet_stg WHERE batch_id =:13 AND id=:14 AND pallet_7 IS NOT NULL
+					UNION
+					SELECT 8 low_unit, 8 high_unit, pallet_8 FROM  t_out_rate_pallet_stg WHERE batch_id = :15 AND id=:16 AND pallet_8 IS NOT NULL
+					UNION
+					SELECT 9 low_unit, 9 high_unit, pallet_9 FROM  t_out_rate_pallet_stg WHERE batch_id =:17 AND id=:18 AND pallet_9 IS NOT NULL
+					UNION
+					SELECT 10 low_unit, 10 high_unit, pallet_10 FROM  t_out_rate_pallet_stg WHERE batch_id =:19 AND id=:20 AND pallet_10 IS NOT NULL
+					UNION
+					SELECT 11 low_unit, 11 high_unit, pallet_11 FROM  t_out_rate_pallet_stg WHERE batch_id =:21 AND id=:22 AND pallet_11 IS NOT NULL
+				)
+				' USING pallet.batch_id,pallet.id, pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,
+				        pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,
+						pallet.batch_id,pallet.id;
+
+
+			EXECUTE IMMEDIATE 'INSERT INTO t_rates_details
+			(
+				rates_det_id,rates_id,shiptype_id,rate_unit,low_unit_val,high_unit_val,ship_rate,currency_id,creation_date,
+				modification_date,last_modified_by,active_status,cost_type_id
+			)
+				SELECT rates_det_seq.NEXTVAL,'||lv_rate_seq||',2,''perPallet'',low_unit,high_unit,unit_val,'||pallet.currency_id||',SYSDATE,SYSDATE,'''||pallet.created_by||''',''Y'',
+				'||gv_pallet_normal_1_30||' cost_type
+				FROM
+				(
+					SELECT 12 low_unit, 12 high_unit, pallet_12 unit_val FROM  t_out_rate_pallet_stg WHERE batch_id =:23 AND id=:24 AND pallet_12 IS NOT NULL
+					UNION
+					SELECT 13 low_unit, 13 high_unit, pallet_13 FROM  t_out_rate_pallet_stg WHERE batch_id =:25 AND id=:26 AND pallet_13 IS NOT NULL
+					UNION
+					SELECT 14 low_unit, 14 high_unit, pallet_14 FROM  t_out_rate_pallet_stg WHERE batch_id =:27 AND id=:28 AND pallet_14 IS NOT NULL
+					UNION
+					SELECT 15 low_unit, 15 high_unit, pallet_15 FROM  t_out_rate_pallet_stg WHERE batch_id =:29 AND id=:30 AND pallet_15 IS NOT NULL
+					UNION
+					SELECT 16 low_unit, 16 high_unit, pallet_16 FROM  t_out_rate_pallet_stg WHERE batch_id =:31 AND id=:32 AND pallet_16 IS NOT NULL
+					UNION
+					SELECT 17 low_unit, 17 high_unit, pallet_17 FROM  t_out_rate_pallet_stg WHERE batch_id =:33 AND id=:34 AND pallet_17 IS NOT NULL
+					UNION
+					SELECT 18 low_unit, 18 high_unit, pallet_18 FROM  t_out_rate_pallet_stg WHERE batch_id =:35 AND id=:36 AND pallet_18 IS NOT NULL
+					UNION
+					SELECT 19 low_unit, 19 high_unit, pallet_19 FROM  t_out_rate_pallet_stg WHERE batch_id =:37 AND id=:38 AND pallet_19 IS NOT NULL
+					UNION
+					SELECT 20 low_unit, 20 high_unit, pallet_20 FROM  t_out_rate_pallet_stg WHERE batch_id =:39 AND id=:40 AND pallet_20 IS NOT NULL
+					UNION
+					SELECT 21 low_unit, 21 high_unit, pallet_21 FROM  t_out_rate_pallet_stg WHERE batch_id =:41 AND id=:42 AND pallet_21 IS NOT NULL
+					UNION
+					SELECT 22 low_unit, 22 high_unit, pallet_22 FROM  t_out_rate_pallet_stg WHERE batch_id =:43 AND id=:44 AND pallet_22 IS NOT NULL
+				)
+				' USING pallet.batch_id,pallet.id, pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,
+				        pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,
+						pallet.batch_id,pallet.id;
+
+
+			EXECUTE IMMEDIATE 'INSERT INTO t_rates_details
+			(
+				rates_det_id,rates_id,shiptype_id,rate_unit,low_unit_val,high_unit_val,ship_rate,currency_id,creation_date,
+				modification_date,last_modified_by,active_status,cost_type_id
+			)
+				SELECT rates_det_seq.NEXTVAL,'||lv_rate_seq||',2,''perPallet'',low_unit,high_unit,unit_val,'||pallet.currency_id||',SYSDATE,SYSDATE,'''||pallet.created_by||''',''Y'',
+				'||gv_pallet_normal_1_30||' cost_type
+				FROM
+				(
+					SELECT 23 low_unit, 23 high_unit, pallet_23 unit_val FROM  t_out_rate_pallet_stg WHERE batch_id =:23 AND id=:24 AND pallet_23 IS NOT NULL
+					UNION
+					SELECT 24 low_unit, 24 high_unit, pallet_24 FROM  t_out_rate_pallet_stg WHERE batch_id =:25 AND id=:26 AND pallet_24 IS NOT NULL
+					UNION
+					SELECT 25 low_unit, 25 high_unit, pallet_25 FROM  t_out_rate_pallet_stg WHERE batch_id =:27 AND id=:28 AND pallet_25 IS NOT NULL
+					UNION
+					SELECT 26 low_unit, 26 high_unit, pallet_26 FROM  t_out_rate_pallet_stg WHERE batch_id =:29 AND id=:30 AND pallet_26 IS NOT NULL
+					UNION
+					SELECT 27 low_unit, 27 high_unit, pallet_27 FROM  t_out_rate_pallet_stg WHERE batch_id =:31 AND id=:32 AND pallet_27 IS NOT NULL
+					UNION
+					SELECT 28 low_unit, 28 high_unit, pallet_28 FROM  t_out_rate_pallet_stg WHERE batch_id =:33 AND id=:34 AND pallet_28 IS NOT NULL
+					UNION
+					SELECT 29 low_unit, 29 high_unit, pallet_29 FROM  t_out_rate_pallet_stg WHERE batch_id =:35 AND id=:36 AND pallet_29 IS NOT NULL
+					UNION
+					SELECT 30 low_unit, 30 high_unit, pallet_30 FROM  t_out_rate_pallet_stg WHERE batch_id =:37 AND id=:38 AND pallet_30 IS NOT NULL
+				)
+				' USING pallet.batch_id,pallet.id, pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,
+				        pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,pallet.batch_id,pallet.id;
+
+			--Return Cost types
+			EXECUTE IMMEDIATE 'INSERT INTO t_rates_details
+			(
+				rates_det_id,rates_id,shiptype_id,rate_unit,low_unit_val,high_unit_val,ship_rate,currency_id,creation_date,
+				modification_date,last_modified_by,active_status,cost_type_id
+			)
+				SELECT rates_det_seq.NEXTVAL,'||lv_rate_seq||',2,''perPallet'',low_unit,high_unit,unit_val,'||pallet.currency_id||',SYSDATE,SYSDATE,'''||pallet.created_by||''',''Y'',
+				'||gv_pallet_return_1_30||' cost_type
+				FROM
+				(
+					SELECT 1 low_unit, 1 high_unit, pallet_1*retur_factory_pallet unit_val FROM  t_out_rate_pallet_stg WHERE batch_id =:1 AND id=:2 AND pallet_1 IS NOT NULL AND retur_factory_pallet IS NOT NULL
+					UNION
+					SELECT 2 low_unit, 2 high_unit, pallet_2*retur_factory_pallet FROM  t_out_rate_pallet_stg WHERE batch_id =:3 AND id=:4 AND pallet_2 IS NOT NULL	 AND retur_factory_pallet IS NOT NULL
+					UNION
+					SELECT 3 low_unit, 3 high_unit, pallet_3*retur_factory_pallet FROM  t_out_rate_pallet_stg WHERE batch_id =:5 AND id=:6 AND pallet_3 IS NOT NULL	AND retur_factory_pallet IS NOT NULL
+					UNION
+					SELECT 4 low_unit, 4 high_unit, pallet_4*retur_factory_pallet FROM  t_out_rate_pallet_stg WHERE batch_id =:7 AND id=:8 AND pallet_4 IS NOT NULL AND retur_factory_pallet IS NOT NULL
+					UNION
+					SELECT 5 low_unit, 5 high_unit, pallet_5*retur_factory_pallet FROM  t_out_rate_pallet_stg WHERE batch_id =:9 AND id=:10 AND pallet_5 IS NOT NULL AND retur_factory_pallet IS NOT NULL
+					UNION
+					SELECT 6 low_unit, 6 high_unit, pallet_6*retur_factory_pallet FROM  t_out_rate_pallet_stg WHERE batch_id =:11 AND id=:12 AND pallet_6 IS NOT NULL AND retur_factory_pallet IS NOT NULL
+					UNION
+					SELECT 7 low_unit, 7 high_unit, pallet_7*retur_factory_pallet FROM  t_out_rate_pallet_stg WHERE batch_id =:13 AND id=:14 AND pallet_7 IS NOT NULL AND retur_factory_pallet IS NOT NULL
+					UNION
+					SELECT 8 low_unit, 8 high_unit, pallet_8*retur_factory_pallet FROM  t_out_rate_pallet_stg WHERE batch_id = :15 AND id=:16 AND pallet_8 IS NOT NULL	AND retur_factory_pallet IS NOT NULL
+					UNION
+					SELECT 9 low_unit, 9 high_unit, pallet_9*retur_factory_pallet FROM  t_out_rate_pallet_stg WHERE batch_id =:17 AND id=:18 AND pallet_9 IS NOT NULL AND retur_factory_pallet IS NOT NULL
+					UNION
+					SELECT 10 low_unit, 10 high_unit, pallet_10*retur_factory_pallet FROM  t_out_rate_pallet_stg WHERE batch_id =:19 AND id=:20 AND pallet_10 IS NOT NULL AND retur_factory_pallet IS NOT NULL
+					UNION
+					SELECT 11 low_unit, 11 high_unit, pallet_11 FROM  t_out_rate_pallet_stg WHERE batch_id =:21 AND id=:22 AND pallet_11 IS NOT NULL
+				)
+				' USING pallet.batch_id,pallet.id, pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,
+				        pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,
+						pallet.batch_id,pallet.id;
+
+
+			EXECUTE IMMEDIATE 'INSERT INTO t_rates_details
+			(
+				rates_det_id,rates_id,shiptype_id,rate_unit,low_unit_val,high_unit_val,ship_rate,currency_id,creation_date,
+				modification_date,last_modified_by,active_status,cost_type_id
+			)
+				SELECT rates_det_seq.NEXTVAL,'||lv_rate_seq||',2,''perPallet'',low_unit,high_unit,unit_val,'||pallet.currency_id||',SYSDATE,SYSDATE,'''||pallet.created_by||''',''Y'',
+				'||gv_pallet_return_1_30||' cost_type
+				FROM
+				(
+					SELECT 12 low_unit, 12 high_unit, pallet_12*retur_factory_pallet unit_val FROM  t_out_rate_pallet_stg WHERE batch_id =:23 AND id=:24 AND pallet_12 IS NOT NULL AND retur_factory_pallet IS NOT NULL
+					UNION
+					SELECT 13 low_unit, 13 high_unit, pallet_13*retur_factory_pallet FROM  t_out_rate_pallet_stg WHERE batch_id =:25 AND id=:26 AND pallet_13 IS NOT NULL AND retur_factory_pallet IS NOT NULL
+					UNION
+					SELECT 14 low_unit, 14 high_unit, pallet_14*retur_factory_pallet FROM  t_out_rate_pallet_stg WHERE batch_id =:27 AND id=:28 AND pallet_14 IS NOT NULL AND retur_factory_pallet IS NOT NULL
+					UNION
+					SELECT 15 low_unit, 15 high_unit, pallet_15*retur_factory_pallet FROM  t_out_rate_pallet_stg WHERE batch_id =:29 AND id=:30 AND pallet_15 IS NOT NULL AND retur_factory_pallet IS NOT NULL
+					UNION
+					SELECT 16 low_unit, 16 high_unit, pallet_16*retur_factory_pallet FROM  t_out_rate_pallet_stg WHERE batch_id =:31 AND id=:32 AND pallet_16 IS NOT NULL AND retur_factory_pallet IS NOT NULL
+					UNION
+					SELECT 17 low_unit, 17 high_unit, pallet_17*retur_factory_pallet FROM  t_out_rate_pallet_stg WHERE batch_id =:33 AND id=:34 AND pallet_17 IS NOT NULL AND retur_factory_pallet IS NOT NULL
+					UNION
+					SELECT 18 low_unit, 18 high_unit, pallet_18*retur_factory_pallet FROM  t_out_rate_pallet_stg WHERE batch_id =:35 AND id=:36 AND pallet_18 IS NOT NULL AND retur_factory_pallet IS NOT NULL
+					UNION
+					SELECT 19 low_unit, 19 high_unit, pallet_19*retur_factory_pallet FROM  t_out_rate_pallet_stg WHERE batch_id =:37 AND id=:38 AND pallet_19 IS NOT NULL AND retur_factory_pallet IS NOT NULL
+					UNION
+					SELECT 20 low_unit, 20 high_unit, pallet_20*retur_factory_pallet FROM  t_out_rate_pallet_stg WHERE batch_id =:39 AND id=:40 AND pallet_20 IS NOT NULL AND retur_factory_pallet IS NOT NULL
+					UNION
+					SELECT 21 low_unit, 21 high_unit, pallet_21*retur_factory_pallet FROM  t_out_rate_pallet_stg WHERE batch_id =:41 AND id=:42 AND pallet_21 IS NOT NULL AND retur_factory_pallet IS NOT NULL
+					UNION
+					SELECT 22 low_unit, 22 high_unit, pallet_22*retur_factory_pallet FROM  t_out_rate_pallet_stg WHERE batch_id =:43 AND id=:44 AND pallet_22 IS NOT NULL AND retur_factory_pallet IS NOT NULL
+				)
+				' USING pallet.batch_id,pallet.id, pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,
+				        pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,
+						pallet.batch_id,pallet.id;
+
+
+			EXECUTE IMMEDIATE 'INSERT INTO t_rates_details
+			(
+				rates_det_id,rates_id,shiptype_id,rate_unit,low_unit_val,high_unit_val,ship_rate,currency_id,creation_date,
+				modification_date,last_modified_by,active_status,cost_type_id
+			)
+				SELECT rates_det_seq.NEXTVAL,'||lv_rate_seq||',2,''perPallet'',low_unit,high_unit,unit_val,'||pallet.currency_id||',SYSDATE,SYSDATE,'''||pallet.created_by||''',''Y'',
+				'||gv_pallet_return_1_30||' cost_type
+				FROM
+				(
+					SELECT 23 low_unit, 23 high_unit, pallet_23*retur_factory_pallet unit_val FROM  t_out_rate_pallet_stg WHERE batch_id =:23 AND id=:24 AND pallet_23 IS NOT NULL AND retur_factory_pallet IS NOT NULL
+					UNION
+					SELECT 24 low_unit, 24 high_unit, pallet_24*retur_factory_pallet FROM  t_out_rate_pallet_stg WHERE batch_id =:25 AND id=:26 AND pallet_24 IS NOT NULL AND retur_factory_pallet IS NOT NULL
+					UNION
+					SELECT 25 low_unit, 25 high_unit, pallet_25*retur_factory_pallet FROM  t_out_rate_pallet_stg WHERE batch_id =:27 AND id=:28 AND pallet_25 IS NOT NULL AND retur_factory_pallet IS NOT NULL
+					UNION
+					SELECT 26 low_unit, 26 high_unit, pallet_26*retur_factory_pallet FROM  t_out_rate_pallet_stg WHERE batch_id =:29 AND id=:30 AND pallet_26 IS NOT NULL AND retur_factory_pallet IS NOT NULL
+					UNION
+					SELECT 27 low_unit, 27 high_unit, pallet_27*retur_factory_pallet FROM  t_out_rate_pallet_stg WHERE batch_id =:31 AND id=:32 AND pallet_27 IS NOT NULL AND retur_factory_pallet IS NOT NULL
+					UNION
+					SELECT 28 low_unit, 28 high_unit, pallet_28*retur_factory_pallet FROM  t_out_rate_pallet_stg WHERE batch_id =:33 AND id=:34 AND pallet_28 IS NOT NULL AND retur_factory_pallet IS NOT NULL
+					UNION
+					SELECT 29 low_unit, 29 high_unit, pallet_29*retur_factory_pallet FROM  t_out_rate_pallet_stg WHERE batch_id =:35 AND id=:36 AND pallet_29 IS NOT NULL AND retur_factory_pallet IS NOT NULL
+					UNION
+					SELECT 30 low_unit, 30 high_unit, pallet_30*retur_factory_pallet FROM  t_out_rate_pallet_stg WHERE batch_id =:37 AND id=:38 AND pallet_30 IS NOT NULL AND retur_factory_pallet IS NOT NULL
+				)
+				' USING pallet.batch_id,pallet.id, pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,
+				        pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,pallet.batch_id,pallet.id;
+
+			--cost type based
+			EXECUTE IMMEDIATE 'INSERT INTO t_rates_details
+			(
+				rates_det_id,rates_id,shiptype_id,rate_unit,low_unit_val,high_unit_val,ship_rate,currency_id,creation_date,
+				modification_date,last_modified_by,active_status,cost_type_id
+			)
+				SELECT rates_det_seq.NEXTVAL,'||lv_rate_seq||',2,unit_type,low_unit,high_unit,unit_val,'||pallet.currency_id||',SYSDATE,SYSDATE,'''||pallet.created_by||''',''Y'',
+				cost_type
+				FROM
+				(
+					SELECT 0 low_unit, 0 high_unit, rate_per_rate_FTL unit_val,'||gv_pallet_ftl_rate||' cost_type,''perFTL'' unit_type  FROM  t_out_rate_pallet_stg WHERE batch_id =:23 AND id=:24 AND rate_per_rate_FTL IS NOT NULL
+					UNION
+					SELECT 6 low_unit, 8 high_unit, dscn_surc_time_0600_0800,'||gv_pallet_dsc_0600_0800||',''perShipment'' FROM  t_out_rate_pallet_stg WHERE batch_id =:25 AND id=:26 AND dscn_surc_time_0600_0800 IS NOT NULL
+					UNION
+					SELECT 8 low_unit, 9.3 high_unit, dscn_surc_time_0800_0930,'||gv_pallet_dsc_0800_0930||',''perShipment'' FROM  t_out_rate_pallet_stg WHERE batch_id =:27 AND id=:28 AND dscn_surc_time_0800_0930 IS NOT NULL
+					UNION
+					SELECT 8.01 low_unit, 10 high_unit, dscn_surc_time_0801_1000,'||gv_pallet_dsc_0801_1000||',''perShipment'' FROM  t_out_rate_pallet_stg WHERE batch_id =:29 AND id=:30 AND dscn_surc_time_0801_1000 IS NOT NULL
+					UNION
+					SELECT 10.01 low_unit, 12 high_unit, dscn_surc_time_1001_1200,'||gv_pallet_dsc_1001_1200||',''perShipment'' FROM  t_out_rate_pallet_stg WHERE batch_id =:31 AND id=:32 AND dscn_surc_time_1001_1200 IS NOT NULL
+					UNION
+					SELECT 18.01 low_unit, 20 high_unit, dscn_surc_time_1801_2000,'||gv_pallet_dsc_1801_2000||',''perShipment'' FROM  t_out_rate_pallet_stg WHERE batch_id =:33 AND id=:34 AND dscn_surc_time_1801_2000 IS NOT NULL
+					UNION
+					SELECT 20.01 low_unit, 22 high_unit, dscn_surc_time_2001_2200,'||gv_pallet_dsc_2001_2200||',''perShipment'' FROM  t_out_rate_pallet_stg WHERE batch_id =:35 AND id=:36 AND dscn_surc_time_2001_2200 IS NOT NULL
+					UNION
+					SELECT 22.01 low_unit, 6 high_unit, dscn_surc_time_2201_0600,'||gv_pallet_dsc_2201_0600||',''perShipment'' FROM  t_out_rate_pallet_stg WHERE batch_id =:37 AND id=:38 AND dscn_surc_time_2201_0600 IS NOT NULL
+					UNION
+					SELECT 0 low_unit, 0 high_unit, dscn_surc_same_del,'||gv_pallet_dsc_same_day||',''perShipment'' FROM  t_out_rate_pallet_stg WHERE batch_id =:39 AND id=:40 AND dscn_surc_same_del IS NOT NULL
+					UNION
+					SELECT 0 low_unit, 0 high_unit, dscn_surc_saturday_del,'||gv_pallet_dsc_saturday_del||',''perShipment'' FROM  t_out_rate_pallet_stg WHERE batch_id =:41 AND id=:42 AND dscn_surc_saturday_del IS NOT NULL
+				)
+				' USING pallet.batch_id,pallet.id, pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,
+				        pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,pallet.batch_id,pallet.id;
+
+
+			EXECUTE IMMEDIATE 'INSERT INTO t_rates_details
+			(
+				rates_det_id,rates_id,shiptype_id,rate_unit,low_unit_val,high_unit_val,ship_rate,currency_id,creation_date,
+				modification_date,last_modified_by,active_status,cost_type_id
+			)
+				SELECT rates_det_seq.NEXTVAL,'||lv_rate_seq||',2,unit_type,low_unit,high_unit,unit_val,'||pallet.currency_id||',SYSDATE,SYSDATE,'''||pallet.created_by||''',''Y'',
+				cost_type
+				FROM
+				(
+					SELECT 0 low_unit, 0 high_unit, dscn_surc_date_del unit_val,'||gv_pallet_dsc_date_specific||' cost_type,''perShipment'' unit_type  FROM  t_out_rate_pallet_stg WHERE batch_id =:23 AND id=:24 AND dscn_surc_date_del IS NOT NULL
+					UNION
+					SELECT 0 low_unit, 0 high_unit, dscn_surc_2nd_del,'||gv_pallet_dsc_2nd_del||',''perShipment'' FROM  t_out_rate_pallet_stg WHERE batch_id =:25 AND id=:26 AND dscn_surc_2nd_del IS NOT NULL
+					UNION
+					SELECT 10 low_unit, 9999 high_unit, dscn_surc_tail_lift_pal,'||gv_pallet_dsc_tail_lifi||',''perShipment'' FROM  t_out_rate_pallet_stg WHERE batch_id =:27 AND id=:28 AND dscn_surc_tail_lift_pal IS NOT NULL
+					UNION
+					SELECT 0 low_unit, 0 high_unit, dscn_surc_storage,'||gv_pallet_dsc_storage_day||',''perPalletperDay'' FROM  t_out_rate_pallet_stg WHERE batch_id =:29 AND id=:30 AND dscn_surc_storage IS NOT NULL
+					UNION
+					SELECT 0 low_unit, 0 high_unit, dscn_surc_freight_Can,'||gv_pallet_dsc_freight_cal||',''perShipment'' FROM  t_out_rate_pallet_stg WHERE batch_id =:31 AND id=:32 AND dscn_surc_freight_Can IS NOT NULL
+					UNION
+					SELECT 0 low_unit, 0 high_unit, dscn_surc_co2_del,'||gv_pallet_dsc_co2_neu_del||',''perShipment'' FROM  t_out_rate_pallet_stg WHERE batch_id =:33 AND id=:34 AND dscn_surc_co2_del IS NOT NULL
+				)
+				' USING pallet.batch_id,pallet.id, pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,pallet.batch_id,pallet.id,
+				        pallet.batch_id,pallet.id;
+
+			--COMMIT;
+			EXCEPTION
+				WHEN OTHERS THEN
+					ROLLBACK;
+					dbms_output.put_line('Inside Exception:'||SQLERRM||'-'||DBMS_UTILITY.FORMAT_ERROR_BACKTRACE);
+					lv_error_message:=SUBSTR(DBMS_UTILITY.FORMAT_ERROR_BACKTRACE||'-'||SQLERRM,1,500);
+					UPDATE t_out_rate_pallet_stg SET status=gv_error_status,error_message=lv_error_message WHERE batch_id=pallet.batch_id AND id=pallet.id;
+					COMMIT;
+					lv_error_exists:=1;
+					EXIT;
+			END;
+		END LOOP;
+	ELSE
+		lv_error_exists:=1;
+	END IF;
+
+	IF 	lv_error_exists=1 THEN
+		UPDATE t_out_rate_pallet_stg SET status=gv_error_status
+		WHERE  batch_id=pi_batch_id;
+		COMMIT;
+	ELSE
+		UPDATE t_out_rate_pallet_stg SET status=gv_process_completed
+		WHERE  batch_id=pi_batch_id;
+		COMMIT;
+	END IF;
+
+
+		gv_no_notifications:=nt_rates_notification_rec_val.COUNT+1;
+		nt_rates_notification_rec_val.EXTEND;
+
+		nt_rates_notification_rec_val(gv_no_notifications).batch_id  := pi_batch_id;
+		nt_rates_notification_rec_val(gv_no_notifications).ship_type := 'Pallet';
+		nt_rates_notification_rec_val(gv_no_notifications).file_name := pi_file_name;
+		nt_rates_notification_rec_val(gv_no_notifications).status    := CASE WHEN lv_error_exists=1 THEN 'Error' ELSE 'Success' END;
+		nt_rates_notification_rec_val(gv_no_notifications).problem_at:= 'Upload Process to Rates';
+
+EXCEPTION
+	WHEN OTHERS THEN
+		pkg_common_util.pr_error_log
+		(
+			p_event_id        => NULL,
+			p_error_type      => pkg_common_util.v_technical_error,
+			p_error_process   => pkg_common_util.v_inb_err_process_inld,
+			p_log_level       => pkg_common_util.v_error_5,
+			p_log_message     => 'Error at Pallet Rates Upload:'||SUBSTR(DBMS_UTILITY.FORMAT_ERROR_BACKTRACE||'-'||SQLERRM,1,500)||'-Batch id:'||pi_batch_id,--v_err_msg,
+			p_created_by      => v_interface_name
+		);
+
+		gv_no_notifications:=nt_rates_notification_rec_val.COUNT+1;
+		nt_rates_notification_rec_val.EXTEND;
+
+		nt_rates_notification_rec_val(gv_no_notifications).batch_id  := pi_batch_id;
+		nt_rates_notification_rec_val(gv_no_notifications).ship_type := 'Pallet';
+		nt_rates_notification_rec_val(gv_no_notifications).file_name := pi_file_name;
+		nt_rates_notification_rec_val(gv_no_notifications).status    := 'Exception';
+		nt_rates_notification_rec_val(gv_no_notifications).problem_at:= 'Upload Process to Rates';
+
+END sp_out_rate_pallet;
+
+
+
+PROCEDURE sp_out_rate_exp
+(
+	pi_batch_id						IN VARCHAR2,
+	pi_file_name					IN VARCHAR2
+)
+IS
+	lv_error_message 	VARCHAR2(1000);
+	lv_channel_id		NUMBER;
+	lv_origin_country	NUMBER;
+	lv_warehouse_id		NUMBER;
+	lv_dest_country		NUMBER;
+	lv_currency			NUMBER;
+	lv_carrier_id		NUMBER;
+	lv_count			NUMBER;
+	lv_service_id		NUMBER;
+	lv_rate_seq			NUMBER;
+	lv_service_name		VARCHAR2(100);
+	lv_error_exists		NUMBER:=0;
+BEGIN
+
+	FOR expp IN (SELECT * FROM t_out_rate_exp_stg WHERE batch_id = pi_batch_id AND status = gv_inprocess_status)
+	LOOP
+		lv_error_message 	:=NULL;
+		lv_channel_id		:=NULL;
+		lv_origin_country	:=NULL;
+		lv_warehouse_id		:=NULL;
+		lv_dest_country		:=NULL;
+		lv_currency			:=NULL;
+		lv_carrier_id		:=NULL;
+		lv_service_id		:=NULL;
+
+		BEGIN
+			--Channel id
+			IF expp.channel IS NOT NULL
+			THEN
+				BEGIN
+					lv_channel_id:=gv_nt_channel(UPPER(TRIM(expp.channel)));
+				EXCEPTION
+					WHEN OTHERS THEN
+						lv_error_message:='Channel doesnt exist in DB /';
+				END;
+			ELSE
+				lv_error_message:='Channel Should not empty /';
+			END IF;
+
+			--Supplier --Means Carrier
+			IF expp.supplier IS NOT NULL
+			THEN
+				BEGIN
+					--First check in mapping table if not exists then check in carrier table
+					lv_carrier_id:=gv_nt_carrier(gv_nt_carrier_names(UPPER(TRIM(expp.supplier))));
+				EXCEPTION
+					WHEN OTHERS THEN
+					BEGIN
+						lv_carrier_id:=gv_nt_carrier(UPPER(TRIM(expp.supplier)));
+					EXCEPTION
+						WHEN OTHERS THEN
+							lv_error_message:=lv_error_message||'Supplier doesnt exist in DB /';
+					END;
+				END;
+			ELSE
+				lv_error_message:=lv_error_message||'Supplier should not empty /';
+			END IF;
+
+			--origin country
+			IF expp.origin_country IS NOT NULL THEN
+				BEGIN
+					lv_origin_country:=gv_nt_country(UPPER(TRIM(expp.origin_country)));
+				EXCEPTION
+					WHEN OTHERS THEN
+						lv_error_message:=lv_error_message||'Origin Country doesnt exist in DB /';
+				END;
+			ELSE
+				lv_error_message:=lv_error_message||'Origin Country should not emtpy /';
+			END IF;
+
+			--Destination country
+			IF expp.to_country IS NOT NULL THEN
+				BEGIN
+					lv_dest_country:=gv_nt_country(UPPER(TRIM(expp.to_country)));
+				EXCEPTION
+					WHEN OTHERS THEN
+						lv_error_message:=lv_error_message||'Destination Country doesnt exist in DB /';
+				END;
+			ELSE
+				lv_error_message:=lv_error_message||'Destination Country should not empty /';
+			END IF;
+
+			--warehouse id
+			IF expp.origin_dc IS NOT NULL THEN
+				BEGIN
+					lv_warehouse_id:=gv_nt_warehouse(UPPER(TRIM(expp.origin_dc)));
+				EXCEPTION
+					WHEN OTHERS THEN
+						lv_error_message:=lv_error_message||'Warehouse doesnt exist in DB /';
+				END;
+			ELSE
+				lv_error_message:=lv_error_message||'Warehouse should not empty /';
+			END IF;
+
+			--currency id
+			IF expp.currency IS NOT NULL THEN
+				BEGIN
+					lv_currency:=gv_nt_currency(UPPER(TRIM(expp.currency)));
+				EXCEPTION
+					WHEN OTHERS THEN
+						lv_error_message:=lv_error_message||'Currency doesnt exist in DB /';
+				END;
+			ELSE
+				lv_error_message:=lv_error_message||'Currency should not emtpy /';
+			END IF;
+
+			--Service Type Mapping
+			--dbms_output.put_line('Before lv_warehouse_id:'||lv_warehouse_id||' '||expp.service_type||'----'||expp.supplier||' lv_carrier_id:'||lv_carrier_id);
+			BEGIN
+				EXECUTE IMMEDIATE 'SELECT fip_service_type FROM t_out_rates_services_mapping WHERE ship_type_id=:1 AND UPPER(TRIM(rates_service_type))=:2
+				 AND carrier_id=:3 AND warehouse_id=:4'
+				INTO lv_service_name USING 1,UPPER(TRIM(expp.service_type)),lv_carrier_id,lv_warehouse_id;
+			EXCEPTION
+				WHEN OTHERS THEN
+					--dbms_output.put_line('Errror:'||sqlerrm);
+					lv_service_name:=UPPER(TRIM(expp.service_type));
+			END;
+
+			--dbms_output.put_line('lv_service_name:'||lv_service_name||' '||expp.service_type||'----'||expp.supplier);
+
+			--Service id
+			IF lv_service_name IS NOT NULL THEN
+				BEGIN
+					lv_service_id:=gv_nt_service_id(lv_carrier_id||'#'||lv_warehouse_id||'#'||1||'#'||UPPER(TRIM(lv_service_name)));
+				EXCEPTION
+					WHEN OTHERS THEN
+						lv_error_message:=lv_error_message||'Service Name(Type) doesnt exist in DB /';
+				END;
+			ELSE
+				lv_error_message:=lv_error_message||'Service Name(Type) should not emtpy /';
+			END IF;
+
+			IF expp.dest_zip IS NULL THEN
+				lv_error_message:=lv_error_message||'Dest zip should not empty /';
+			END IF;
+
+			IF  expp.kg_0_5 IS NULL OR expp.kg_1 IS NULL OR expp.kg_1_5 IS NULL OR expp.kg_10 IS NULL OR expp.kg_11 IS NULL OR expp.kg_12 IS NULL OR
+				expp.kg_13 IS NULL OR expp.kg_14 IS NULL OR expp.kg_15 IS NULL OR expp.kg_16 IS NULL OR expp.kg_17 IS NULL OR expp.kg_18 IS NULL OR
+				expp.kg_19 IS NULL OR expp.kg_2 IS NULL OR expp.kg_2_5 IS NULL OR expp.kg_20 IS NULL OR expp.kg_21 IS NULL OR expp.kg_22 IS NULL OR
+				expp.kg_23 IS NULL OR expp.kg_24 IS NULL OR expp.kg_25 IS NULL OR expp.kg_26 IS NULL OR expp.kg_27 IS NULL OR expp.kg_28 IS NULL OR
+				expp.kg_29 IS NULL OR expp.kg_3 IS NULL OR expp.kg_3_5 IS NULL OR expp.kg_30 IS NULL OR expp.kg_31 IS NULL OR expp.kg_32 IS NULL OR
+				expp.kg_33 IS NULL OR expp.kg_34 IS NULL OR expp.kg_35 IS NULL OR expp.kg_36 IS NULL OR expp.kg_37 IS NULL OR expp.kg_38 IS NULL OR
+				expp.kg_39 IS NULL OR expp.kg_4 IS NULL OR expp.kg_4_5 IS NULL OR expp.kg_40 IS NULL OR expp.kg_45 IS NULL OR expp.kg_5 IS NULL OR
+				expp.kg_5_5 IS NULL OR expp.kg_50 IS NULL OR expp.kg_55 IS NULL OR expp.kg_6 IS NULL OR expp.kg_6_5 IS NULL OR expp.kg_60 IS NULL OR
+				expp.kg_65 IS NULL OR expp.kg_7 IS NULL OR expp.kg_7_5 IS NULL OR expp.kg_70 IS NULL OR expp.kg_8 IS NULL OR expp.kg_8_5 IS NULL OR
+				expp.kg_9 IS NULL OR expp.kg_9_5  IS NULL OR expp.pric_per_shipments_125kg IS NULL OR expp.pric_per_for_500kg IS NULL OR
+				expp.pric_per_shipments_70kg  IS NULL THEN
+				lv_error_message:=lv_error_message||'KG (0 -500KG) Should not empty /';
+			END IF;
+
+			IF expp.valid_from IS NULL OR expp.valid_to IS NULL THEN
+				lv_error_message:=lv_error_message||'/'||' Valid From or To Should not empty';
+			END IF;
+
+			IF expp.valid_from > expp.valid_to THEN
+				lv_error_message:=lv_error_message||'/'||' Valid From should not greater than Valid to date';
+			END IF;
+
+			UPDATE 	t_out_rate_exp_stg
+			SET 	warehouse_id = lv_warehouse_id,
+					currency_id = lv_currency ,
+					origin_country_id = lv_origin_country,
+					dest_country_id = lv_dest_country ,
+					carrier_id = lv_carrier_id,
+					channel_id = lv_channel_id,
+					shiptype_id = 1,
+					service_type_id = lv_service_id,
+					status = CASE WHEN lv_error_message IS NOT NULL THEN gv_error_status ELSE status END,
+					error_message = lv_error_message
+			WHERE  id  = expp.id AND batch_id = expp.batch_id;
+			COMMIT;
+
+			IF  lv_error_message IS NOT NULL THEN
+				lv_error_exists:=1;
+			END IF;
+
+		EXCEPTION
+			WHEN OTHERS THEN
+				lv_error_message:=SUBSTR(SQLERRM,1,500);
+				UPDATE 	t_out_rate_exp_stg
+				SET 	status = gv_error_status,
+						error_message = lv_error_message
+				WHERE  id  = expp.id AND batch_id = expp.batch_id	;
+				lv_error_exists:=1;
+				COMMIT;
+		END;
+
+	END LOOP;
+
+	--Duplicate Combination
+	EXECUTE IMMEDIATE 'UPDATE t_out_rate_exp_stg SET status = '||gv_error_status||',error_message=error_message||''/Duplicate Rows exist''
+	WHERE rowid NOT IN (
+	SELECT max(rowid) FROM t_out_rate_exp_stg WHERE batch_id=:2
+	GROUP BY '||gv_exp_duplicate_record||') AND batch_id=:4' USING pi_batch_id,pi_batch_id;
+	COMMIT;
+
+	--Rates Insertion Eligibility Check:
+
+	EXECUTE IMMEDIATE 'SELECT COUNT(1) FROM t_out_rate_exp_stg WHERE batch_id=:2 AND status=:3'INTO lv_count  USING pi_batch_id,gv_error_status;
+
+	--If there is no errors in previous Process
+	IF lv_count = 0 THEN
+		FOR expp IN (SELECT * FROM t_out_rate_exp_stg WHERE batch_id = pi_batch_id AND status = gv_inprocess_status)
+		LOOP
+			BEGIN
+				--Check Combination already exists or not
+				--If exists then inactive the existing rates
+				EXECUTE IMMEDIATE 'UPDATE t_rates rate SET active_status=''N'',
+						last_modified_by ='''||expp.created_by||''',
+						modification_date = SYSDATE
+				WHERE 	active_status=:3
+						AND shiptype_id =:4
+						AND carrier_id =:5
+						AND service_id =:6
+						AND channel_id =:7
+						AND origin_country_id =:8
+						AND warehouse_id =:9
+						AND destination_country_id=:10
+						AND (
+							   (validity_start  BETWEEN :11 and :13)
+								OR
+								( validity_end  BETWEEN :14 and :15)
+								OR
+								( validity_start  BETWEEN :16 and :17)
+								OR
+								( validity_end  BETWEEN :18 and :19)
+							)
+						AND Postal_Codes=:20
+						RETURNING rates_id INTO :21
+						' USING 'Y',expp.shiptype_id,expp.carrier_id,expp.service_type_id,
+						expp.channel_id,expp.origin_country_id,expp.warehouse_id,expp.dest_country_id,
+						expp.valid_from, expp.valid_to,expp.valid_from, expp.valid_to,expp.valid_from, expp.valid_to,
+						expp.valid_from, expp.valid_to,expp.dest_zip
+						RETURNING BULK COLLECT INTO gv_nt_rates_id_val;
+
+				IF gv_nt_rates_id_val.COUNT>0 THEN
+					FORALL i IN gv_nt_rates_id_val.FIRST..gv_nt_rates_id_val.COUNT SAVE EXCEPTIONS
+					EXECUTE IMMEDIATE 'UPDATE t_rates_details s SET s.active_status=''N'' WHERE s.rates_id=:1 AND active_status=''Y''' USING gv_nt_rates_id_val(i);
+				END IF;
+
+
+				--Insert into Rates table
+				EXECUTE IMMEDIATE 'INSERT INTO t_rates(
+				rates_id,  shiptype_id, carrier_id, service_id, channel_id,  origin_country_id,
+				origin_warehouse_code, destination_country_id, zone_id, postal_codes,
+				validity_start, validity_end, currency_id, key_account,
+				creation_date, modification_date, last_modified_by, active_status, warehouse_id,key_surc_key_cit,key_surc_top_ind,origin_zip,allocation_per,market_id,origin_city)
+				VALUES(:1,:2,:3,:4,:5,:6,:7,:8,:9,:10,:11,:12,:13,:14,:15,:16,:17,:18,:19,:20,:22,:23,:24,99,:25) RETURNING rates_id INTO :21'
+				USING rates_seq.NEXTVAL,expp.shiptype_id,expp.carrier_id,expp.service_type_id,
+						expp.channel_id,expp.origin_country_id,expp.origin_dc, expp.dest_country_id,'',expp.dest_zip,
+						expp.valid_from, expp.valid_to,expp.currency_id,'',SYSDATE,SYSDATE,expp.created_by,'Y',expp.warehouse_id,
+						expp.key_surc_key_cit,expp.key_surc_top_ind,expp.origin_zip,expp.allocation,expp.origin_city
+						RETURNING INTO lv_rate_seq;
+
+
+
+			--Insert into detail table
+			EXECUTE IMMEDIATE 'INSERT INTO t_rates_details
+			(
+				rates_det_id,rates_id,shiptype_id,rate_unit,low_unit_val,high_unit_val,ship_rate,currency_id,creation_date,
+				modification_date,last_modified_by,active_status,cost_type_id
+			)
+				SELECT rates_det_seq.NEXTVAL,'||lv_rate_seq||',1,''perKGrange'',low_unit,high_unit,unit_val,'||expp.currency_id||',SYSDATE,SYSDATE,'''||expp.created_by||''',''Y'',
+				'||gv_exp_per_kg_range||'
+				FROM
+				(
+					SELECT 0 low_unit, 0.5 high_unit, kg_0_5 unit_val FROM  t_out_rate_exp_stg WHERE batch_id =:1 AND id=:2 AND kg_0_5 IS NOT NULL
+					UNION
+					SELECT 0.5 low_unit, 1 high_unit, kg_1 FROM  t_out_rate_exp_stg WHERE batch_id =:3 AND id=:4 AND kg_1 IS NOT NULL
+					UNION
+					SELECT 1 low_unit, 1.5 high_unit, kg_1_5 FROM  t_out_rate_exp_stg WHERE batch_id =:5 AND id=:6 AND kg_1_5 IS NOT NULL
+					UNION
+					SELECT 1.5 low_unit, 2 high_unit, kg_2 FROM  t_out_rate_exp_stg WHERE batch_id =:7 AND id=:8 AND kg_2 IS NOT NULL
+					UNION
+					SELECT 2 low_unit, 2.5 high_unit, kg_2_5 FROM  t_out_rate_exp_stg WHERE batch_id =:9 AND id=:10 AND kg_2_5 IS NOT NULL
+					UNION
+					SELECT 2.5 low_unit, 3 high_unit, kg_3 FROM  t_out_rate_exp_stg WHERE batch_id =:11 AND id=:12 AND kg_3 IS NOT NULL
+					UNION
+					SELECT 3 low_unit, 3.5 high_unit, kg_3_5 FROM  t_out_rate_exp_stg WHERE batch_id =:13 AND id=:14 AND kg_3_5 IS NOT NULL
+					UNION
+					SELECT 3.5 low_unit, 4 high_unit, kg_4 FROM  t_out_rate_exp_stg WHERE batch_id = :15 AND id=:16 AND kg_4 IS NOT NULL
+					UNION
+					SELECT 4 low_unit, 4.5 high_unit, kg_4_5 FROM  t_out_rate_exp_stg WHERE batch_id =:17 AND id=:18 AND kg_4_5 IS NOT NULL
+					UNION
+					SELECT 4.5 low_unit, 5 high_unit, kg_5 FROM  t_out_rate_exp_stg WHERE batch_id =:19 AND id=:20 AND kg_5 IS NOT NULL
+					UNION
+					SELECT 5 low_unit, 5.5 high_unit, kg_5_5 FROM  t_out_rate_exp_stg WHERE batch_id =:21 AND id=:22 AND kg_5_5 IS NOT NULL
+				)
+				' USING expp.batch_id,expp.id, expp.batch_id,expp.id,expp.batch_id,expp.id,expp.batch_id,expp.id,expp.batch_id,expp.id,
+				        expp.batch_id,expp.id,expp.batch_id,expp.id,expp.batch_id,expp.id,expp.batch_id,expp.id,expp.batch_id,expp.id,
+						expp.batch_id,expp.id;
+
+
+			EXECUTE IMMEDIATE 'INSERT INTO t_rates_details
+			(
+				rates_det_id,rates_id,shiptype_id,rate_unit,low_unit_val,high_unit_val,ship_rate,currency_id,creation_date,
+				modification_date,last_modified_by,active_status,cost_type_id
+			)
+				SELECT rates_det_seq.NEXTVAL,'||lv_rate_seq||',1,''perKGrange'',low_unit,high_unit,unit_val,'||expp.currency_id||',SYSDATE,SYSDATE,'''||expp.created_by||''',''Y'',
+				'||gv_exp_per_kg_range||'
+				FROM
+				(
+					SELECT 5.5 low_unit, 6 high_unit, kg_6 unit_val FROM  t_out_rate_exp_stg WHERE batch_id =:23 AND id=:24 AND kg_6 IS NOT NULL
+					UNION
+					SELECT 6 low_unit, 6.5 high_unit, kg_6_5 FROM  t_out_rate_exp_stg WHERE batch_id =:25 AND id=:26 AND kg_6_5 IS NOT NULL
+					UNION
+					SELECT 6.5 low_unit, 7 high_unit, kg_7 FROM  t_out_rate_exp_stg WHERE batch_id =:27 AND id=:28 AND kg_7 IS NOT NULL
+					UNION
+					SELECT 7 low_unit, 7.5 high_unit, kg_7_5 FROM  t_out_rate_exp_stg WHERE batch_id =:29 AND id=:30 AND kg_7_5 IS NOT NULL
+					UNION
+					SELECT 7.5 low_unit, 8 high_unit, kg_8 FROM  t_out_rate_exp_stg WHERE batch_id =:31 AND id=:32 AND kg_8 IS NOT NULL
+					UNION
+					SELECT 8 low_unit, 8.5 high_unit, kg_8_5 FROM  t_out_rate_exp_stg WHERE batch_id =:33 AND id=:34 AND kg_8_5 IS NOT NULL
+					UNION
+					SELECT 8.5 low_unit, 9 high_unit, kg_9 FROM  t_out_rate_exp_stg WHERE batch_id =:35 AND id=:36 AND kg_9 IS NOT NULL
+					UNION
+					SELECT 9 low_unit, 9.5 high_unit, kg_9_5 FROM  t_out_rate_exp_stg WHERE batch_id =:37 AND id=:38 AND kg_9_5 IS NOT NULL
+					UNION
+					SELECT 9.5 low_unit, 10 high_unit, kg_10 FROM  t_out_rate_exp_stg WHERE batch_id =:39 AND id=:40 AND kg_10 IS NOT NULL
+					UNION
+					SELECT 10 low_unit, 11 high_unit, kg_11 FROM  t_out_rate_exp_stg WHERE batch_id =:41 AND id=:42 AND kg_11 IS NOT NULL
+					UNION
+					SELECT 11 low_unit, 12 high_unit, kg_12 FROM  t_out_rate_exp_stg WHERE batch_id =:43 AND id=:44 AND kg_12 IS NOT NULL
+				)
+				' USING expp.batch_id,expp.id, expp.batch_id,expp.id,expp.batch_id,expp.id,expp.batch_id,expp.id,expp.batch_id,expp.id,
+				        expp.batch_id,expp.id,expp.batch_id,expp.id,expp.batch_id,expp.id,expp.batch_id,expp.id,expp.batch_id,expp.id,
+						expp.batch_id,expp.id;
+
+
+			EXECUTE IMMEDIATE 'INSERT INTO t_rates_details
+			(
+				rates_det_id,rates_id,shiptype_id,rate_unit,low_unit_val,high_unit_val,ship_rate,currency_id,creation_date,
+				modification_date,last_modified_by,active_status,cost_type_id
+			)
+				SELECT rates_det_seq.NEXTVAL,'||lv_rate_seq||',1,''perKGrange'',low_unit,high_unit,unit_val,'||expp.currency_id||',SYSDATE,SYSDATE,'''||expp.created_by||''',''Y'',
+				'||gv_exp_per_kg_range||'
+				FROM
+				(
+					SELECT 12 low_unit, 13 high_unit, kg_13 unit_val FROM  t_out_rate_exp_stg WHERE batch_id =:23 AND id=:24 AND kg_13 IS NOT NULL
+					UNION
+					SELECT 13 low_unit, 14 high_unit, kg_14 FROM  t_out_rate_exp_stg WHERE batch_id =:25 AND id=:26 AND kg_14 IS NOT NULL
+					UNION
+					SELECT 14 low_unit, 15 high_unit, kg_15 FROM  t_out_rate_exp_stg WHERE batch_id =:27 AND id=:28 AND kg_15 IS NOT NULL
+					UNION
+					SELECT 15 low_unit, 16 high_unit, kg_16 FROM  t_out_rate_exp_stg WHERE batch_id =:29 AND id=:30 AND kg_16 IS NOT NULL
+					UNION
+					SELECT 16 low_unit, 17 high_unit, kg_17 FROM  t_out_rate_exp_stg WHERE batch_id =:31 AND id=:32 AND kg_17 IS NOT NULL
+					UNION
+					SELECT 17 low_unit, 18 high_unit, kg_18 FROM  t_out_rate_exp_stg WHERE batch_id =:33 AND id=:34 AND kg_18 IS NOT NULL
+					UNION
+					SELECT 18 low_unit, 19 high_unit, kg_19 FROM  t_out_rate_exp_stg WHERE batch_id =:35 AND id=:36 AND kg_19 IS NOT NULL
+					UNION
+					SELECT 19 low_unit, 20 high_unit, kg_20 FROM  t_out_rate_exp_stg WHERE batch_id =:37 AND id=:38 AND kg_20 IS NOT NULL
+					UNION
+					SELECT 20 low_unit, 21 high_unit, kg_21 FROM  t_out_rate_exp_stg WHERE batch_id =:39 AND id=:40 AND kg_21 IS NOT NULL
+					UNION
+					SELECT 21 low_unit, 22 high_unit, kg_22 FROM  t_out_rate_exp_stg WHERE batch_id =:41 AND id=:42 AND kg_22 IS NOT NULL
+				)
+				' USING expp.batch_id,expp.id, expp.batch_id,expp.id,expp.batch_id,expp.id,expp.batch_id,expp.id,expp.batch_id,expp.id,
+				        expp.batch_id,expp.id,expp.batch_id,expp.id,expp.batch_id,expp.id,expp.batch_id,expp.id,expp.batch_id,expp.id;
+
+
+			EXECUTE IMMEDIATE 'INSERT INTO t_rates_details
+			(
+				rates_det_id,rates_id,shiptype_id,rate_unit,low_unit_val,high_unit_val,ship_rate,currency_id,creation_date,
+				modification_date,last_modified_by,active_status,cost_type_id
+			)
+				SELECT rates_det_seq.NEXTVAL,'||lv_rate_seq||',1,''perKGrange'',low_unit,high_unit,unit_val,'||expp.currency_id||',SYSDATE,SYSDATE,'''||expp.created_by||''',''Y'',
+				'||gv_exp_per_kg_range||'
+				FROM
+				(
+					SELECT 22 low_unit, 23 high_unit, kg_23 unit_val FROM  t_out_rate_exp_stg WHERE batch_id =:23 AND id=:24 AND kg_23 IS NOT NULL
+					UNION
+					SELECT 23 low_unit, 24 high_unit, kg_24 FROM  t_out_rate_exp_stg WHERE batch_id =:25 AND id=:26 AND kg_24 IS NOT NULL
+					UNION
+					SELECT 24 low_unit, 25 high_unit, kg_25 FROM  t_out_rate_exp_stg WHERE batch_id =:27 AND id=:28 AND kg_25 IS NOT NULL
+					UNION
+					SELECT 25 low_unit, 26 high_unit, kg_26 FROM  t_out_rate_exp_stg WHERE batch_id =:29 AND id=:30 AND kg_26 IS NOT NULL
+					UNION
+					SELECT 26 low_unit, 27 high_unit, kg_27 FROM  t_out_rate_exp_stg WHERE batch_id =:31 AND id=:32 AND kg_27 IS NOT NULL
+					UNION
+					SELECT 27 low_unit, 28 high_unit, kg_28 FROM  t_out_rate_exp_stg WHERE batch_id =:33 AND id=:34 AND kg_28 IS NOT NULL
+					UNION
+					SELECT 28 low_unit, 29 high_unit, kg_29 FROM  t_out_rate_exp_stg WHERE batch_id =:35 AND id=:36 AND kg_29 IS NOT NULL
+					UNION
+					SELECT 29 low_unit, 30 high_unit, kg_30 FROM  t_out_rate_exp_stg WHERE batch_id =:37 AND id=:38 AND kg_30 IS NOT NULL
+					UNION
+					SELECT 30 low_unit, 31 high_unit, kg_31 FROM  t_out_rate_exp_stg WHERE batch_id =:39 AND id=:40 AND kg_31 IS NOT NULL
+					UNION
+					SELECT 31 low_unit, 32 high_unit, kg_32 FROM  t_out_rate_exp_stg WHERE batch_id =:41 AND id=:42 AND kg_32 IS NOT NULL
+				)
+				' USING expp.batch_id,expp.id, expp.batch_id,expp.id,expp.batch_id,expp.id,expp.batch_id,expp.id,expp.batch_id,expp.id,
+				        expp.batch_id,expp.id,expp.batch_id,expp.id,expp.batch_id,expp.id,expp.batch_id,expp.id,expp.batch_id,expp.id;
+
+			EXECUTE IMMEDIATE 'INSERT INTO t_rates_details
+			(
+				rates_det_id,rates_id,shiptype_id,rate_unit,low_unit_val,high_unit_val,ship_rate,currency_id,creation_date,
+				modification_date,last_modified_by,active_status,cost_type_id
+			)
+				SELECT rates_det_seq.NEXTVAL,'||lv_rate_seq||',1,''perKGrange'',low_unit,high_unit,unit_val,'||expp.currency_id||',SYSDATE,SYSDATE,'''||expp.created_by||''',''Y'',
+				'||gv_exp_per_kg_range||'
+				FROM
+				(
+					SELECT 32 low_unit, 33 high_unit, kg_33 unit_val FROM  t_out_rate_exp_stg WHERE batch_id =:1 AND id=:2 AND kg_33 IS NOT NULL
+				)
+				' USING expp.batch_id,expp.id;
+
+			EXECUTE IMMEDIATE 'INSERT INTO t_rates_details
+			(
+				rates_det_id,rates_id,shiptype_id,rate_unit,low_unit_val,high_unit_val,ship_rate,currency_id,creation_date,
+				modification_date,last_modified_by,active_status,cost_type_id
+			)
+				SELECT rates_det_seq.NEXTVAL,'||lv_rate_seq||',1,''perKGrange'',low_unit,high_unit,unit_val,'||expp.currency_id||',SYSDATE,SYSDATE,'''||expp.created_by||''',''Y'',
+				'||gv_exp_per_kg_range||'
+				FROM
+				(
+					SELECT 33 low_unit, 34 high_unit, kg_34 unit_val FROM  t_out_rate_exp_stg WHERE batch_id =:23 AND id=:24 AND kg_34 IS NOT NULL
+					UNION
+					SELECT 34 low_unit, 35 high_unit, kg_35 FROM  t_out_rate_exp_stg WHERE batch_id =:25 AND id=:26 AND kg_35 IS NOT NULL
+					UNION
+					SELECT 35 low_unit, 36 high_unit, kg_36 FROM  t_out_rate_exp_stg WHERE batch_id =:27 AND id=:28 AND kg_36 IS NOT NULL
+					UNION
+					SELECT 36 low_unit, 37 high_unit, kg_37 FROM  t_out_rate_exp_stg WHERE batch_id =:29 AND id=:30 AND kg_37 IS NOT NULL
+					UNION
+					SELECT 37 low_unit, 38 high_unit, kg_38 FROM  t_out_rate_exp_stg WHERE batch_id =:31 AND id=:32 AND kg_38 IS NOT NULL
+					UNION
+					SELECT 38 low_unit, 39 high_unit, kg_39 FROM  t_out_rate_exp_stg WHERE batch_id =:33 AND id=:34 AND kg_39 IS NOT NULL
+					UNION
+					SELECT 39 low_unit, 40 high_unit, kg_40 FROM  t_out_rate_exp_stg WHERE batch_id =:35 AND id=:36 AND kg_40 IS NOT NULL
+					UNION
+					SELECT 40 low_unit, 45 high_unit, kg_45 FROM  t_out_rate_exp_stg WHERE batch_id =:37 AND id=:38 AND kg_45 IS NOT NULL
+					UNION
+					SELECT 45 low_unit, 50 high_unit, kg_50 FROM  t_out_rate_exp_stg WHERE batch_id =:39 AND id=:40 AND kg_50 IS NOT NULL
+					UNION
+					SELECT 50 low_unit, 55 high_unit, kg_55 FROM  t_out_rate_exp_stg WHERE batch_id =:41 AND id=:42 AND kg_55 IS NOT NULL
+				)
+				' USING expp.batch_id,expp.id, expp.batch_id,expp.id,expp.batch_id,expp.id,expp.batch_id,expp.id,expp.batch_id,expp.id,
+				        expp.batch_id,expp.id,expp.batch_id,expp.id,expp.batch_id,expp.id,expp.batch_id,expp.id,expp.batch_id,expp.id;
+
+			EXECUTE IMMEDIATE 'INSERT INTO t_rates_details
+			(
+				rates_det_id,rates_id,shiptype_id,rate_unit,low_unit_val,high_unit_val,ship_rate,currency_id,creation_date,
+				modification_date,last_modified_by,active_status,cost_type_id
+			)
+				SELECT rates_det_seq.NEXTVAL,'||lv_rate_seq||',1,''perKGrange'',low_unit,high_unit,unit_val,'||expp.currency_id||',SYSDATE,SYSDATE,'''||expp.created_by||''',''Y'',
+				'||gv_exp_per_kg_range||'
+				FROM
+				(
+					SELECT 55 low_unit, 60 high_unit, kg_60 unit_val FROM  t_out_rate_exp_stg WHERE batch_id =:23 AND id=:24 AND kg_60 IS NOT NULL
+					UNION
+					SELECT 60 low_unit, 65 high_unit, kg_65 FROM  t_out_rate_exp_stg WHERE batch_id =:25 AND id=:26 AND kg_65 IS NOT NULL
+					UNION
+					SELECT 65 low_unit, 70 high_unit, kg_70 FROM  t_out_rate_exp_stg WHERE batch_id =:27 AND id=:28 AND kg_70 IS NOT NULL
+					UNION
+					SELECT 70 low_unit, 125 high_unit, PRIC_PER_SHIPMENTS_70KG FROM  t_out_rate_exp_stg WHERE batch_id =:29 AND id=:30 AND PRIC_PER_SHIPMENTS_70KG IS NOT NULL
+					UNION
+					SELECT 125 low_unit, 500 high_unit, PRIC_PER_SHIPMENTS_125KG FROM  t_out_rate_exp_stg WHERE batch_id =:31 AND id=:32 AND PRIC_PER_SHIPMENTS_125KG IS NOT NULL
+					UNION
+					SELECT 500 low_unit, 9999 high_unit, PRIC_PER_FOR_500KG FROM  t_out_rate_exp_stg WHERE batch_id =:33 AND id=:34 AND PRIC_PER_FOR_500KG IS NOT NULL
+				)
+				' USING expp.batch_id,expp.id, expp.batch_id,expp.id,expp.batch_id,expp.id,expp.batch_id,expp.id,expp.batch_id,expp.id,
+				        expp.batch_id,expp.id;
+
+				--Cost types
+			EXECUTE IMMEDIATE 'INSERT INTO t_rates_details
+			(
+				rates_det_id,rates_id,shiptype_id,rate_unit,low_unit_val,high_unit_val,ship_rate,currency_id,creation_date,
+				modification_date,last_modified_by,active_status,cost_type_id
+			)
+				SELECT rates_det_seq.NEXTVAL,'||lv_rate_seq||',1,unit_type,low_unit,high_unit,unit_val,'||expp.currency_id||',SYSDATE,SYSDATE,'''||expp.created_by||''',''Y'',
+				cost_type_id
+				FROM
+				(
+					SELECT 0 low_unit, 0 high_unit, surchage_per unit_val,'||gv_exp_fuel_surc||' cost_type_id,''perShipment'' unit_type  FROM  t_out_rate_exp_stg WHERE batch_id =:23 AND id=:24 AND surchage_per IS NOT NULL
+					UNION
+					SELECT 0 low_unit, 0 high_unit, dscn_surc_pudo_delivery_par,'||gv_exp_dsc_pudo_del||',''perParcel'' FROM  t_out_rate_exp_stg WHERE batch_id =:25 AND id=:26 AND dscn_surc_pudo_delivery_par IS NOT NULL
+					UNION
+					SELECT 8 low_unit, 9.3 high_unit, dscn_surc_time_0800_0930,'||gv_exp_dsc_0800_0930||',''perShipment'' FROM  t_out_rate_exp_stg WHERE batch_id =:27 AND id=:28 AND dscn_surc_time_0800_0930 IS NOT NULL
+					UNION
+					SELECT 0 low_unit, 7 high_unit, dscn_surc_before_0700,'||gv_exp_dsc_before_0700||',''perShipment'' FROM  t_out_rate_exp_stg WHERE batch_id =:29 AND id=:30 AND dscn_surc_before_0700 IS NOT NULL
+					UNION
+					SELECT 7 low_unit, 10 high_unit, dscn_surc_time_0700_1000,'||gv_exp_dsc_0700_1000||',''perShipment''  FROM  t_out_rate_exp_stg WHERE batch_id =:31 AND id=:32 AND dscn_surc_time_0700_1000 IS NOT NULL
+					UNION
+					SELECT 10.01 low_unit, 12 high_unit, dscn_surc_time_1001_1200,'||gv_exp_dsc_1001_1200||',''perShipment'' FROM  t_out_rate_exp_stg WHERE batch_id =:33 AND id=:34 AND dscn_surc_time_1001_1200 IS NOT NULL
+					UNION
+					SELECT 18.01 low_unit, 21 high_unit, dscn_surc_time_1801_2100,'||gv_exp_dsc_1801_2100||',''perShipment'' FROM  t_out_rate_exp_stg WHERE batch_id =:35 AND id=:36 AND dscn_surc_time_1801_2100 IS NOT NULL
+					UNION
+					SELECT 21.01 low_unit, 7 high_unit, dscn_surc_time_2101_0700,'||gv_exp_dsc_2101_0700||',''perShipment'' FROM  t_out_rate_exp_stg WHERE batch_id =:37 AND id=:38 AND dscn_surc_time_2101_0700 IS NOT NULL
+					UNION
+					SELECT 0 low_unit, 0 high_unit, dscn_surc_same_del,'||gv_exp_dsc_same_day_del||',''perParcel'' FROM  t_out_rate_exp_stg WHERE batch_id =:39 AND id=:40 AND dscn_surc_same_del IS NOT NULL
+					UNION
+					SELECT 0 low_unit, 0 high_unit, dscn_surc_saturday_del,'||gv_exp_dsc_saturday_del||',''perParcel'' FROM  t_out_rate_exp_stg WHERE batch_id =:41 AND id=:42 AND DSCN_SURC_SATURDAY_DEL IS NOT NULL
+				)
+				' USING expp.batch_id,expp.id, expp.batch_id,expp.id,expp.batch_id,expp.id,expp.batch_id,expp.id,expp.batch_id,expp.id,
+				        expp.batch_id,expp.id,expp.batch_id,expp.id,expp.batch_id,expp.id,expp.batch_id,expp.id,expp.batch_id,expp.id;
+
+
+			EXECUTE IMMEDIATE 'INSERT INTO t_rates_details
+			(
+				rates_det_id,rates_id,shiptype_id,rate_unit,low_unit_val,high_unit_val,ship_rate,currency_id,creation_date,
+				modification_date,last_modified_by,active_status,cost_type_id
+			)
+				SELECT rates_det_seq.NEXTVAL,'||lv_rate_seq||',1,unit_type,low_unit,high_unit,unit_val,'||expp.currency_id||',SYSDATE,SYSDATE,'''||expp.created_by||''',''Y'',
+				cost_type_id
+				FROM
+				(
+					SELECT 0 low_unit, 0 high_unit, dscn_surc_sunday_del unit_val,'||gv_exp_dsc_sunday_del||' cost_type_id,''perParcel'' unit_type  FROM  t_out_rate_exp_stg WHERE batch_id =:23 AND id=:24 AND dscn_surc_sunday_del IS NOT NULL
+					UNION
+					SELECT 0 low_unit, 0 high_unit, dscn_surc_selective_win,'||gv_exp_dsc_sel_window||',''perParcel'' FROM  t_out_rate_exp_stg WHERE batch_id =:25 AND id=:26 AND dscn_surc_selective_win IS NOT NULL
+					UNION
+					SELECT 0 low_unit, 0 high_unit, dscn_surc_date_del,'||gv_exp_dsc_date_specific||',''perParcel'' FROM  t_out_rate_exp_stg WHERE batch_id =:27 AND id=:28 AND dscn_surc_date_del IS NOT NULL
+					UNION
+					SELECT 0 low_unit, 0 high_unit, dscn_surc_co2_del,'||gv_exp_dsc_co2_neu_del||',''perParcel'' FROM  t_out_rate_exp_stg WHERE batch_id =:29 AND id=:30 AND dscn_surc_co2_del IS NOT NULL
+					UNION
+					SELECT 0 low_unit, 0 high_unit, return_rate_pudo_300,'||gv_exp_return_max_300||',''perParcel''  FROM  t_out_rate_exp_stg WHERE batch_id =:31 AND id=:32 AND return_rate_pudo_300 IS NOT NULL
+					UNION
+					SELECT 0 low_unit, 0 high_unit, return_rate_fact_300,'||gv_exp_return_home_pick_300||',''perParcel'' FROM  t_out_rate_exp_stg WHERE batch_id =:33 AND id=:34 AND return_rate_fact_300 IS NOT NULL
+				)
+					' USING expp.batch_id,expp.id, expp.batch_id,expp.id,expp.batch_id,expp.id,expp.batch_id,expp.id,expp.batch_id,expp.id,
+				        expp.batch_id,expp.id;
+
+			--COMMIT;
+			EXCEPTION
+				WHEN OTHERS THEN
+					ROLLBACK;
+					lv_error_message:=SUBSTR( DBMS_UTILITY.FORMAT_ERROR_BACKTRACE||'-'||SQLERRM,1,500);
+					UPDATE t_out_rate_exp_stg SET status=gv_error_status,error_message=lv_error_message WHERE batch_id =expp.batch_id AND id=expp.id;
+					COMMIT;
+					lv_error_exists:=1;
+					EXIT;
+			END;
+		END LOOP;
+	ELSE
+		lv_error_exists:=1;
+	END IF;
+
+	IF lv_error_exists = 1 THEN
+		UPDATE t_out_rate_exp_stg SET status=gv_error_status WHERE batch_id =pi_batch_id;
+		COMMIT;
+	ELSE
+		UPDATE t_out_rate_exp_stg SET status=gv_process_completed WHERE batch_id =pi_batch_id;
+		COMMIT;
+	END IF;
+
+		gv_no_notifications:=nt_rates_notification_rec_val.COUNT+1;
+		nt_rates_notification_rec_val.EXTEND;
+
+		nt_rates_notification_rec_val(gv_no_notifications).batch_id  := pi_batch_id;
+		nt_rates_notification_rec_val(gv_no_notifications).ship_type := 'Express';
+		nt_rates_notification_rec_val(gv_no_notifications).file_name := pi_file_name;
+		nt_rates_notification_rec_val(gv_no_notifications).status    := CASE WHEN lv_error_exists=1 THEN 'Error' ELSE 'Success' END;
+		nt_rates_notification_rec_val(gv_no_notifications).problem_at:= 'Upload Process to Rates';
+
+
+EXCEPTION
+	WHEN OTHERS THEN
+		pkg_common_util.pr_error_log
+		(
+			p_event_id        => NULL,
+			p_error_type      => pkg_common_util.v_technical_error,
+			p_error_process   => pkg_common_util.v_inb_err_process_inld,
+			p_log_level       => pkg_common_util.v_error_5,
+			p_log_message     => 'Error at Exppress Rates Upload:'||SUBSTR(DBMS_UTILITY.FORMAT_ERROR_BACKTRACE||'-'||SQLERRM,1,500)||'-Batch id:'||pi_batch_id,--v_err_msg,
+			p_created_by      => v_interface_name
+		);
+
+		gv_no_notifications:=nt_rates_notification_rec_val.COUNT+1;
+		nt_rates_notification_rec_val.EXTEND;
+
+		nt_rates_notification_rec_val(gv_no_notifications).batch_id  := pi_batch_id;
+		nt_rates_notification_rec_val(gv_no_notifications).ship_type := 'Express';
+		nt_rates_notification_rec_val(gv_no_notifications).file_name := pi_file_name;
+		nt_rates_notification_rec_val(gv_no_notifications).status    := 'Exception' ;
+		nt_rates_notification_rec_val(gv_no_notifications).problem_at:= 'Upload Process to Rates';
+END sp_out_rate_exp;
+
+
+PROCEDURE sp_out_rate_ftl
+(
+	pi_batch_id						IN VARCHAR2,
+	pi_file_name					IN VARCHAR2
+)
+IS
+	lv_error_message 	VARCHAR2(1000);
+	lv_channel_id		NUMBER;
+	lv_origin_country	NUMBER;
+	lv_warehouse_id		NUMBER;
+	lv_dest_country		NUMBER;
+	lv_currency			NUMBER;
+	lv_carrier_id		NUMBER;
+	lv_count			NUMBER;
+	lv_service_id		NUMBER;
+	lv_rate_seq			NUMBER;
+	lv_service_name		VARCHAR2(100);
+	lv_error_exists		NUMBER:=0;
+BEGIN
+
+	FOR ftl IN (SELECT * FROM t_out_rate_ftl_stg WHERE batch_id = pi_batch_id AND status = gv_inprocess_status)
+	LOOP
+		lv_error_message 	:=NULL;
+		lv_channel_id		:=NULL;
+		lv_origin_country	:=NULL;
+		lv_warehouse_id		:=NULL;
+		lv_dest_country		:=NULL;
+		lv_currency			:=NULL;
+		lv_carrier_id		:=NULL;
+		lv_service_id		:=NULL;
+
+		BEGIN
+			--Channel id
+			IF ftl.channel IS NOT NULL THEN
+				BEGIN
+					lv_channel_id:=gv_nt_channel(UPPER(TRIM(ftl.channel)));
+				EXCEPTION
+					WHEN OTHERS THEN
+						lv_error_message:='Channel doesnt exist in DB /';
+				END;
+			ELSE
+				lv_error_message:='Channel should not emtpy/';
+			END IF;
+
+			--Supplier --Means Carrier
+			IF ftl.supplier IS NOT NULL THEN
+				BEGIN
+					--First check in mapping table if not exists then check in carrier table
+					lv_carrier_id:=gv_nt_carrier(gv_nt_carrier_names(UPPER(TRIM(ftl.supplier))));
+				EXCEPTION
+					WHEN OTHERS THEN
+					BEGIN
+						lv_carrier_id:=gv_nt_carrier(UPPER(TRIM(ftl.supplier)));
+					EXCEPTION
+						WHEN OTHERS THEN
+							lv_error_message:=lv_error_message||'Supplier doesnt exist in DB /';
+					END;
+				END;
+			ELSE
+				lv_error_message:=lv_error_message||'Supplier should not emtpy /';
+			END IF;
+
+			--origin country
+			IF ftl.origin_country IS NOT NULL THEN
+				BEGIN
+					lv_origin_country:=gv_nt_country(UPPER(TRIM(ftl.origin_country)));
+				EXCEPTION
+					WHEN OTHERS THEN
+						lv_error_message:=lv_error_message||'Origin Country doesnt exist in DB /';
+				END;
+			ELSE
+				lv_error_message:=lv_error_message||'Origin Country should not empty /';
+			END IF;
+
+			--Destination country
+			IF ftl.dest_country IS NOT NULL THEN
+				BEGIN
+					lv_dest_country:=gv_nt_country(UPPER(TRIM(ftl.dest_country)));
+				EXCEPTION
+					WHEN OTHERS THEN
+						lv_error_message:=lv_error_message||'Destination Country doesnt exist in DB /';
+				END;
+			ELSE
+				lv_error_message:=lv_error_message||'Destination Country should not empty/';
+			END IF;
+
+			--warehouse id
+			IF ftl.origin_dc IS NOT NULL THEN
+				BEGIN
+					lv_warehouse_id:=gv_nt_warehouse(UPPER(TRIM(ftl.origin_dc)));
+				EXCEPTION
+					WHEN OTHERS THEN
+						lv_error_message:=lv_error_message||'Warehouse doesnt exist in DB /';
+				END;
+			ELSE
+				lv_error_message:=lv_error_message||'Warehouse should not emtpy /';
+			END IF;
+
+			--currency id
+			IF ftl.currency IS NOT NULL THEN
+				BEGIN
+					lv_currency:=gv_nt_currency(UPPER(TRIM(ftl.currency)));
+				EXCEPTION
+					WHEN OTHERS THEN
+						lv_error_message:=lv_error_message||'Currency doesnt exist in DB /';
+				END;
+			ELSE
+				lv_error_message:=lv_error_message||'Currency should not emtpy /';
+			END IF;
+
+			BEGIN
+				EXECUTE IMMEDIATE 'SELECT fip_service_type FROM t_out_rates_services_mapping WHERE ship_type_id=:1 AND UPPER(TRIM(rates_service_type))=:2
+				 AND carrier_id=:3 AND warehouse_id=:4'
+				INTO lv_service_name USING 4,UPPER(TRIM(ftl.service_type)),lv_carrier_id,lv_warehouse_id;
+			EXCEPTION
+				WHEN OTHERS THEN
+					lv_service_name:=UPPER(TRIM(ftl.service_type));
+			END;
+
+			--Service id
+			IF lv_service_name IS NOT NULL THEN
+				BEGIN
+					lv_service_id:=gv_nt_service_id(lv_carrier_id||'#'||lv_warehouse_id||'#'||4||'#'||UPPER(TRIM(lv_service_name)));
+				EXCEPTION
+					WHEN OTHERS THEN
+						lv_error_message:=lv_error_message||'Service Name doesnt exist in DB /';
+				END;
+			ELSE
+				lv_error_message:=lv_error_message||'Service Name doesnt exist in DB /';
+			END IF;
+
+			IF ftl.valid_from IS NULL OR ftl.valid_to IS NULL THEN
+				lv_error_message:=lv_error_message||'/'||' Valid From or To Should not empty';
+			END IF;
+
+			IF ftl.valid_from > ftl.valid_to THEN
+				lv_error_message:=lv_error_message||'/'||' Valid From should not greater than Valid to date';
+			END IF;
+
+			IF ftl.dest_zip IS NULL THEN
+				lv_error_message:=lv_error_message||'Dest zip should not empty /';
+			END IF;
+
+			UPDATE 	t_out_rate_ftl_stg
+			SET 	warehouse_id = lv_warehouse_id,
+					currency_id = lv_currency ,
+					origin_country_id = lv_origin_country,
+					dest_country_id = lv_dest_country ,
+					carrier_id = lv_carrier_id,
+					channel_id = lv_channel_id,
+					shiptype_id = 4,
+					service_type_id = lv_service_id,
+					status = CASE WHEN lv_error_message IS NOT NULL THEN gv_error_status ELSE status END,
+					error_message = lv_error_message
+			WHERE  id  = ftl.id AND batch_id = ftl.batch_id;
+			COMMIT;
+
+			IF lv_error_message IS NOT NULL THEN
+				lv_error_exists:=1;
+			END IF;
+
+		EXCEPTION
+			WHEN OTHERS THEN
+				lv_error_message:=SUBSTR(SQLERRM,1,500);
+				UPDATE 	t_out_rate_ftl_stg
+				SET 	status = gv_error_status,
+						error_message = lv_error_message
+				WHERE  id  = ftl.id AND batch_id = ftl.batch_id	;
+				lv_error_exists:=1;
+				COMMIT;
+		END;
+
+	END LOOP;
+
+	--Duplicate Combination
+	EXECUTE IMMEDIATE 'UPDATE t_out_rate_ftl_stg SET status = '||gv_error_status||',error_message=error_message||''/Duplicate Rows exist''
+	WHERE rowid NOT IN (
+	SELECT max(rowid) FROM t_out_rate_ftl_stg WHERE batch_id=:2
+	GROUP BY '||gv_ftl_duplicate_record||') AND batch_id=:4' USING pi_batch_id,pi_batch_id;
+	COMMIT;
+
+	--Rates Insertion Eligibility Check:
+
+	EXECUTE IMMEDIATE 'SELECT COUNT(1) FROM t_out_rate_ftl_stg WHERE batch_id=:2 AND status=:3'INTO lv_count  USING pi_batch_id,gv_error_status;
+
+	dbms_output.put_line('Error:'||lv_count);
+	--If there is no errors in previous Process
+	IF lv_count = 0 THEN
+		FOR ftl IN (SELECT * FROM t_out_rate_ftl_stg WHERE batch_id = pi_batch_id AND status = gv_inprocess_status)
+		LOOP
+			BEGIN
+				--Check Combination already exists or not
+				--If exists then inactive the existing rates
+				EXECUTE IMMEDIATE 'UPDATE t_rates rate SET active_status=''N'',
+						last_modified_by ='''||ftl.created_by||''',
+						modification_date = SYSDATE
+				WHERE 	active_status=:3
+						AND shiptype_id =:4
+						AND carrier_id =:5
+						AND service_id =:6
+						AND channel_id =:7
+						AND origin_country_id =:8
+						AND warehouse_id =:9
+						AND destination_country_id=:10
+						AND (
+							   (validity_start  BETWEEN :11 and :13)
+								OR
+								( validity_end  BETWEEN :14 and :15)
+								OR
+								( validity_start  BETWEEN :16 and :17)
+								OR
+								( validity_end  BETWEEN :18 and :19)
+							)
+						AND Postal_Codes=:20
+						RETURNING rates_id INTO :21
+						' USING 'Y',ftl.shiptype_id,ftl.carrier_id,ftl.service_type_id,
+						ftl.channel_id,ftl.origin_country_id,ftl.warehouse_id,ftl.dest_country_id,
+						ftl.valid_from, ftl.valid_to,ftl.valid_from, ftl.valid_to,ftl.valid_from, ftl.valid_to,
+						ftl.valid_from, ftl.valid_to,ftl.dest_zip
+						RETURNING BULK COLLECT INTO gv_nt_rates_id_val
+						;
+
+				IF gv_nt_rates_id_val.COUNT>0 THEN
+					FORALL i IN gv_nt_rates_id_val.FIRST..gv_nt_rates_id_val.COUNT SAVE EXCEPTIONS
+					EXECUTE IMMEDIATE 'UPDATE t_rates_details s SET s.active_status=''N'' WHERE s.rates_id=:1 AND active_status=''Y''' USING gv_nt_rates_id_val(i);
+				END IF;
+
+
+				--Insert into Rates table
+				EXECUTE IMMEDIATE 'INSERT INTO t_rates(
+				rates_id,  shiptype_id, carrier_id, service_id, channel_id,  origin_country_id,
+				origin_warehouse_code, destination_country_id, zone_id, postal_codes,
+				validity_start, validity_end, currency_id, key_account,
+				creation_date, modification_date, last_modified_by, active_status, warehouse_id,key_surc_key_cit,key_surc_top_ind,origin_zip,allocation_per,market_id,origin_city)
+				VALUES(:1,:2,:3,:4,:5,:6,:7,:8,:9,:10,:11,:12,:13,:14,:15,:16,:17,:18,:19,:20,:22,:23,:24,99,:25) RETURNING rates_id INTO :21'
+				USING rates_seq.NEXTVAL,ftl.shiptype_id,ftl.carrier_id,ftl.service_type_id,
+						ftl.channel_id,ftl.origin_country_id,ftl.origin_dc, ftl.dest_country_id,'',ftl.dest_zip,
+						ftl.valid_from, ftl.valid_to,ftl.currency_id,'',SYSDATE,SYSDATE,ftl.created_by,'Y',ftl.warehouse_id,
+						ftl.key_surc_key_cit,ftl.key_surc_top_ind,ftl.origin_zip,ftl.allocation,ftl.origin_city
+						RETURNING INTO lv_rate_seq;
+
+			--Insert into detail table
+			EXECUTE IMMEDIATE 'INSERT INTO t_rates_details
+			(
+				rates_det_id,rates_id,shiptype_id,rate_unit,low_unit_val,high_unit_val,ship_rate,currency_id,creation_date,
+				modification_date,last_modified_by,active_status,cost_type_id
+			)
+				SELECT rates_det_seq.NEXTVAL,'||lv_rate_seq||',4,unit_type,low_unit,high_unit,unit_val,'||ftl.currency_id||',SYSDATE,SYSDATE,'''||ftl.created_by||''',''Y'',
+				cost_type_id
+				FROM
+				(
+					SELECT 0 low_unit,0 high_unit,pric_per_incl_Tol_ftl3_5 unit_val,'||gv_ftl_3_5_truck||' cost_type_id,''PerFTL'' unit_type	FROM  t_out_rate_ftl_stg WHERE batch_id=:1 AND id=:2 AND pric_per_incl_Tol_ftl3_5 IS NOT NULL
+					UNION
+					SELECT 0 low_unit,0 high_unit,pric_per_incl_Tol_7_5 unit_val,'||gv_ftl_7_5_truck||' cost_type_id,''PerFTL'' unit_type	FROM  t_out_rate_ftl_stg WHERE batch_id=:3 AND id=:4 AND pric_per_incl_Tol_7_5 IS NOT NULL
+					UNION
+					SELECT 0 low_unit,0 high_unit,pric_per_incl_Tol_ftl12 unit_val,'||gv_ftl_12_truck||' cost_type_id,''PerFTL'' unit_type	FROM  t_out_rate_ftl_stg WHERE batch_id=:5 AND id=:6 AND pric_per_incl_Tol_ftl12 IS NOT NULL
+					UNION
+					SELECT 0 low_unit,0 high_unit,pric_per_incl_Tol_ftl_40 unit_val,'||gv_ftl_40_truck||' cost_type_id,''PerFTL'' unit_type	FROM  t_out_rate_ftl_stg WHERE batch_id=:7 AND id=:8 AND pric_per_incl_Tol_ftl_40 IS NOT NULL
+					UNION
+					SELECT 0 low_unit,0 high_unit,add_waiting_time unit_val,'||gv_ftl_add_waiting_time||' cost_type_id,''PerFTLperHour'' unit_type	FROM  t_out_rate_ftl_stg WHERE batch_id=:9 AND id=:10 AND add_waiting_time IS NOT NULL
+					UNION
+					SELECT 0 low_unit,0 high_unit,surchage_storage_charge unit_val,'||gv_ftl_surcharge_store||' cost_type_id,''PerFTLPerDay'' unit_type	FROM  t_out_rate_ftl_stg WHERE batch_id=:11 AND id=:12 AND surchage_storage_charge IS NOT NULL
+					UNION
+					SELECT 0 low_unit,0 high_unit,second_deli_surcharge unit_val,'||gv_ftl_2nd_del_sur||' cost_type_id,''PerFTL'' unit_type	FROM  t_out_rate_ftl_stg WHERE batch_id=:13 AND id=:14 AND second_deli_surcharge IS NOT NULL
+					UNION
+					SELECT 0 low_unit,0 high_unit,frei_surc_freight_Cha unit_val,'||gv_ftl_freight_cancel||' cost_type_id,''PerFTL'' unit_type	FROM  t_out_rate_ftl_stg WHERE batch_id=:15 AND id=:16 AND frei_surc_freight_Cha IS NOT NULL
+				)
+				' USING ftl.batch_id,ftl.id, ftl.batch_id,ftl.id,ftl.batch_id,ftl.id,ftl.batch_id,ftl.id,ftl.batch_id,ftl.id,
+				        ftl.batch_id,ftl.id,ftl.batch_id,ftl.id,ftl.batch_id,ftl.id;
+			--COMMIT;
+			dbms_output.put_line('Executing');
+			EXCEPTION
+				WHEN OTHERS THEN
+					ROLLBACK;
+					lv_error_message:=SUBSTR(DBMS_UTILITY.FORMAT_ERROR_BACKTRACE||'-'||SQLERRM,1,500);
+					UPDATE t_out_rate_ftl_stg SET status=gv_error_status,error_message=lv_error_message WHERE batch_id =ftl.batch_id AND id=ftl.id;
+					COMMIT;
+					lv_error_exists:=1;
+					EXIT;
+			END;
+		END LOOP;
+	ELSE
+		lv_error_exists:=1;
+	END IF;
+
+	IF lv_error_exists = 1 THEN
+		UPDATE t_out_rate_ftl_stg SET status=gv_error_status WHERE batch_id =pi_batch_id;
+		COMMIT;
+	ELSE
+		UPDATE t_out_rate_ftl_stg SET status=gv_process_completed WHERE batch_id =pi_batch_id;
+		COMMIT;
+	END IF;
+
+		gv_no_notifications:=nt_rates_notification_rec_val.COUNT+1;
+		nt_rates_notification_rec_val.EXTEND;
+
+		nt_rates_notification_rec_val(gv_no_notifications).batch_id  := pi_batch_id;
+		nt_rates_notification_rec_val(gv_no_notifications).ship_type := 'FTL';
+		nt_rates_notification_rec_val(gv_no_notifications).file_name := pi_file_name;
+		nt_rates_notification_rec_val(gv_no_notifications).status    := CASE WHEN lv_error_exists=1 THEN 'Error' ELSE 'Success' END;
+		nt_rates_notification_rec_val(gv_no_notifications).problem_at:= 'Upload Process to Rates';
+EXCEPTION
+	WHEN OTHERS THEN
+		pkg_common_util.pr_error_log
+		(
+			p_event_id        => NULL,
+			p_error_type      => pkg_common_util.v_technical_error,
+			p_error_process   => pkg_common_util.v_inb_err_process_inld,
+			p_log_level       => pkg_common_util.v_error_5,
+			p_log_message     => 'Error at FTL Rates Upload:'||SUBSTR(DBMS_UTILITY.FORMAT_ERROR_BACKTRACE||'-'||SQLERRM,1,500)||'-Batch id:'||pi_batch_id,--v_err_msg,
+			p_created_by      => v_interface_name
+		);
+		gv_no_notifications:=nt_rates_notification_rec_val.COUNT+1;
+		nt_rates_notification_rec_val.EXTEND;
+
+		nt_rates_notification_rec_val(gv_no_notifications).batch_id  := pi_batch_id;
+		nt_rates_notification_rec_val(gv_no_notifications).ship_type := 'FTL';
+		nt_rates_notification_rec_val(gv_no_notifications).file_name := pi_file_name;
+		nt_rates_notification_rec_val(gv_no_notifications).status    := 'Exception';
+		nt_rates_notification_rec_val(gv_no_notifications).problem_at:= 'Upload Process to Rates';
+END sp_out_rate_ftl;
+
+
+PROCEDURE sp_out_rate_inj_parcle
+(
+	pi_batch_id						IN VARCHAR2,
+	pi_file_name					IN VARCHAR2
+)
+IS
+	lv_error_message 	VARCHAR2(1000);
+	lv_channel_id		NUMBER;
+	lv_origin_country	NUMBER;
+	lv_warehouse_id		NUMBER;
+	lv_dest_country		NUMBER;
+	lv_currency			NUMBER;
+	lv_carrier_id		NUMBER;
+	lv_count			NUMBER;
+	lv_service_id		NUMBER;
+	lv_rate_seq			NUMBER;
+	lv_service_name		VARCHAR2(100);
+	lv_error_exists		NUMBER:=0;
+BEGIN
+
+	FOR inj_parcle IN (SELECT * FROM t_out_rate_inj_parcel_stg WHERE batch_id = pi_batch_id AND status = gv_inprocess_status)
+	LOOP
+
+		lv_error_message 	:=NULL;
+		lv_channel_id		:=NULL;
+		lv_origin_country	:=NULL;
+		lv_warehouse_id		:=NULL;
+		lv_dest_country		:=NULL;
+		lv_currency			:=NULL;
+		lv_carrier_id		:=NULL;
+		lv_service_id		:=NULL;
+
+		BEGIN
+			--Channel id
+			IF inj_parcle.channel IS NOT NULL THEN
+				BEGIN
+					lv_channel_id:=gv_nt_channel(UPPER(TRIM(inj_parcle.channel)));
+				EXCEPTION
+					WHEN OTHERS THEN
+						lv_error_message:='Channel doesnt exist in DB /';
+				END;
+			ELSE
+				lv_error_message:='Channel should not empty /';
+			END IF;
+
+			--Supplier --Means Carrier
+			IF inj_parcle.supplier IS NOT NULL THEN
+				BEGIN
+					--First check in mapping table if not exists then check in carrier table
+					lv_carrier_id:=gv_nt_carrier(gv_nt_carrier_names(UPPER(TRIM(inj_parcle.supplier))));
+				EXCEPTION
+					WHEN OTHERS THEN
+						BEGIN
+							lv_carrier_id:=gv_nt_carrier(UPPER(TRIM(inj_parcle.supplier)));
+						EXCEPTION
+							WHEN OTHERS THEN
+								lv_error_message:=lv_error_message||'Supplier doesnt exist in DB /';
+						END;
+				END;
+			ELSE
+				lv_error_message:=lv_error_message||'Supplier should not empty /';
+			END IF;
+
+			--origin country
+			IF inj_parcle.origin_country IS NOT NULL THEN
+			BEGIN
+				lv_origin_country:=gv_nt_country(UPPER(TRIM(inj_parcle.origin_country)));
+			EXCEPTION
+				WHEN OTHERS THEN
+					lv_error_message:=lv_error_message||'Origin Country doesnt exist in DB /';
+			END;
+			ELSE
+				lv_error_message:=lv_error_message||'Origin Country should not empty /';
+			END IF;
+
+			--Destination country
+			IF inj_parcle.dest_country IS NOT NULL THEN
+				BEGIN
+					lv_dest_country:=gv_nt_country(UPPER(TRIM(inj_parcle.dest_country)));
+				EXCEPTION
+					WHEN OTHERS THEN
+						lv_error_message:=lv_error_message||'Destination Country doesnt exist in DB /';
+				END;
+			ELSE
+				lv_error_message:=lv_error_message||'Destination Country should not emtpy /';
+			END IF;
+
+			--warehouse id
+			-- BEGIN
+				-- lv_warehouse_id:=gv_nt_warehouse(inj_parcle.origin_dc);
+			-- EXCEPTION
+				-- WHEN OTHERS THEN
+					-- lv_error_message:=lv_error_message||'Warehouse doesnt exist in DB /';
+			-- END;
+
+			--currency id
+			IF inj_parcle.currency IS NOT NULL THEN
+				BEGIN
+					lv_currency:=gv_nt_currency(UPPER(TRIM(inj_parcle.currency)));
+				EXCEPTION
+					WHEN OTHERS THEN
+						lv_error_message:=lv_error_message||'Currency doesnt exist in DB /';
+				END;
+			ELSE
+				lv_error_message:=lv_error_message||'Currency should not emtpy/';
+			END IF;
+
+			BEGIN
+				EXECUTE IMMEDIATE 'SELECT fip_service_type FROM t_out_rates_services_mapping WHERE ship_type_id=:1 AND UPPER(TRIM(rates_service_type))=:2
+				 AND carrier_id=:3 AND warehouse_id=:4'
+				INTO lv_service_name USING 12,UPPER(TRIM(inj_parcle.service_name)),lv_carrier_id,99;
+			EXCEPTION
+				WHEN OTHERS THEN
+					lv_service_name:=UPPER(TRIM(inj_parcle.service_name));
+			END;
+
+			--Service id
+			IF lv_service_name IS NOT NULL THEN
+				BEGIN
+					lv_service_id:=gv_nt_service_id(lv_carrier_id||'#'||99||'#'||12||'#'||UPPER(TRIM(lv_service_name)));
+				EXCEPTION
+					WHEN OTHERS THEN
+						lv_error_message:=lv_error_message||'Service Name doesnt exist in DB /';
+				END;
+			ELSE
+				lv_error_message:=lv_error_message||'Service Name should not empty /';
+			END IF;
+
+			IF inj_parcle.ppp_del_1 IS NULL OR inj_parcle.ppp_del_10 IS NULL OR  inj_parcle.ppp_del_11 IS NULL OR  inj_parcle.ppp_del_12 IS NULL OR
+				inj_parcle.ppp_del_13 IS NULL OR  inj_parcle.ppp_del_14 IS NULL OR  inj_parcle.ppp_del_15 IS NULL OR  inj_parcle.ppp_del_2 IS NULL OR
+				inj_parcle.ppp_del_3 IS NULL OR  inj_parcle.ppp_del_4 IS NULL OR  inj_parcle.ppp_del_6 IS NULL OR inj_parcle.ppp_del_7 IS NULL OR
+				inj_parcle.ppp_del_8 IS NULL OR inj_parcle.ppp_del_9 IS NULL OR inj_parcle.ppp_del_more_15 IS NULL
+			THEN
+				lv_error_message:=lv_error_message||' PPP Del (1 to >15) Should not empty /';
+			END IF;
+
+			IF inj_parcle.valid_from IS NULL OR inj_parcle.valid_to IS NULL THEN
+				lv_error_message:=lv_error_message||'/'||' Valid From or To Should not empty';
+			END IF;
+
+			IF inj_parcle.valid_from > inj_parcle.valid_to THEN
+				lv_error_message:=lv_error_message||'/'||' Valid From should not greater than Valid to date';
+			END IF;
+
+			IF inj_parcle.dest_zip IS NULL THEN
+				lv_error_message:=lv_error_message||'Dest zip should not empty /';
+			END IF;
+
+
+			UPDATE 	t_out_rate_inj_parcel_stg
+			SET 	warehouse_id = 99,
+					currency_id = lv_currency ,
+					origin_country_id = lv_origin_country,
+					dest_country_id = lv_dest_country ,
+					carrier_id = lv_carrier_id,
+					channel_id = lv_channel_id,
+					shiptype_id = 12,
+					service_type_id = lv_service_id,
+					status = CASE WHEN lv_error_message IS NOT NULL THEN gv_error_status ELSE status END,
+					error_message = lv_error_message
+			WHERE  id  = inj_parcle.id AND batch_id = inj_parcle.batch_id;
+			COMMIT;
+
+			IF lv_error_message IS NOT NULL THEN
+				lv_error_exists:=1;
+			END IF;
+
+		EXCEPTION
+			WHEN OTHERS THEN
+				lv_error_message:=SUBSTR(SQLERRM,1,500);
+				UPDATE 	t_out_rate_inj_parcel_stg
+				SET 	status = gv_error_status,
+						error_message = lv_error_message
+				WHERE  id  = inj_parcle.id AND batch_id = inj_parcle.batch_id	;
+				lv_error_exists:=1;
+				COMMIT;
+		END;
+
+	END LOOP;
+
+	--Duplicate Combination
+	EXECUTE IMMEDIATE 'UPDATE t_out_rate_inj_parcel_stg SET status = '||gv_error_status||',error_message=error_message||''/Duplicate Rows exist''
+	WHERE rowid NOT IN (
+	SELECT max(rowid) FROM t_out_rate_inj_parcel_stg WHERE batch_id=:2
+	GROUP BY '||gv_inj_par_duplicate_record||') AND batch_id=:4' USING pi_batch_id,pi_batch_id;
+	COMMIT;
+
+	--Rates Insertion Eligibility Check:
+
+	EXECUTE IMMEDIATE 'SELECT COUNT(1) FROM t_out_rate_inj_parcel_stg WHERE batch_id=:2 AND status=:3'INTO lv_count  USING pi_batch_id,gv_error_status;
+
+	--If there is no errors in previous Process
+	IF lv_count = 0 THEN
+		FOR inj_parcle IN (SELECT * FROM t_out_rate_inj_parcel_stg WHERE batch_id = pi_batch_id AND status = gv_inprocess_status)
+		LOOP
+			BEGIN
+				--Check Combination already exists or not
+				--If exists then inactive the existing rates
+				EXECUTE IMMEDIATE 'UPDATE t_rates rate SET active_status=''N'',
+						last_modified_by ='''||inj_parcle.created_by||''',
+						modification_date = SYSDATE
+				WHERE 	active_status=:3
+						AND shiptype_id =:4
+						AND carrier_id =:5
+						AND service_id =:6
+						AND channel_id =:7
+						AND origin_country_id =:8
+						AND warehouse_id =:9
+						AND destination_country_id=:10
+						AND (
+							   (validity_start  BETWEEN :11 and :13)
+								OR
+								( validity_end  BETWEEN :14 and :15)
+								OR
+								( validity_start  BETWEEN :16 and :17)
+								OR
+								( validity_end  BETWEEN :18 and :19)
+							)
+						AND Postal_Codes=:20
+						RETURNING rates_id INTO :21
+						' USING 'Y',inj_parcle.shiptype_id,inj_parcle.carrier_id,inj_parcle.service_type_id,
+						inj_parcle.channel_id,inj_parcle.origin_country_id,inj_parcle.warehouse_id,inj_parcle.dest_country_id,
+						inj_parcle.valid_from, inj_parcle.valid_to,inj_parcle.valid_from, inj_parcle.valid_to,inj_parcle.valid_from, inj_parcle.valid_to,
+						inj_parcle.valid_from, inj_parcle.valid_to,	inj_parcle.dest_zip
+						RETURNING BULK COLLECT INTO gv_nt_rates_id_val						;
+
+				IF gv_nt_rates_id_val.COUNT>0 THEN
+					FORALL i IN gv_nt_rates_id_val.FIRST..gv_nt_rates_id_val.COUNT SAVE EXCEPTIONS
+					EXECUTE IMMEDIATE 'UPDATE t_rates_details s SET s.active_status=''N'' WHERE s.rates_id=:1 AND active_status=''Y''' USING gv_nt_rates_id_val(i);
+				END IF;
+
+
+				--Insert into Rates table
+				EXECUTE IMMEDIATE 'INSERT INTO t_rates(
+				rates_id,  shiptype_id, carrier_id, service_id, channel_id,  origin_country_id,
+				origin_warehouse_code, destination_country_id, zone_id, postal_codes, pallet_id,
+				validity_start, validity_end, currency_id, key_account,
+				creation_date, modification_date, last_modified_by, active_status, warehouse_id,key_surc_key_cit,key_surc_top_ind,origin_zip,allocation_per,market_id)
+				VALUES(:1,:2,:3,:4,:5,:6,:7,:8,:9,:10,:11,:12,:13,:14,:15,:16,:17,:18,:19,:20,:22,:23,:24,:25,99) RETURNING rates_id INTO :21'
+				USING rates_seq.NEXTVAL,inj_parcle.shiptype_id,inj_parcle.carrier_id,inj_parcle.service_type_id,
+						inj_parcle.channel_id,inj_parcle.origin_country_id,'', inj_parcle.dest_country_id,'',inj_parcle.dest_zip,'',
+						inj_parcle.valid_from, inj_parcle.valid_to,inj_parcle.currency_id,'',SYSDATE,SYSDATE,inj_parcle.created_by,'Y',inj_parcle.warehouse_id,
+						inj_parcle.key_surc_key_cit,inj_parcle.key_surc_top_ind,'',inj_parcle.allocation
+						RETURNING INTO lv_rate_seq;
+
+			--Insert into detail table
+			EXECUTE IMMEDIATE 'INSERT INTO t_rates_details
+			(
+				rates_det_id,rates_id,shiptype_id,rate_unit,low_unit_val,high_unit_val,ship_rate,currency_id,creation_date,
+				modification_date,last_modified_by,active_status,cost_type_id
+			)
+				SELECT rates_det_seq.NEXTVAL,'||lv_rate_seq||',12,''perParcel'',low_unit,high_unit,unit_val,'||inj_parcle.currency_id||',SYSDATE,SYSDATE,'''||inj_parcle.created_by||''',''Y'',
+				'||gv_inj_parcle_ppp_costtype||'
+				FROM
+				(
+					SELECT 1 low_unit, 1 high_unit, ppp_del_1 unit_val FROM  t_out_rate_inj_parcel_stg WHERE batch_id =:1 AND id=:2 AND ppp_del_1 IS NOT NULL
+					UNION
+					SELECT 2 low_unit, 2 high_unit, ppp_del_2 FROM  t_out_rate_inj_parcel_stg WHERE batch_id =:3 AND id=:4 AND ppp_del_2 IS NOT NULL
+					UNION
+					SELECT 3 low_unit, 3 high_unit, ppp_del_3 FROM  t_out_rate_inj_parcel_stg WHERE batch_id =:5 AND id=:6 AND ppp_del_3 IS NOT NULL
+					UNION
+					SELECT 4 low_unit, 4 high_unit, ppp_del_4 FROM  t_out_rate_inj_parcel_stg WHERE batch_id =:7 AND id=:8 AND ppp_del_4 IS NOT NULL
+					UNION
+					SELECT 5 low_unit, 5 high_unit, pdp_del_5 FROM  t_out_rate_inj_parcel_stg WHERE batch_id =:9 AND id=:10 AND pdp_del_5 IS NOT NULL
+					UNION
+					SELECT 6 low_unit, 6 high_unit, ppp_del_6 FROM  t_out_rate_inj_parcel_stg WHERE batch_id =:11 AND id=:12 AND ppp_del_6 IS NOT NULL
+					UNION
+					SELECT 7 low_unit, 7 high_unit, ppp_del_7 FROM  t_out_rate_inj_parcel_stg WHERE batch_id =:13 AND id=:14 AND ppp_del_7 IS NOT NULL
+					UNION
+					SELECT 8 low_unit, 8 high_unit, ppp_del_8 FROM  t_out_rate_inj_parcel_stg WHERE batch_id = :15 AND id=:16 AND ppp_del_8 IS NOT NULL
+					UNION
+					SELECT 9 low_unit, 9 high_unit, ppp_del_9 FROM  t_out_rate_inj_parcel_stg WHERE batch_id =:17 AND id=:18 AND ppp_del_9 IS NOT NULL
+					UNION
+					SELECT 10 low_unit, 10 high_unit, ppp_del_10 FROM  t_out_rate_inj_parcel_stg WHERE batch_id =:19 AND id=:20 AND ppp_del_10 IS NOT NULL
+					UNION
+					SELECT 11 low_unit, 11 high_unit, ppp_del_11 FROM  t_out_rate_inj_parcel_stg WHERE batch_id =:21 AND id=:22 AND ppp_del_11 IS NOT NULL
+				)
+				' USING inj_parcle.batch_id,inj_parcle.id, inj_parcle.batch_id,inj_parcle.id,inj_parcle.batch_id,inj_parcle.id,inj_parcle.batch_id,inj_parcle.id,inj_parcle.batch_id,inj_parcle.id,
+				        inj_parcle.batch_id,inj_parcle.id,inj_parcle.batch_id,inj_parcle.id,inj_parcle.batch_id,inj_parcle.id,inj_parcle.batch_id,inj_parcle.id,inj_parcle.batch_id,inj_parcle.id,
+						inj_parcle.batch_id,inj_parcle.id;
+
+			EXECUTE IMMEDIATE 'INSERT INTO t_rates_details
+			(
+				rates_det_id,rates_id,shiptype_id,rate_unit,low_unit_val,high_unit_val,ship_rate,currency_id,creation_date,
+				modification_date,last_modified_by,active_status,cost_type_id
+			)
+				SELECT rates_det_seq.NEXTVAL,'||lv_rate_seq||',12,''perParcel'',low_unit,high_unit,unit_val,'||inj_parcle.currency_id||',SYSDATE,SYSDATE,'''||inj_parcle.created_by||''',''Y'',
+				'||gv_inj_parcle_ppp_costtype||'
+				FROM
+				(
+					SELECT 12 low_unit, 12 high_unit, ppp_del_12 unit_val FROM  t_out_rate_inj_parcel_stg WHERE batch_id =:3 AND id=:4 AND ppp_del_12 IS NOT NULL
+					UNION
+					SELECT 13 low_unit, 13 high_unit, ppp_del_13 FROM  t_out_rate_inj_parcel_stg WHERE batch_id =:5 AND id=:6 AND ppp_del_13 IS NOT NULL
+					UNION
+					SELECT 14 low_unit, 14 high_unit, ppp_del_14 FROM  t_out_rate_inj_parcel_stg WHERE batch_id =:7 AND id=:8 AND ppp_del_14 IS NOT NULL
+					UNION
+					SELECT 15 low_unit, 15 high_unit, ppp_del_15 FROM  t_out_rate_inj_parcel_stg WHERE batch_id =:9 AND id=:10 AND ppp_del_15 IS NOT NULL
+					UNION
+					SELECT 16 low_unit, 9999 high_unit, ppp_del_more_15 FROM  t_out_rate_inj_parcel_stg WHERE batch_id =:11 AND id=:12 AND ppp_del_more_15 IS NOT NULL
+				)
+				' USING inj_parcle.batch_id,inj_parcle.id, inj_parcle.batch_id,inj_parcle.id,inj_parcle.batch_id,inj_parcle.id,inj_parcle.batch_id,inj_parcle.id,
+				inj_parcle.batch_id,inj_parcle.id;
+
+			EXECUTE IMMEDIATE 'INSERT INTO t_rates_details
+			(
+				rates_det_id,rates_id,shiptype_id,rate_unit,low_unit_val,high_unit_val,ship_rate,currency_id,creation_date,
+				modification_date,last_modified_by,active_status,cost_type_id
+			)
+				SELECT rates_det_seq.NEXTVAL,'||lv_rate_seq||',12,unit_type,low_unit,high_unit,unit_val,'||inj_parcle.currency_id||',SYSDATE,SYSDATE,'''||inj_parcle.created_by||''',''Y'',
+				cost_type
+				FROM
+				(
+					SELECT 0 low_unit, 0 high_unit, dscn_surc_pudo_delivery_par unit_val,'||gv_inj_parcle_ppp_pud||' cost_type,''perParcel'' unit_type FROM  t_out_rate_inj_parcel_stg WHERE batch_id =:3 AND id=:4 AND dscn_surc_pudo_delivery_par IS NOT NULL
+					UNION
+					SELECT 8 low_unit, 9.3 high_unit, dscn_surc_time_0800_0930,'||gv_inj_parcle_dsc_0800_0930||',''perShipment'' FROM  t_out_rate_inj_parcel_stg WHERE batch_id =:5 AND id=:6 AND dscn_surc_time_0800_0930 IS NOT NULL
+					UNION
+					SELECT 0 low_unit, 7 high_unit, dscn_surc_before_0700,'||gv_inj_parcle_dsc_before_0700||',''perShipment'' FROM  t_out_rate_inj_parcel_stg WHERE batch_id =:7 AND id=:8 AND dscn_surc_before_0700 IS NOT NULL
+					UNION
+					SELECT 7 low_unit, 10 high_unit, dscn_surc_time_0700_1000,'||gv_inj_parcle_dsc_0700_1000||',''perShipment'' FROM  t_out_rate_inj_parcel_stg WHERE batch_id =:9 AND id=:10 AND dscn_surc_time_0700_1000 IS NOT NULL
+					UNION
+					SELECT 10.01 low_unit, 12 high_unit, dscn_surc_time_1001_1200,'||gv_inj_parcel_dsc_1001_1200||',''perShipment'' FROM  t_out_rate_inj_parcel_stg WHERE batch_id =:11 AND id=:12 AND dscn_surc_time_1001_1200 IS NOT NULL
+					UNION
+					SELECT 18.01 low_unit, 21 high_unit, dscn_surc_time_1801_2100 unit_val,'||gv_inj_parcle_dsc_1801_2100||',''perShipment'' cost_type FROM  t_out_rate_inj_parcel_stg WHERE batch_id =:13 AND id=:14 AND dscn_surc_time_1801_2100 IS NOT NULL
+					UNION
+					SELECT 21.01 low_unit, 7 high_unit, dscn_surc_time_2101_0700,'||gv_inj_parcle_dsc_2101_0700||',''perShipment'' FROM  t_out_rate_inj_parcel_stg WHERE batch_id =:15 AND id=:16 AND dscn_surc_time_2101_0700 IS NOT NULL
+					UNION
+					SELECT 0 low_unit, 0 high_unit, dscn_surc_same_del,'||gv_inj_parcle_dsc_same_day_del||',''perParcel'' FROM  t_out_rate_inj_parcel_stg WHERE batch_id =:17 AND id=:18 AND dscn_surc_same_del IS NOT NULL
+					UNION
+					SELECT 0 low_unit, 0 high_unit, dscn_surc_saturday_del,'||gv_inj_parcle_dsc_saturday_del||',''perParcel'' FROM  t_out_rate_inj_parcel_stg WHERE batch_id =:19 AND id=:20 AND dscn_surc_saturday_del IS NOT NULL
+					UNION
+					SELECT 0 low_unit, 0 high_unit, dscn_surc_sunday_del,'||gv_inj_parcle_dsc_sunday_del||',''perParcel'' FROM  t_out_rate_inj_parcel_stg WHERE batch_id =:21 AND id=:22 AND dscn_surc_sunday_del IS NOT NULL
+				)
+				' USING inj_parcle.batch_id,inj_parcle.id, inj_parcle.batch_id,inj_parcle.id,inj_parcle.batch_id,inj_parcle.id,inj_parcle.batch_id,inj_parcle.id,
+					    inj_parcle.batch_id,inj_parcle.id, inj_parcle.batch_id,inj_parcle.id,inj_parcle.batch_id,inj_parcle.id,inj_parcle.batch_id,inj_parcle.id
+						,inj_parcle.batch_id,inj_parcle.id,inj_parcle.batch_id,inj_parcle.id;
+
+			EXECUTE IMMEDIATE 'INSERT INTO t_rates_details
+			(
+				rates_det_id,rates_id,shiptype_id,rate_unit,low_unit_val,high_unit_val,ship_rate,currency_id,creation_date,
+				modification_date,last_modified_by,active_status,cost_type_id
+			)
+				SELECT rates_det_seq.NEXTVAL,'||lv_rate_seq||',12,''perParcel'',low_unit,high_unit,unit_val,'||inj_parcle.currency_id||',SYSDATE,SYSDATE,'''||inj_parcle.created_by||''',''Y'',
+				cost_type
+				FROM
+				(
+					SELECT 0 low_unit, 0 high_unit, dscn_surc_selective_win unit_val,'||gv_inj_parcle_dsc_sel_window||' cost_type FROM  t_out_rate_inj_parcel_stg WHERE batch_id =:3 AND id=:4 AND dscn_surc_selective_win IS NOT NULL
+					UNION
+					SELECT 0 low_unit, 0 high_unit, dscn_surc_date_del,'||gv_inj_parcle_dsc_specif_del||' FROM  t_out_rate_inj_parcel_stg WHERE batch_id =:5 AND id=:6 AND dscn_surc_date_del IS NOT NULL
+					UNION
+					SELECT 0 low_unit, 0 high_unit, dscn_surc_co2_del,'||gv_inj_parcle_dsc_co2_neu_del||' FROM  t_out_rate_inj_parcel_stg WHERE batch_id =:7 AND id=:8 AND dscn_surc_co2_del IS NOT NULL
+					UNION
+					SELECT 0 low_unit, 0 high_unit, ppp_return_pudo,'||gv_inj_parcle_dsc_ppp_dc||' FROM  t_out_rate_inj_parcel_stg WHERE batch_id =:9 AND id=:10 AND ppp_return_pudo IS NOT NULL
+					UNION
+					SELECT 0 low_unit, 0 high_unit, return_ppp_hub_pick,'||gv_inj_parcle_dsc_pick_dc||' FROM  t_out_rate_inj_parcel_stg WHERE batch_id =:11 AND id=:12 AND return_ppp_hub_pick IS NOT NULL
+				)
+			' USING inj_parcle.batch_id,inj_parcle.id, inj_parcle.batch_id,inj_parcle.id,inj_parcle.batch_id,inj_parcle.id,inj_parcle.batch_id,inj_parcle.id,
+					    inj_parcle.batch_id,inj_parcle.id;
+
+			--COMMIT;
+			EXCEPTION
+				WHEN OTHERS THEN
+					ROLLBACK;
+					lv_error_message:=SUBSTR(DBMS_UTILITY.FORMAT_ERROR_BACKTRACE||'-'||SQLERRM,1,500);
+					UPDATE t_out_rate_inj_parcel_stg SET status=gv_error_status,error_message=lv_error_message WHERE batch_id =inj_parcle.batch_id AND id=inj_parcle.id;
+					COMMIT;
+					lv_error_exists:=1;
+					EXIT ;
+			END;
+		END LOOP;
+	ELSE
+		lv_error_exists:=1;
+	END IF;
+
+	IF lv_error_exists=1 THEN
+		UPDATE t_out_rate_inj_parcel_stg SET status=gv_error_status WHERE batch_id =pi_batch_id;
+		COMMIT;
+	ELSE
+		UPDATE t_out_rate_inj_parcel_stg SET status=gv_process_completed WHERE batch_id =pi_batch_id;
+		COMMIT;
+	END IF;
+
+		gv_no_notifications:=nt_rates_notification_rec_val.COUNT+1;
+		nt_rates_notification_rec_val.EXTEND;
+
+		nt_rates_notification_rec_val(gv_no_notifications).batch_id  := pi_batch_id;
+		nt_rates_notification_rec_val(gv_no_notifications).ship_type := 'Inject Parcle';
+		nt_rates_notification_rec_val(gv_no_notifications).file_name := pi_file_name;
+		nt_rates_notification_rec_val(gv_no_notifications).status    := CASE WHEN lv_error_exists=1 THEN 'Error' ELSE 'Success' END;
+		nt_rates_notification_rec_val(gv_no_notifications).problem_at:= 'Upload Process to Rates';
+
+EXCEPTION
+	WHEN OTHERS THEN
+		pkg_common_util.pr_error_log
+		(
+			p_event_id        => NULL,
+			p_error_type      => pkg_common_util.v_technical_error,
+			p_error_process   => pkg_common_util.v_inb_err_process_inld,
+			p_log_level       => pkg_common_util.v_error_5,
+			p_log_message     => 'Error at INJ-PARCLE Rates Upload:'||SUBSTR(DBMS_UTILITY.FORMAT_ERROR_BACKTRACE||'-'||SQLERRM,1,500)||'-Batch id:'||pi_batch_id,--v_err_msg,
+			p_created_by      => v_interface_name
+		);
+		gv_no_notifications:=nt_rates_notification_rec_val.COUNT+1;
+		nt_rates_notification_rec_val.EXTEND;
+
+		nt_rates_notification_rec_val(gv_no_notifications).batch_id  := pi_batch_id;
+		nt_rates_notification_rec_val(gv_no_notifications).ship_type := 'Inject Parcle';
+		nt_rates_notification_rec_val(gv_no_notifications).file_name := pi_file_name;
+		nt_rates_notification_rec_val(gv_no_notifications).status    := 'Exception'  ;
+		nt_rates_notification_rec_val(gv_no_notifications).problem_at:= 'Upload Process to Rates';
+END sp_out_rate_inj_parcle;
+
+PROCEDURE sp_out_rate_parcle
+(
+	pi_batch_id						IN VARCHAR2,
+	pi_file_name					IN VARCHAR2
+)
+IS
+	lv_error_message 	VARCHAR2(1000);
+	lv_channel_id		NUMBER;
+	lv_origin_country	NUMBER;
+	lv_warehouse_id		NUMBER;
+	lv_dest_country		NUMBER;
+	lv_currency			NUMBER;
+	lv_carrier_id		NUMBER;
+	lv_count			NUMBER;
+	lv_service_id		NUMBER;
+	lv_rate_seq			NUMBER;
+	lv_service_name		VARCHAR2(100);
+	lv_error_exists		NUMBER:=0;
+BEGIN
+
+	FOR parcle IN (SELECT * FROM t_out_rate_parcel_stg WHERE batch_id = pi_batch_id AND status = gv_inprocess_status)
+	LOOP
+
+		lv_error_message 	:=NULL;
+		lv_channel_id		:=NULL;
+		lv_origin_country	:=NULL;
+		lv_warehouse_id		:=NULL;
+		lv_dest_country		:=NULL;
+		lv_currency			:=NULL;
+		lv_carrier_id		:=NULL;
+		lv_service_id		:=NULL;
+
+		BEGIN
+			--Channel id
+			IF parcle.channel IS NOT NULL THEN
+				BEGIN
+					lv_channel_id:=gv_nt_channel(UPPER(TRIM(parcle.channel)));
+				EXCEPTION
+					WHEN OTHERS THEN
+						lv_error_message:='Channel doesnt exist in DB /';
+				END;
+			ELSE
+				lv_error_message:='Channel should not emtpy /';
+			END IF;
+
+			--Supplier --Means Carrier
+			IF parcle.supplier IS NOT NULL THEN
+				BEGIN
+					--First check in mapping table if not exists then check in carrier table
+					lv_carrier_id:=gv_nt_carrier(gv_nt_carrier_names(UPPER(TRIM(parcle.supplier))));
+				EXCEPTION
+					WHEN OTHERS THEN
+						BEGIN
+							lv_carrier_id:=gv_nt_carrier(UPPER(TRIM(parcle.supplier)));
+						EXCEPTION
+							WHEN OTHERS THEN
+								lv_error_message:=lv_error_message||'Supplier doesnt exist in DB /';
+						END;
+				END;
+			ELSE
+				lv_error_message:=lv_error_message||'Supplier should not emtpy /';
+			END IF;
+
+			--origin country
+			IF parcle.origin_country IS NOT NULL THEN
+				BEGIN
+					lv_origin_country:=gv_nt_country(UPPER(TRIM(parcle.origin_country)));
+				EXCEPTION
+					WHEN OTHERS THEN
+						lv_error_message:=lv_error_message||'Origin Country doesnt exist in DB /';
+				END;
+			ELSE
+				lv_error_message:=lv_error_message||'Origin Country should not emtpy /';
+			END IF;
+
+			--Destination country
+			IF parcle.dest_country IS NOT NULL THEN
+				BEGIN
+					lv_dest_country:=gv_nt_country(UPPER(TRIM(parcle.dest_country)));
+				EXCEPTION
+					WHEN OTHERS THEN
+						lv_error_message:=lv_error_message||'Destination Country doesnt exist in DB /';
+				END;
+			ELSE
+				lv_error_message:=lv_error_message||'Destination Country should not emtpy /';
+			END IF;
+
+			--warehouse id
+			IF parcle.origin_dc IS NOT NULL THEN
+				BEGIN
+					lv_warehouse_id:=gv_nt_warehouse(UPPER(TRIM(parcle.origin_dc)));
+				EXCEPTION
+					WHEN OTHERS THEN
+						lv_error_message:=lv_error_message||'Warehouse doesnt exist in DB /';
+				END;
+			ELSE
+				lv_error_message:=lv_error_message||'Warehouse should not empty/';
+			END IF;
+
+			--currency id
+			-- BEGIN
+				-- lv_currency:=gv_nt_currency(parcle.currency);
+			-- EXCEPTION
+				-- WHEN OTHERS THEN
+					-- lv_error_message:=lv_error_message||'Currency doesnt exist in DB /';
+			-- END;
+
+			BEGIN
+				EXECUTE IMMEDIATE 'SELECT fip_service_type FROM t_out_rates_services_mapping WHERE ship_type_id=:1 AND UPPER(TRIM(rates_service_type))=:2
+				 AND carrier_id=:3 AND warehouse_id=:4'
+				INTO lv_service_name USING 3,UPPER(TRIM(parcle.service_type)),lv_carrier_id,lv_warehouse_id;
+			EXCEPTION
+				WHEN OTHERS THEN
+					lv_service_name:=UPPER(TRIM(parcle.service_type));
+			END;
+
+			--Service id
+			IF lv_service_name IS NOT NULL THEN
+				BEGIN
+					lv_service_id:=gv_nt_service_id(lv_carrier_id||'#'||lv_warehouse_id||'#'||3||'#'||UPPER(TRIM(lv_service_name)));
+				EXCEPTION
+					WHEN OTHERS THEN
+						lv_error_message:=lv_error_message||'Service Name doesnt exist in DB /';
+				END;
+			ELSE
+				lv_error_message:=lv_error_message||'Service Name should not emtpy /';
+			END IF;
+
+			IF parcle.dest_zip IS NULL THEN
+				lv_error_message:=lv_error_message||'Dest zip should not empty /';
+			END IF;
+
+			IF parcle.ppp_del_1 IS NULL OR parcle.ppp_del_10 IS NULL OR  parcle.ppp_del_11 IS NULL OR  parcle.ppp_del_12 IS NULL OR
+				parcle.ppp_del_13 IS NULL OR  parcle.ppp_del_14 IS NULL OR  parcle.ppp_del_15 IS NULL OR  parcle.ppp_del_2 IS NULL OR
+				parcle.ppp_del_3 IS NULL OR  parcle.ppp_del_4 IS NULL OR  parcle.ppp_del_6 IS NULL OR parcle.ppp_del_7 IS NULL OR
+				parcle.ppp_del_8 IS NULL OR parcle.ppp_del_9 IS NULL OR parcle.ppp_del_more_15 IS NULL
+			THEN
+				lv_error_message:=lv_error_message||' PPP Del (1 to >15) Values should not empty /';
+			END IF;
+
+			IF parcle.valid_from IS NULL OR parcle.valid_to IS NULL THEN
+				lv_error_message:=lv_error_message||'/'||' Valid From or To Should not empty';
+			END IF;
+
+			IF parcle.valid_from > parcle.valid_to THEN
+				lv_error_message:=lv_error_message||'/'||' Valid From should not greater than Valid to date';
+			END IF;
+
+			UPDATE 	t_out_rate_parcel_stg
+			SET 	warehouse_id = lv_warehouse_id,
+					currency_id = 1 , --Default Currency
+					origin_country_id = lv_origin_country,
+					dest_country_id = lv_dest_country ,
+					carrier_id = lv_carrier_id,
+					channel_id = lv_channel_id,
+					shiptype_id = 3,
+					service_type_id = lv_service_id,
+					status = CASE WHEN lv_error_message IS NOT NULL THEN gv_error_status ELSE status END,
+					error_message = lv_error_message
+			WHERE  id  = parcle.id AND batch_id = parcle.batch_id;
+			COMMIT;
+
+			IF lv_error_message IS NOT NULL THEN
+				lv_error_exists:=1;
+			END IF;
+
+		EXCEPTION
+			WHEN OTHERS THEN
+				lv_error_message:=SUBSTR(SQLERRM,1,500);
+				UPDATE 	t_out_rate_parcel_stg
+				SET 	status = gv_error_status,
+						error_message = lv_error_message
+				WHERE  id  = parcle.id AND batch_id = parcle.batch_id	;
+				lv_error_exists:=1;
+				COMMIT;
+		END;
+
+	END LOOP;
+
+	--Duplicate Combination
+	EXECUTE IMMEDIATE 'UPDATE t_out_rate_parcel_stg SET status = '||gv_error_status||',error_message=error_message||''/Duplicate Rows exist''
+	WHERE rowid NOT IN (
+	SELECT max(rowid) FROM t_out_rate_parcel_stg WHERE batch_id=:2
+	GROUP BY '||gv_parcle_duplicate_record||') AND batch_id=:4' USING pi_batch_id,pi_batch_id;
+	COMMIT;
+
+	--Rates Insertion Eligibility Check:
+
+	EXECUTE IMMEDIATE 'SELECT COUNT(1) FROM t_out_rate_parcel_stg WHERE batch_id=:2 AND status=:3'INTO lv_count  USING pi_batch_id,gv_error_status;
+
+	--If there is no errors in previous Process
+	IF lv_count = 0 THEN
+		FOR parcle IN (SELECT * FROM t_out_rate_parcel_stg WHERE batch_id = pi_batch_id AND status = gv_inprocess_status)
+		LOOP
+			BEGIN
+				--Check Combination already exists or not
+				--If exists then inactive the existing rates
+				EXECUTE IMMEDIATE 'UPDATE t_rates rate SET active_status=''N'',
+						last_modified_by ='''||parcle.created_by||''',
+						modification_date = SYSDATE
+				WHERE 	active_status=:3
+						AND shiptype_id =:4
+						AND carrier_id =:5
+						AND service_id =:6
+						AND channel_id =:7
+						AND origin_country_id =:8
+						AND warehouse_id =:9
+						AND destination_country_id=:10
+						AND (
+							   (validity_start  BETWEEN :11 and :13)
+								OR
+								( validity_end  BETWEEN :14 and :15)
+								OR
+								( validity_start  BETWEEN :16 and :17)
+								OR
+								( validity_end  BETWEEN :18 and :19)
+							)
+						AND Postal_Codes=:20
+						RETURNING rates_id INTO :21
+						' USING 'Y',parcle.shiptype_id,parcle.carrier_id,parcle.service_type_id,
+						parcle.channel_id,parcle.origin_country_id,parcle.warehouse_id,parcle.dest_country_id,
+						parcle.valid_from, parcle.valid_to,parcle.valid_from, parcle.valid_to,parcle.valid_from, parcle.valid_to,
+						parcle.valid_from, parcle.valid_to,parcle.dest_zip
+						RETURNING BULK COLLECT INTO gv_nt_rates_id_val;
+
+				IF gv_nt_rates_id_val.COUNT>0 THEN
+					FORALL i IN gv_nt_rates_id_val.FIRST..gv_nt_rates_id_val.COUNT SAVE EXCEPTIONS
+					EXECUTE IMMEDIATE 'UPDATE t_rates_details s SET s.active_status=''N'' WHERE s.rates_id=:1 AND active_status=''Y''' USING gv_nt_rates_id_val(i);
+				END IF;
+
+
+				--Insert into Rates table
+				EXECUTE IMMEDIATE 'INSERT INTO t_rates(
+				rates_id,  shiptype_id, carrier_id, service_id, channel_id,  origin_country_id,
+				origin_warehouse_code, destination_country_id, zone_id, postal_codes, pallet_id,
+				validity_start, validity_end, currency_id, key_account,
+				creation_date, modification_date, last_modified_by, active_status, warehouse_id,origin_zip,origin_city,key_surc_key_cit,key_surc_top_ind,allocation_per,market_id)
+				VALUES(:1,:2,:3,:4,:5,:6,:7,:8,:9,:10,:11,:12,:13,:14,:15,:16,:17,:18,:19,:20,:21,:22,:23,:24,:26,99) RETURNING rates_id INTO :25'
+				USING rates_seq.NEXTVAL,parcle.shiptype_id,parcle.carrier_id,parcle.service_type_id,
+						parcle.channel_id,parcle.origin_country_id,'', parcle.dest_country_id,'',parcle.dest_zip,'',
+						parcle.valid_from, parcle.valid_to,parcle.currency_id,'',SYSDATE,SYSDATE,parcle.created_by,'Y',parcle.warehouse_id,'',
+						parcle.origin_city,parcle.key_surc_key_cit,parcle.key_surc_top_ind,parcle.allocation
+						RETURNING INTO lv_rate_seq;
+
+			--Insert into detail table
+			EXECUTE IMMEDIATE 'INSERT INTO t_rates_details
+			(
+				rates_det_id,rates_id,shiptype_id,rate_unit,low_unit_val,high_unit_val,ship_rate,currency_id,creation_date,
+				modification_date,last_modified_by,active_status,cost_type_id
+			)
+				SELECT rates_det_seq.NEXTVAL,'||lv_rate_seq||',3,''perParcel'',low_unit,high_unit,unit_val,'||parcle.currency_id||',SYSDATE,SYSDATE,'''||parcle.created_by||''',''Y'',
+				'||gv_parcle_ppp_costtype||'
+				FROM
+				(
+					SELECT 1 low_unit, 1 high_unit, ppp_del_1 unit_val FROM  t_out_rate_parcel_stg WHERE batch_id =:1 AND id=:2 AND ppp_del_1 IS NOT NULL
+					UNION
+					SELECT 2 low_unit, 2 high_unit, ppp_del_2 FROM  t_out_rate_parcel_stg WHERE batch_id =:3 AND id=:4 AND ppp_del_2 IS NOT NULL
+					UNION
+					SELECT 3 low_unit, 3 high_unit, ppp_del_3 FROM  t_out_rate_parcel_stg WHERE batch_id =:5 AND id=:6 AND ppp_del_3 IS NOT NULL
+					UNION
+					SELECT 4 low_unit, 4 high_unit, ppp_del_4 FROM  t_out_rate_parcel_stg WHERE batch_id =:7 AND id=:8 AND ppp_del_4 IS NOT NULL
+					UNION
+					SELECT 5 low_unit, 5 high_unit, pdp_del_5 FROM  t_out_rate_parcel_stg WHERE batch_id =:9 AND id=:10 AND pdp_del_5 IS NOT NULL
+					UNION
+					SELECT 6 low_unit, 6 high_unit, ppp_del_6 FROM  t_out_rate_parcel_stg WHERE batch_id =:11 AND id=:12 AND ppp_del_6 IS NOT NULL
+					UNION
+					SELECT 7 low_unit, 7 high_unit, ppp_del_7 FROM  t_out_rate_parcel_stg WHERE batch_id =:13 AND id=:14 AND ppp_del_7 IS NOT NULL
+					UNION
+					SELECT 8 low_unit, 8 high_unit, ppp_del_8 FROM  t_out_rate_parcel_stg WHERE batch_id = :15 AND id=:16 AND ppp_del_8 IS NOT NULL
+					UNION
+					SELECT 9 low_unit, 9 high_unit, ppp_del_9 FROM  t_out_rate_parcel_stg WHERE batch_id =:17 AND id=:18 AND ppp_del_9 IS NOT NULL
+					UNION
+					SELECT 10 low_unit, 10 high_unit, ppp_del_10 FROM  t_out_rate_parcel_stg WHERE batch_id =:19 AND id=:20 AND ppp_del_10 IS NOT NULL
+					UNION
+					SELECT 11 low_unit, 11 high_unit, ppp_del_11 FROM  t_out_rate_parcel_stg WHERE batch_id =:21 AND id=:22 AND ppp_del_11 IS NOT NULL
+				)
+				' USING parcle.batch_id,parcle.id, parcle.batch_id,parcle.id,parcle.batch_id,parcle.id,parcle.batch_id,parcle.id,parcle.batch_id,parcle.id,
+				        parcle.batch_id,parcle.id,parcle.batch_id,parcle.id,parcle.batch_id,parcle.id,parcle.batch_id,parcle.id,parcle.batch_id,parcle.id,
+						parcle.batch_id,parcle.id;
+
+			EXECUTE IMMEDIATE 'INSERT INTO t_rates_details
+			(
+				rates_det_id,rates_id,shiptype_id,rate_unit,low_unit_val,high_unit_val,ship_rate,currency_id,creation_date,
+				modification_date,last_modified_by,active_status,cost_type_id
+			)
+				SELECT rates_det_seq.NEXTVAL,'||lv_rate_seq||',3,''perParcel'',low_unit,high_unit,unit_val,'||parcle.currency_id||',SYSDATE,SYSDATE,'''||parcle.created_by||''',''Y'',
+				'||gv_parcle_ppp_costtype||'
+				FROM
+				(
+					SELECT 12 low_unit, 12 high_unit, ppp_del_12 unit_val FROM  t_out_rate_parcel_stg WHERE batch_id =:3 AND id=:4 AND ppp_del_12 IS NOT NULL
+					UNION
+					SELECT 13 low_unit, 13 high_unit, ppp_del_13 FROM  t_out_rate_parcel_stg WHERE batch_id =:5 AND id=:6 AND ppp_del_13 IS NOT NULL
+					UNION
+					SELECT 14 low_unit, 14 high_unit, ppp_del_14 FROM  t_out_rate_parcel_stg WHERE batch_id =:7 AND id=:8 AND ppp_del_14 IS NOT NULL
+					UNION
+					SELECT 15 low_unit, 15 high_unit, ppp_del_15 FROM  t_out_rate_parcel_stg WHERE batch_id =:9 AND id=:10 AND ppp_del_15 IS NOT NULL
+					UNION
+					SELECT 16 low_unit, 9999 high_unit, ppp_del_more_15 FROM  t_out_rate_parcel_stg WHERE batch_id =:11 AND id=:12 AND ppp_del_more_15 IS NOT NULL
+				)
+				' USING parcle.batch_id,parcle.id, parcle.batch_id,parcle.id,parcle.batch_id,parcle.id,parcle.batch_id,parcle.id,parcle.batch_id,parcle.id;
+
+
+			EXECUTE IMMEDIATE 'INSERT INTO t_rates_details
+			(
+				rates_det_id,rates_id,shiptype_id,rate_unit,low_unit_val,high_unit_val,ship_rate,currency_id,creation_date,
+				modification_date,last_modified_by,active_status,cost_type_id
+			)
+				SELECT rates_det_seq.NEXTVAL,'||lv_rate_seq||',3,unit_type,low_unit,high_unit,unit_val,'||parcle.currency_id||',SYSDATE,SYSDATE,'''||parcle.created_by||''',''Y'',
+				cost_type
+				FROM
+				(
+					SELECT 0 low_unit, 0 high_unit, dscn_surc_pudo_ppp unit_val,'||gv_parcle_ppp_pud||' cost_type,''perParcel'' unit_type FROM  t_out_rate_parcel_stg WHERE batch_id =:3 AND id=:4 AND dscn_surc_pudo_ppp IS NOT NULL
+					UNION
+					SELECT 8 low_unit, 9.3 high_unit, dscn_surc_time_0800_0930,'||gv_parcle_dsc_0800_0930||',''perShipment'' FROM  t_out_rate_parcel_stg WHERE batch_id =:5 AND id=:6 AND dscn_surc_time_0800_0930 IS NOT NULL
+					UNION
+					SELECT 0 low_unit, 7 high_unit, dscn_surc_before_0700,'||gv_parcle_dsc_before_0700||',''perShipment''  FROM  t_out_rate_parcel_stg WHERE batch_id =:7 AND id=:8 AND dscn_surc_before_0700 IS NOT NULL
+					UNION
+					SELECT 7 low_unit, 10 high_unit, dscn_surc_time_0700_1000,'||gv_parcle_dsc_0700_1000||',''perShipment''  FROM  t_out_rate_parcel_stg WHERE batch_id =:9 AND id=:10 AND dscn_surc_time_0700_1000 IS NOT NULL
+					UNION
+					SELECT 10.01 low_unit, 12 high_unit, dscn_surc_time_1001_1200,'||gv_parcel_dsc_1001_1200||',''perShipment''  FROM  t_out_rate_parcel_stg WHERE batch_id =:11 AND id=:12 AND dscn_surc_time_1001_1200 IS NOT NULL
+					UNION
+					SELECT 18.01 low_unit, 21 high_unit, dscn_surc_time_1801_2100 unit_val,'||gv_parcle_dsc_1801_2100||',''perShipment''  cost_type FROM  t_out_rate_parcel_stg WHERE batch_id =:13 AND id=:14 AND dscn_surc_time_1801_2100 IS NOT NULL
+					UNION
+					SELECT 21.01 low_unit, 7 high_unit, dscn_surc_time_2101_0700,'||gv_parcle_dsc_2101_0700||',''perShipment''  FROM  t_out_rate_parcel_stg WHERE batch_id =:15 AND id=:16 AND dscn_surc_time_2101_0700 IS NOT NULL
+					UNION
+					SELECT 0 low_unit, 0 high_unit, dscn_surc_same_del,'||gv_parcle_dsc_same_day_del||',''perParcel''  FROM  t_out_rate_parcel_stg WHERE batch_id =:17 AND id=:18 AND dscn_surc_same_del IS NOT NULL
+					UNION
+					SELECT 0 low_unit, 0 high_unit, dscn_surc_saturday_del,'||gv_parcle_dsc_saturday_del||',''perParcel'' FROM  t_out_rate_parcel_stg WHERE batch_id =:19 AND id=:20 AND dscn_surc_saturday_del IS NOT NULL
+					UNION
+					SELECT 0 low_unit, 0 high_unit, dscn_surc_sunday_del,'||gv_parcle_dsc_sunday_del||',''perParcel'' FROM  t_out_rate_parcel_stg WHERE batch_id =:21 AND id=:22 AND dscn_surc_sunday_del IS NOT NULL
+					UNION
+                    SELECT 0 low_unit, 0 high_unit, codsurcharge,'||gv_parcle_cod_surcharge||',''perParcel''  FROM  t_out_rate_parcel_stg WHERE batch_id =:23 AND id=:24 AND codsurcharge IS NOT NULL
+                    UNION
+                    SELECT 0 low_unit, 0 high_unit, shipfromstore,'||gv_parcle_store_charge||',''perParcel''  FROM  t_out_rate_parcel_stg WHERE batch_id =:25 AND id=:26 AND shipfromstore IS NOT NULL
+				)
+				' USING parcle.batch_id,parcle.id, parcle.batch_id,parcle.id,parcle.batch_id,parcle.id,parcle.batch_id,parcle.id,
+					    parcle.batch_id,parcle.id, parcle.batch_id,parcle.id,parcle.batch_id,parcle.id,parcle.batch_id,parcle.id,
+						parcle.batch_id,parcle.id,parcle.batch_id,parcle.id,parcle.batch_id,parcle.id,parcle.batch_id,parcle.id;
+
+			EXECUTE IMMEDIATE 'INSERT INTO t_rates_details
+			(
+				rates_det_id,rates_id,shiptype_id,rate_unit,low_unit_val,high_unit_val,ship_rate,currency_id,creation_date,
+				modification_date,last_modified_by,active_status,cost_type_id
+			)
+				SELECT rates_det_seq.NEXTVAL,'||lv_rate_seq||',3,''perParcel'',low_unit,high_unit,unit_val,'||parcle.currency_id||',SYSDATE,SYSDATE,'''||parcle.created_by||''',''Y'',
+				cost_type
+				FROM
+				(
+					SELECT 0 low_unit, 0 high_unit, dscn_surc_selective_win unit_val,'||gv_parcle_dsc_sel_window||' cost_type FROM  t_out_rate_parcel_stg WHERE batch_id =:3 AND id=:4 AND dscn_surc_selective_win IS NOT NULL
+					UNION
+					SELECT 0 low_unit, 0 high_unit, dscn_surc_date_del,'||gv_parcle_dsc_specif_del||' FROM  t_out_rate_parcel_stg WHERE batch_id =:5 AND id=:6 AND dscn_surc_date_del IS NOT NULL
+					UNION
+					SELECT 0 low_unit, 0 high_unit, dscn_surc_co2_del,'||gv_parcle_dsc_co2_neu_del||' FROM  t_out_rate_parcel_stg WHERE batch_id =:7 AND id=:8 AND dscn_surc_co2_del IS NOT NULL
+					UNION
+					SELECT 0 low_unit, 0 high_unit, return_ppp_pudo,'||gv_parcle_dsc_ppp_dc||' FROM  t_out_rate_parcel_stg WHERE batch_id =:9 AND id=:10 AND return_ppp_pudo IS NOT NULL
+					UNION
+					SELECT 0 low_unit, 0 high_unit, return_ppp_home_pick,'||gv_parcle_dsc_pick_dc||' FROM  t_out_rate_parcel_stg WHERE batch_id =:11 AND id=:12 AND return_ppp_home_pick IS NOT NULL
+				)
+			' USING parcle.batch_id,parcle.id, parcle.batch_id,parcle.id,parcle.batch_id,parcle.id,parcle.batch_id,parcle.id,
+					    parcle.batch_id,parcle.id;
+			--COMMIT;
+			EXCEPTION
+				WHEN OTHERS THEN
+					ROLLBACK;
+					lv_error_message:=SUBSTR(DBMS_UTILITY.FORMAT_ERROR_BACKTRACE||'-'||SQLERRM,1,500);
+					UPDATE t_out_rate_parcel_stg SET status=gv_error_status,error_message=lv_error_message WHERE batch_id =parcle.batch_id AND id=parcle.id;
+					COMMIT;
+					lv_error_exists:=1;
+					EXIT;
+			END;
+		END LOOP;
+	ELSE
+		lv_error_exists:=1;
+	END IF;
+
+	IF lv_error_exists = 1 THEN
+		UPDATE t_out_rate_parcel_stg SET status=gv_error_status WHERE batch_id =pi_batch_id;
+		COMMIT;
+	ELSE
+		UPDATE t_out_rate_parcel_stg SET status=gv_process_completed WHERE batch_id =pi_batch_id;
+		COMMIT;
+	END IF;
+
+		gv_no_notifications:=nt_rates_notification_rec_val.COUNT+1;
+		nt_rates_notification_rec_val.EXTEND;
+
+		nt_rates_notification_rec_val(gv_no_notifications).batch_id  := pi_batch_id;
+		nt_rates_notification_rec_val(gv_no_notifications).ship_type := 'Parcle';
+		nt_rates_notification_rec_val(gv_no_notifications).file_name := pi_file_name;
+		nt_rates_notification_rec_val(gv_no_notifications).status    := CASE WHEN lv_error_exists=1 THEN 'Error' ELSE 'Success' END;
+		nt_rates_notification_rec_val(gv_no_notifications).problem_at:= 'Upload Process to Rates';
+
+EXCEPTION
+	WHEN OTHERS THEN
+		pkg_common_util.pr_error_log
+		(
+			p_event_id        => NULL,
+			p_error_type      => pkg_common_util.v_technical_error,
+			p_error_process   => pkg_common_util.v_inb_err_process_inld,
+			p_log_level       => pkg_common_util.v_error_5,
+			p_log_message     => 'Error at PARCLE Rates Upload:'||SUBSTR(DBMS_UTILITY.FORMAT_ERROR_BACKTRACE||'-'||SQLERRM,1,500)||'-Batch id:'||pi_batch_id,--v_err_msg,
+			p_created_by      => v_interface_name
+		);
+
+		gv_no_notifications:=nt_rates_notification_rec_val.COUNT+1;
+		nt_rates_notification_rec_val.EXTEND;
+
+		nt_rates_notification_rec_val(gv_no_notifications).batch_id  := pi_batch_id;
+		nt_rates_notification_rec_val(gv_no_notifications).ship_type := 'Parcle';
+		nt_rates_notification_rec_val(gv_no_notifications).file_name := pi_file_name;
+		nt_rates_notification_rec_val(gv_no_notifications).status    := 'Exception';
+		nt_rates_notification_rec_val(gv_no_notifications).problem_at:= 'Upload Process to Rates';
+
+END sp_out_rate_parcle;
+
+PROCEDURE sp_out_rate_eCom
+(
+	pi_batch_id						IN VARCHAR2,
+	pi_file_name					IN VARCHAR2
+)
+IS
+	lv_error_message 	VARCHAR2(1000);
+	lv_channel_id		NUMBER;
+	lv_origin_country	NUMBER;
+	lv_warehouse_id		NUMBER;
+	lv_dest_country		NUMBER;
+	lv_currency			NUMBER;
+	lv_carrier_id		NUMBER;
+	lv_count			NUMBER;
+	lv_service_id_1		NUMBER;
+	lv_service_id_2		NUMBER;
+	lv_rate_seq			NUMBER;
+	lv_service_name_1	VARCHAR2(100);
+	lv_service_name_2   VARCHAR2(100);
+	lv_error_exists		NUMBER:=0;
+	lv_sql			VARCHAR2(4000);
+
+BEGIN
+
+	FOR eCom IN (SELECT * FROM t_out_rates_eCom_stg WHERE batch_id = pi_batch_id AND status = gv_inprocess_status)
+	LOOP
+
+		lv_error_message 	:=NULL;
+		lv_channel_id		:=NULL;
+		lv_origin_country	:=NULL;
+		lv_warehouse_id		:=NULL;
+		lv_dest_country		:=NULL;
+		lv_currency			:=NULL;
+		lv_carrier_id		:=NULL;
+		lv_service_id_1		:=NULL;
+        lv_service_id_2     :=NULL;
+
+BEGIN
+			--Channel id
+			IF eCom.channel IS NOT NULL THEN
+				BEGIN
+					lv_channel_id:=gv_nt_channel(UPPER(TRIM(eCom.channel)));
+				EXCEPTION
+					WHEN OTHERS THEN
+						lv_error_message:='Channel doesnt exist in DB /';
+				END;
+			ELSE
+				lv_error_message:='Channel should not emtpy /';
+			END IF;
+
+			--Supplier --Means Carrier
+			IF eCom.supplier IS NOT NULL THEN
+				BEGIN
+					--First check in mapping table if not exists then check in carrier table
+					lv_carrier_id:=gv_nt_carrier(gv_nt_carrier_names(UPPER(TRIM(eCom.supplier))));
+				EXCEPTION
+					WHEN OTHERS THEN
+						BEGIN
+							lv_carrier_id:=gv_nt_carrier(UPPER(TRIM(eCom.supplier)));
+						EXCEPTION
+							WHEN OTHERS THEN
+								lv_error_message:=lv_error_message||'Supplier doesnt exist in DB /';
+						END;
+				END;
+			ELSE
+				lv_error_message:=lv_error_message||'Supplier should not emtpy /';
+			END IF;
+
+			--origin country
+			IF eCom.origin_country IS NOT NULL THEN
+				BEGIN
+					lv_origin_country:=gv_nt_country(UPPER(TRIM(eCom.origin_country)));
+				EXCEPTION
+					WHEN OTHERS THEN
+						lv_error_message:=lv_error_message||'Origin Country doesnt exist in DB /';
+				END;
+			ELSE
+				lv_error_message:=lv_error_message||'Origin Country should not emtpy /';
+			END IF;
+
+			--Destination country
+			IF eCom.TO_COUNTRY_CODE IS NOT NULL THEN
+				BEGIN
+					lv_dest_country:=gv_nt_country(UPPER(TRIM(eCom.TO_COUNTRY_CODE)));
+				EXCEPTION
+					WHEN OTHERS THEN
+						lv_error_message:=lv_error_message||'Destination Country doesnt exist in DB /';
+				END;
+			ELSE
+				lv_error_message:=lv_error_message||'Destination Country should not emtpy /';
+			END IF;
+
+			--warehouse id
+			IF eCom.origin_dc IS NOT NULL THEN
+				BEGIN
+					lv_warehouse_id:=gv_nt_warehouse(UPPER(TRIM(eCom.origin_dc)));
+				EXCEPTION
+					WHEN OTHERS THEN
+						lv_error_message:=lv_error_message||'Warehouse doesnt exist in DB /';
+				END;
+			ELSE
+				lv_error_message:=lv_error_message||'Warehouse should not empty/';
+			END IF;
+
+			--Service Type Mapping --Residential Address
+			BEGIN
+				EXECUTE IMMEDIATE 'SELECT fip_service_type FROM t_out_rates_services_mapping WHERE ship_type_id=:1 AND UPPER(TRIM(rates_service_type))=:2
+				 AND carrier_id=:3 AND warehouse_id=:4'
+				INTO lv_service_name_1 USING 3,UPPER(TRIM(eCom.service_name_1)),lv_carrier_id,lv_warehouse_id;--3,Residential Address,7,1-->Normal Parcel
+			EXCEPTION
+				WHEN OTHERS THEN
+					lv_service_name_1:=UPPER(TRIM(eCom.service_name_1));
+			END;
+
+			--Service id --Residential Address
+			IF lv_service_name_1 IS NOT NULL THEN
+				BEGIN
+					lv_service_id_1:=gv_nt_service_id(lv_carrier_id||'#'||lv_warehouse_id||'#'||3||'#'||UPPER(TRIM(lv_service_name_1)));
+				EXCEPTION
+					WHEN OTHERS THEN
+						lv_error_message:=lv_error_message||'Service Name doesnt exist in DB /';
+				END;
+			ELSE
+				lv_error_message:=lv_error_message||'Service Name should not emtpy /';
+			END IF;
+
+			--Service Type Mapping --PUDO
+			BEGIN
+				EXECUTE IMMEDIATE 'SELECT fip_service_type FROM t_out_rates_services_mapping WHERE ship_type_id=:1 AND UPPER(TRIM(rates_service_type))=:2
+				 AND carrier_id=:3 AND warehouse_id=:4'
+				INTO lv_service_name_2 USING 3,UPPER(TRIM(eCom.service_name_2)),lv_carrier_id,lv_warehouse_id;--3,Residential Address,7,1-->Normal Parcel
+			EXCEPTION
+				WHEN OTHERS THEN
+					lv_service_name_2:=UPPER(TRIM(eCom.service_name_2));
+			END;
+
+			--Service id --PUDO
+			IF lv_service_name_2 IS NOT NULL THEN
+				BEGIN
+					lv_service_id_2:=gv_nt_service_id(lv_carrier_id||'#'||lv_warehouse_id||'#'||3||'#'||UPPER(TRIM(lv_service_name_2)));
+				EXCEPTION
+					WHEN OTHERS THEN
+						lv_error_message:=lv_error_message||'Service Name doesnt exist in DB /';
+				END;
+			ELSE
+				lv_error_message:=lv_error_message||'Service Name should not emtpy /';
+			END IF;
+
+			IF eCom.dest_zip IS NULL THEN
+				lv_error_message:=lv_error_message||'Dest zip should not empty /';
+			END IF;
+
+
+			IF eCom.UPTO_1KG IS NULL OR eCom.UPTO_3KG IS NULL OR  eCom.MORE_THAN_3KG IS NULL OR  eCom.STD_PPP_UPTO_1KG IS NULL OR
+				eCom.STD_PPP_UPTO_3KG IS NULL OR  eCom.STD_PPP_MORE_THAN_3KG IS NULL
+			THEN
+				lv_error_message:=lv_error_message||'Weight values should not empty /';
+			END IF;
+
+			IF eCom.valid_from IS NULL OR eCom.valid_to IS NULL THEN
+				lv_error_message:=lv_error_message||'/'||' Valid From or To Should not empty';
+			END IF;
+
+			IF eCom.valid_from > eCom.valid_to THEN
+				lv_error_message:=lv_error_message||'/'||' Valid From should not greater than Valid to date';
+			END IF;
+
+            dbms_output.put_line('Before Updating Stg table');
+
+			UPDATE 	t_out_rates_eCom_stg
+			SET 	warehouse_id = lv_warehouse_id,
+					currency_id = 1 , --Default Currency
+					origin_country_id = lv_origin_country,
+					dest_country_id = lv_dest_country ,
+					carrier_id = lv_carrier_id,
+					channel_id = lv_channel_id,
+					shiptype_id = 3,
+                    STD_PPP_UPTO_1KG=NVL(STD_PPP_UPTO_1KG,0),
+                    STD_PPP_UPTO_3KG=NVL(STD_PPP_UPTO_3KG,0),
+                    STD_PPP_MORE_THAN_3KG=NVL(STD_PPP_MORE_THAN_3KG,0),
+                    PUD_PPP_UPTO_1KG=NVL(PUD_PPP_UPTO_1KG,0),
+                    PUD_PPP_UPTO_3KG=NVL(PUD_PPP_UPTO_3KG,0),
+                    PUD_PPP_MORE_THAN_3KG=NVL(PUD_PPP_MORE_THAN_3KG,0),
+					service_type_id_1 = lv_service_id_1,
+					service_type_id_2 = lv_service_id_2,
+					status = CASE WHEN lv_error_message IS NOT NULL THEN gv_error_status ELSE status END,
+					error_message = lv_error_message
+			WHERE  id  = eCom.id AND batch_id = eCom.batch_id;
+			COMMIT;
+
+             dbms_output.put_line('After Updating Stg table');
+
+			IF lv_error_message IS NOT NULL THEN
+				lv_error_exists:=1;
+			END IF;
+
+			EXCEPTION
+			WHEN OTHERS THEN
+				lv_error_message:=SUBSTR(SQLERRM,1,500);
+				UPDATE 	t_out_rates_eCom_stg
+				SET 	status = gv_error_status,
+						error_message = lv_error_message
+				WHERE  id  = eCom.id AND batch_id = eCom.batch_id;
+				lv_error_exists:=1;
+				COMMIT;
+		END;
+
+	END LOOP;
+
+
+    dbms_output.put_line('Before Duplicate Combination ');
+	--Duplicate Combination
+
+	EXECUTE IMMEDIATE 'UPDATE t_out_rates_eCom_stg SET status = '||gv_error_status||',error_message=error_message||''/Duplicate Rows exist''
+	WHERE rowid NOT IN (
+	SELECT max(rowid) FROM t_out_rates_eCom_stg WHERE batch_id=:2
+	GROUP BY '||gv_eCom_duplicate_record||') AND batch_id=:4' USING pi_batch_id,pi_batch_id;
+	COMMIT;
+
+    dbms_output.put_line('After Duplicate Combination');
+
+	--Rates Insertion Eligibility Check:
+     dbms_output.put_line('Before Execute Immediate');
+
+	EXECUTE IMMEDIATE 'SELECT COUNT(1) FROM t_out_rates_eCom_stg WHERE batch_id=:2 AND status=:3'INTO lv_count  USING pi_batch_id,gv_error_status;
+dbms_output.put_line('After Execute Immediate');
+dbms_output.put_line('Value of' || lv_count);
+	--If there is no errors in previous Process
+	IF lv_count = 0
+
+    THEN
+    dbms_output.put_line('Value of' || lv_count);
+		FOR eCom IN (SELECT * FROM t_out_rates_eCom_stg WHERE batch_id = pi_batch_id AND status = gv_inprocess_status)
+		LOOP
+			BEGIN
+				--Check Combination already exists or not
+				--If exists then inactive the existing rates
+				EXECUTE IMMEDIATE 'UPDATE t_rates rate SET active_status=''N'',
+						last_modified_by ='''||eCom.created_by||''',
+						modification_date = SYSDATE
+				WHERE 	active_status=:3
+						AND shiptype_id =:4
+						AND carrier_id =:5
+						AND (service_id =:6 OR service_id= :21)
+						AND channel_id =:7
+						AND origin_country_id =:8
+						AND warehouse_id =:9
+						AND destination_country_id=:10
+						AND (
+							   (validity_start  BETWEEN :11 and :13)
+								OR
+								( validity_end  BETWEEN :14 and :15)
+								OR
+								( validity_start  BETWEEN :16 and :17)
+								OR
+								( validity_end  BETWEEN :18 and :19)
+							)
+						AND Postal_Codes=:20
+						RETURNING rates_id INTO :22
+						' USING 'Y',eCom.shiptype_id,eCom.carrier_id,eCom.service_type_id_1,eCom.service_type_id_2,
+						eCom.channel_id,eCom.origin_country_id,eCom.warehouse_id,eCom.dest_country_id,
+						eCom.valid_from, eCom.valid_to,eCom.valid_from, eCom.valid_to,eCom.valid_from, eCom.valid_to,
+						eCom.valid_from, eCom.valid_to,eCom.dest_zip
+						RETURNING BULK COLLECT INTO gv_nt_rates_id_val;--check for this variable
+
+				IF gv_nt_rates_id_val.COUNT>0 THEN
+                dbms_output.put_line ('If count of gv_nt_rates_id_val is greater than 0');
+					FORALL i IN gv_nt_rates_id_val.FIRST..gv_nt_rates_id_val.COUNT SAVE EXCEPTIONS
+					EXECUTE IMMEDIATE 'UPDATE t_rates_details s SET s.active_status=''N'' WHERE s.rates_id=:1 AND active_status=''Y''' USING gv_nt_rates_id_val(i);
+				END IF;
+
+                    dbms_output.put_line ('Before Inserting t_rates');
+				--Insert into Rates table
+
+        FOR serv in (SELECT service_type_id_1 service_type_id ,ser.service_name
+                     FROM t_out_rates_eCom_stg stg, t_service ser
+                     where batch_id=pi_batch_id AND service_type_id_1 is NOT NULL
+                     and stg.service_type_id_1 = ser.service_id
+                     and stg.carrier_id=ecom.carrier_id
+                     and stg.warehouse_id=ecom.warehouse_id
+                    UNION
+                    SELECT service_type_id_2 service_type_id , ser.service_name
+                    FROM t_out_rates_eCom_stg stg, t_service ser
+                    where batch_id=pi_batch_id AND service_type_id_2 is NOT NULL
+                    and stg.service_type_id_2 = ser.service_id
+                    and stg.carrier_id=ecom.carrier_id
+                    and stg.warehouse_id=ecom.warehouse_id)
+
+                LOOP
+
+
+        --Insert into Rates table
+				EXECUTE IMMEDIATE 'INSERT INTO t_rates(
+				rates_id,  shiptype_id, carrier_id, service_id, channel_id,  origin_country_id,
+				origin_warehouse_code, destination_country_id, zone_id, postal_codes, pallet_id,
+				validity_start, validity_end, currency_id, key_account,
+				creation_date, modification_date, last_modified_by, active_status, warehouse_id,key_surc_key_cit,key_surc_top_ind,origin_zip,allocation_per,
+				market_id,origin_city)
+				VALUES(:1,:2,:3,:4,:5,:6,:7,:8,:9,:10,:11,:12,:13,:14,:15,:16,:17,:18,:19,:20,:22,:23,:24,:25,99,:26) RETURNING rates_id INTO :21'
+				USING rates_seq.NEXTVAL,ECOM.SHIPTYPE_ID,ECOM.carrier_id,serv.service_type_id,
+						ECOM.channel_id,ECOM.origin_country_id,ECOM.origin_dc, ECOM.dest_country_id,'',ECOM.dest_zip,'',
+						ECOM.valid_from, ECOM.valid_to,ECOM.currency_id,'',SYSDATE,SYSDATE,ECOM.created_by,'Y',ECOM.warehouse_id,
+						'',ECOM.KEY_SURC_TOP_IND,ECOM.ORIGIN_ZIP ,ECOM.ALLOCATION,ECOM.ORIGIN_CITY
+						RETURNING INTO lv_rate_seq;
+
+
+				--Insert into detail table
+                --Same day delivery
+			EXECUTE IMMEDIATE 'INSERT INTO t_rates_details
+			(
+				rates_det_id,rates_id,shiptype_id,rate_unit,low_unit_val,high_unit_val,ship_rate,currency_id,creation_date,
+				modification_date,last_modified_by,active_status,cost_type_id
+			)
+				SELECT rates_det_seq.NEXTVAL,'||lv_rate_seq||',3,''perKGrange'',low_unit,high_unit,unit_val,'||eCom.currency_id||',SYSDATE,SYSDATE,'''||eCom.created_by||''',''Y'',
+				'||gv_eCom_dsc_same_day_del||'
+				FROM
+				(
+                SELECT 0 low_unit, 1 high_unit, nvl(SURCHARGE_SAMEDAY_DEL,0) unit_val FROM  t_out_rates_eCom_stg WHERE batch_id =:1 AND id=:2
+				)
+				' USING eCom.batch_id,eCom.id;
+
+                --Insert into detail table
+                --Sunday delivery
+            EXECUTE IMMEDIATE 'INSERT INTO t_rates_details
+			(
+				rates_det_id,rates_id,shiptype_id,rate_unit,low_unit_val,high_unit_val,ship_rate,currency_id,creation_date,
+				modification_date,last_modified_by,active_status,cost_type_id
+			)
+				SELECT rates_det_seq.NEXTVAL,'||lv_rate_seq||',3,''perKGrange'',low_unit,high_unit,unit_val,'||eCom.currency_id||',SYSDATE,SYSDATE,'''||eCom.created_by||''',''Y'',
+				'||gv_eCom_dsc_sunday_del||'
+				FROM
+				(
+                SELECT 0 low_unit, 1 high_unit, nvl(SURCHARGE_SUNDAY_DEL,0) unit_val FROM  t_out_rates_eCom_stg WHERE batch_id =:1 AND id=:2
+				)
+				' USING eCom.batch_id,eCom.id;
+
+                --Insert into detail table
+                --Evening delivery
+            EXECUTE IMMEDIATE 'INSERT INTO t_rates_details
+			(
+				rates_det_id,rates_id,shiptype_id,rate_unit,low_unit_val,high_unit_val,ship_rate,currency_id,creation_date,
+				modification_date,last_modified_by,active_status,cost_type_id
+			)
+				SELECT rates_det_seq.NEXTVAL,'||lv_rate_seq||',3,''perKGrange'',low_unit,high_unit,unit_val,'||eCom.currency_id||',SYSDATE,SYSDATE,'''||eCom.created_by||''',''Y'',
+				'||gv_eCom_dsc_evening_del||'
+				FROM
+				(
+                SELECT 0 low_unit, 9999 high_unit, nvl(SURCHARGE_EVENING_DEL,0) unit_val FROM  t_out_rates_eCom_stg WHERE batch_id =:1 AND id=:2
+				)
+				' USING eCom.batch_id,eCom.id;
+
+                --Insert into detail table
+                --COD Surcharge
+            EXECUTE IMMEDIATE 'INSERT INTO t_rates_details
+			(
+				rates_det_id,rates_id,shiptype_id,rate_unit,low_unit_val,high_unit_val,ship_rate,currency_id,creation_date,
+				modification_date,last_modified_by,active_status,cost_type_id
+			)
+				SELECT rates_det_seq.NEXTVAL,'||lv_rate_seq||',3,''perKGrange'',low_unit,high_unit,unit_val,'||eCom.currency_id||',SYSDATE,SYSDATE,'''||eCom.created_by||''',''Y'',
+				'||gv_eCom_cod_surcharge||'
+				FROM
+				(
+                SELECT 0 low_unit, 9999 high_unit, nvl(SURCHARGE_COD,0) unit_val FROM  t_out_rates_eCom_stg WHERE batch_id =:1 AND id=:2
+				)
+				' USING eCom.batch_id,eCom.id;
+
+                --Insert into detail table
+                --Price Per Parcel
+                --Residential Address
+            IF
+            serv.service_name='Home Delivery'
+            and
+            eCom.STD_PPP_UPTO_1KG is NOT NULL and eCom.STD_PPP_UPTO_3KG is NOT NULL and eCom.STD_PPP_MORE_THAN_3KG is NOT NULL
+            THEN
+                EXECUTE IMMEDIATE 'INSERT INTO t_rates_details
+			(
+				rates_det_id,rates_id,shiptype_id,rate_unit,low_unit_val,high_unit_val,ship_rate,currency_id,creation_date,
+				modification_date,last_modified_by,active_status,cost_type_id
+			)
+				SELECT rates_det_seq.NEXTVAL,'||lv_rate_seq||',3,''perKGrange'',low_unit,high_unit,unit_val,'||eCom.currency_id||',SYSDATE,SYSDATE,'''||eCom.created_by||''',''Y'',
+				'||gv_eCom_per_kg_range||'
+				FROM
+				(
+                SELECT 0 low_unit, 1 high_unit, STD_PPP_UPTO_1KG unit_val FROM  t_out_rates_eCom_stg WHERE batch_id =:1 AND id=:2
+                UNION
+                SELECT 1.01 low_unit, 3 high_unit, STD_PPP_UPTO_3KG FROM  t_out_rates_eCom_stg WHERE batch_id =:3 AND id=:4
+                UNION
+                SELECT 3.01 low_unit, 9999 high_unit,STD_PPP_MORE_THAN_3KG FROM  t_out_rates_eCom_stg WHERE batch_id =:5 AND id=:6
+				)
+				' USING eCom.batch_id,eCom.id, eCom.batch_id,eCom.id,eCom.batch_id,eCom.id;
+
+                ELSE
+                 lv_error_message:='STD_PPP_UPTO_1KG,STD_PPP_UPTO_3KG,STD_PPP_MORE_THAN_3KG VALUES ARE EMPTY';
+                END IF;
+
+                 --Insert into detail table
+                 --Price Per Parcel
+                IF
+                serv.service_name='PUDO'
+                and
+                eCom.PUD_PPP_UPTO_1KG is not null and eCom.PUD_PPP_UPTO_3KG is not null and eCom.PUD_PPP_MORE_THAN_3KG is not null
+                THEN
+                EXECUTE IMMEDIATE 'INSERT INTO t_rates_details
+			(
+				rates_det_id,rates_id,shiptype_id,rate_unit,low_unit_val,high_unit_val,ship_rate,currency_id,creation_date,
+				modification_date,last_modified_by,active_status,cost_type_id
+			)
+				SELECT rates_det_seq.NEXTVAL,'||lv_rate_seq||',3,''perKGrange'',low_unit,high_unit,unit_val,'||eCom.currency_id||',SYSDATE,SYSDATE,'''||eCom.created_by||''',''Y'',
+				'||gv_eCom_per_kg_range||'
+				FROM
+				(
+                SELECT 0 low_unit, 1 high_unit, PUD_PPP_UPTO_1KG unit_val FROM  t_out_rates_eCom_stg WHERE batch_id =:1 AND id=:2
+                UNION
+                SELECT 1.01 low_unit, 3 high_unit, PUD_PPP_UPTO_3KG FROM  t_out_rates_eCom_stg WHERE batch_id =:3 AND id=:4
+                UNION
+                SELECT 3.01 low_unit, 9999 high_unit,PUD_PPP_MORE_THAN_3KG FROM  t_out_rates_eCom_stg WHERE batch_id =:5 AND id=:6
+				)
+				' USING eCom.batch_id,eCom.id, eCom.batch_id,eCom.id,eCom.batch_id,eCom.id;
+
+                ELSE
+                lv_error_message:='PUD_PPP_UPTO_1KG,PUD_PPP_UPTO_3KG,PUD_PPP_MORE_THAN_3KG ARE EMPTY';
+                END IF;
+			END LOOP;
+
+			EXCEPTION
+				WHEN OTHERS THEN
+					ROLLBACK;
+
+					lv_error_message:=SUBSTR(DBMS_UTILITY.FORMAT_ERROR_BACKTRACE||'-'||SQLERRM,1,500);
+					UPDATE t_out_rates_eCom_stg SET status=gv_error_status,error_message=lv_error_message WHERE batch_id =eCom.batch_id AND id=eCom.id;
+					COMMIT;
+					lv_error_exists:=1;
+					EXIT;
+			END;
+		END LOOP;
+	ELSE
+		lv_error_exists:=1;
+	END IF;
+
+	IF lv_error_exists = 1 THEN
+		UPDATE t_out_rates_eCom_stg SET status=gv_error_status WHERE batch_id =pi_batch_id;
+		COMMIT;
+	ELSE
+		UPDATE t_out_rates_eCom_stg SET status=gv_process_completed WHERE batch_id =pi_batch_id;
+		COMMIT;
+	END IF;
+
+		gv_no_notifications:=nt_rates_notification_rec_val.COUNT+1;
+		nt_rates_notification_rec_val.EXTEND;
+
+		nt_rates_notification_rec_val(gv_no_notifications).batch_id  := pi_batch_id;
+		nt_rates_notification_rec_val(gv_no_notifications).ship_type := 'Parcle';
+		nt_rates_notification_rec_val(gv_no_notifications).file_name := pi_file_name;
+		nt_rates_notification_rec_val(gv_no_notifications).status    := CASE WHEN lv_error_exists=1 THEN 'Error' ELSE 'Success' END;
+		nt_rates_notification_rec_val(gv_no_notifications).problem_at:= 'Upload Process to Rates';
+
+EXCEPTION
+	WHEN OTHERS THEN
+		pkg_common_util.pr_error_log
+		(
+			p_event_id        => NULL,
+			p_error_type      => pkg_common_util.v_technical_error,
+			p_error_process   => pkg_common_util.v_inb_err_process_inld,
+			p_log_level       => pkg_common_util.v_error_5,
+			p_log_message     => 'Error at PARCLE Rates Upload:'||SUBSTR(DBMS_UTILITY.FORMAT_ERROR_BACKTRACE||'-'||SQLERRM,1,500)||'-Batch id:'||pi_batch_id,--v_err_msg,
+			p_created_by      => v_interface_name
+		);
+
+		gv_no_notifications:=nt_rates_notification_rec_val.COUNT+1;
+		nt_rates_notification_rec_val.EXTEND;
+
+		nt_rates_notification_rec_val(gv_no_notifications).batch_id  := pi_batch_id;
+		nt_rates_notification_rec_val(gv_no_notifications).ship_type := 'Parcle';
+		nt_rates_notification_rec_val(gv_no_notifications).file_name := pi_file_name;
+		nt_rates_notification_rec_val(gv_no_notifications).status    := 'Exception';
+		nt_rates_notification_rec_val(gv_no_notifications).problem_at:= 'Upload Process to Rates';
+
+END sp_out_rate_eCom;
+
+PROCEDURE sp_out_rates_upload_main
+IS
+	v_count             NUMBER;
+	v_batch_proc_name   VARCHAR2 (30);
+	v_batch_event_id    NUMBER;
+	v_enable_flag       VARCHAR2 (2);
+	v_status_flag       VARCHAR2 (2);
+BEGIN
+	v_batch_proc_name := 'SP_OUT_RATES_UPLOAD_CONTROLLER';
+	v_batch_event_id := sq_event_id.NEXTVAL;
+
+	nt_rates_notification_rec_val.DELETE;
+	gv_no_notifications:=0;
+
+
+	UPDATE t_out_rate_pallet_stg
+	SET status = gv_inprocess_status,
+        error_message = NULL
+	WHERE status = gv_loading_completed;
+	COMMIT;
+
+	UPDATE t_out_rate_exp_stg
+	SET status = gv_inprocess_status,
+        error_message = NULL
+	WHERE status = gv_loading_completed;
+	COMMIT;
+
+	UPDATE t_out_rate_inj_parcel_stg
+	SET status = gv_inprocess_status,
+        error_message = NULL
+	WHERE status = gv_loading_completed;
+	COMMIT;
+
+	UPDATE t_out_rate_parcel_stg
+	SET status = gv_inprocess_status,
+        error_message = NULL
+	WHERE status = gv_loading_completed;
+	COMMIT;
+
+	UPDATE t_out_rate_ftl_stg
+	SET status = gv_inprocess_status,
+        error_message = NULL
+	WHERE status = gv_loading_completed;
+	COMMIT;
+
+    UPDATE t_out_rates_eCom_stg
+	SET status = gv_inprocess_status,
+        error_message = NULL
+	WHERE status = gv_loading_completed;
+	COMMIT;
+
+	sp_master_data;
+
+	--Pallet Looping
+	v_count:=0;
+	v_batch_event_id := sq_event_id.NEXTVAL;
+	pkg_common_util.pr_event_log
+	(
+		p_event_id          => v_batch_event_id,
+		p_process_id        => v_process_id,
+		p_proc_name         => 'PALLET-RATES',
+		p_no_of_rec_proce   => 0,
+		p_status            => pkg_common_util.v_status_start,
+		p_process_name      => v_interface_name
+	);
+	FOR pallet IN (SELECT DISTINCT batch_id,file_name FROM t_out_rate_pallet_stg WHERE status = gv_inprocess_status)
+	LOOP
+		sp_out_rate_pallet(pallet.batch_id,pallet.file_name);
+		v_count:=v_count+1;
+	END LOOP;
+	pkg_common_util.pr_event_log
+	(
+		p_event_id          => v_batch_event_id,
+		p_process_id        => v_process_id,
+		p_proc_name         => 'PALLET-RATES',
+		p_no_of_rec_proce   => v_count,
+		p_status            => pkg_common_util.v_status_end,
+		p_process_name      => v_interface_name
+	);
+	v_count:=0;
+	--Express
+	v_batch_event_id := sq_event_id.NEXTVAL;
+	pkg_common_util.pr_event_log
+	(
+		p_event_id          => v_batch_event_id,
+		p_process_id        => v_process_id,
+		p_proc_name         => 'EXP-RATES',
+		p_no_of_rec_proce   => 0,
+		p_status            => pkg_common_util.v_status_start,
+		p_process_name      => v_interface_name
+	);
+	FOR expp IN (SELECT DISTINCT batch_id,file_name FROM t_out_rate_exp_stg WHERE status = gv_inprocess_status)
+	LOOP
+		sp_out_rate_exp(expp.batch_id,expp.file_name);
+		v_count:=v_count+1;
+	END LOOP;
+	pkg_common_util.pr_event_log
+	(
+		p_event_id          => v_batch_event_id,
+		p_process_id        => v_process_id,
+		p_proc_name         => 'EXP-RATES',
+		p_no_of_rec_proce   => v_count,
+		p_status            => pkg_common_util.v_status_end,
+		p_process_name      => v_interface_name
+	);
+
+	v_batch_event_id := sq_event_id.NEXTVAL;
+	pkg_common_util.pr_event_log
+	(
+		p_event_id          => v_batch_event_id,
+		p_process_id        => v_process_id,
+		p_proc_name         => 'PARCLE-RATES',
+		p_no_of_rec_proce   => 0,
+		p_status            => pkg_common_util.v_status_start,
+		p_process_name      => v_interface_name
+	);
+	v_count:=0;
+	--Parcle
+	FOR parcle IN (SELECT DISTINCT batch_id,file_name FROM t_out_rate_parcel_stg WHERE status = gv_inprocess_status)
+	LOOP
+		sp_out_rate_parcle(parcle.batch_id,parcle.file_name);
+		v_count:=v_count+1;
+	END LOOP;
+	pkg_common_util.pr_event_log
+	(
+		p_event_id          => v_batch_event_id,
+		p_process_id        => v_process_id,
+		p_proc_name         => 'PARCLE-RATES',
+		p_no_of_rec_proce   => v_count,
+		p_status            => pkg_common_util.v_status_end,
+		p_process_name      => v_interface_name
+	);
+
+	v_batch_event_id := sq_event_id.NEXTVAL;
+	pkg_common_util.pr_event_log
+	(
+		p_event_id          => v_batch_event_id,
+		p_process_id        => v_process_id,
+		p_proc_name         => 'INJ-PARCLE-RATES',
+		p_no_of_rec_proce   => 0,
+		p_status            => pkg_common_util.v_status_start,
+		p_process_name      => v_interface_name
+	);
+	v_count:=0;
+	--INJ PARCEL
+	FOR inj_parcle IN (SELECT DISTINCT batch_id,file_name FROM t_out_rate_inj_parcel_stg WHERE status = gv_inprocess_status)
+	LOOP
+		sp_out_rate_inj_parcle(inj_parcle.batch_id,inj_parcle.file_name);
+		v_count:=v_count+1;
+	END LOOP;
+	pkg_common_util.pr_event_log
+	(
+		p_event_id          => v_batch_event_id,
+		p_process_id        => v_process_id,
+		p_proc_name         => 'INJ-PARCLE-RATES',
+		p_no_of_rec_proce   => v_count,
+		p_status            => pkg_common_util.v_status_end,
+		p_process_name      => v_interface_name
+	);
+	v_batch_event_id := sq_event_id.NEXTVAL;
+	pkg_common_util.pr_event_log
+	(
+		p_event_id          => v_batch_event_id,
+		p_process_id        => v_process_id,
+		p_proc_name         => 'FTL-RATES',
+		p_no_of_rec_proce   => 0,
+		p_status            => pkg_common_util.v_status_start,
+		p_process_name      => v_interface_name
+	);
+	v_count:=0;
+	--FTL
+	FOR ftl IN (SELECT DISTINCT batch_id,file_name FROM t_out_rate_ftl_stg WHERE status = gv_inprocess_status)
+	LOOP
+		sp_out_rate_ftl(ftl.batch_id,ftl.file_name);
+		v_count:=v_count+1;
+	END LOOP;
+	pkg_common_util.pr_event_log
+	(
+		p_event_id          => v_batch_event_id,
+		p_process_id        => v_process_id,
+		p_proc_name         => 'FTL-RATES',
+		p_no_of_rec_proce   => v_count,
+		p_status            => pkg_common_util.v_status_end,
+		p_process_name      => v_interface_name
+	);
+--eCOM
+
+v_count:=0;
+	v_batch_event_id := sq_event_id.NEXTVAL;
+	pkg_common_util.pr_event_log
+	(
+		p_event_id          => v_batch_event_id,
+		p_process_id        => v_process_id,
+		p_proc_name         => 'eCom-RATES',
+		p_no_of_rec_proce   => 0,
+		p_status            => pkg_common_util.v_status_start,
+		p_process_name      => v_interface_name
+	);
+	FOR eCom IN (SELECT DISTINCT batch_id,file_name FROM t_out_rates_eCom_stg WHERE status = gv_inprocess_status)
+	LOOP
+		sp_out_rate_eCom(eCom.batch_id,eCom.file_name);
+		v_count:=v_count+1;
+	END LOOP;
+	pkg_common_util.pr_event_log
+	(
+		p_event_id          => v_batch_event_id,
+		p_process_id        => v_process_id,
+		p_proc_name         => 'eCom-RATES',
+		p_no_of_rec_proce   => v_count,
+		p_status            => pkg_common_util.v_status_end,
+		p_process_name      => v_interface_name
+	);
+
+EXCEPTION
+	WHEN OTHERS THEN
+	pkg_common_util.pr_error_log
+	(
+		p_event_id        => v_batch_event_id,
+		p_error_type      => pkg_common_util.v_technical_error,
+		p_error_process   => pkg_common_util.v_inb_err_process_inld,
+		p_log_level       => pkg_common_util.v_error_5,
+		p_log_message     => DBMS_UTILITY.FORMAT_ERROR_BACKTRACE||'-Error:'||SUBSTR(SQLERRM,1,500),--v_err_msg,
+		p_created_by      => 'SP_OUT_RATES_UPLOAD_MAIN'
+	);
+END sp_out_rates_upload_main;
+
+
+PROCEDURE sp_out_rates_upload_controller
+IS
+	v_count             NUMBER;
+	v_batch_proc_name   VARCHAR2 (30);
+	v_batch_event_id    NUMBER;
+	v_enable_flag       VARCHAR2 (2);
+	v_status_flag       VARCHAR2 (2);
+BEGIN
+	v_batch_proc_name := 'SP_OUT_RATES_UPLOAD_CONTROLLER';
+	v_batch_event_id := sq_event_id.NEXTVAL;
+	v_process_id := sq_job_id.NEXTVAL;
+
+	-- Get the status
+	v_status_flag := pkg_common_util.fn_check_job (v_job_id);
+
+	-- Get the enable flag
+	v_enable_flag := pkg_common_util.fn_enable_flag (v_job_id);
+
+	IF v_enable_flag = pkg_common_util.v_y_status THEN
+		IF v_status_flag = pkg_common_util.v_n_status THEN
+			--This will mark the job status to Y before start
+			pkg_common_util.pr_update_start_t_job
+			(
+				v_job_id,
+				pkg_common_util.v_y_status
+			);
+
+			-- Get the count from invoice stg table for which load to stg is completed
+			SELECT COUNT (*)
+			INTO v_count
+			FROM
+			(
+				SELECT distinct batch_id FROM t_out_rate_exp_stg WHERE status = gv_loading_completed
+				UNION ALL
+				SELECT distinct batch_id FROM t_out_rate_parcel_stg WHERE status = gv_loading_completed
+				UNION ALL
+				SELECT distinct batch_id FROM t_out_rate_pallet_stg WHERE status = gv_loading_completed
+				UNION ALL
+				SELECT distinct batch_id FROM t_out_rate_ftl_stg WHERE status = gv_loading_completed
+				UNION ALL
+				SELECT distinct batch_id FROM t_out_rate_inj_parcel_stg WHERE status = gv_loading_completed
+        UNION ALL
+				SELECT distinct batch_id FROM t_out_rates_eCom_stg WHERE status = gv_loading_completed
+			);
+
+
+
+			-- If count is 0, no records exists to load from stg to main tables
+			IF v_count = 0 THEN
+				-- if no invoice available to process, log the event in t_fia_event_log table
+				pkg_common_util.pr_event_log
+				(
+					p_event_id          => v_batch_event_id,
+					p_process_id        => v_process_id,
+					p_proc_name         => v_batch_proc_name,
+					p_no_of_rec_proce   => 0,
+					p_status            => pkg_common_util.v_no_records_to_process,
+					p_process_name      => v_interface_name
+				);
+			ELSE
+				-- log event into t_fia_event_log table with Started status
+				pkg_common_util.pr_event_log
+				(
+					p_event_id          => v_batch_event_id,
+					p_process_id        => v_process_id,
+					p_proc_name         => v_batch_proc_name,
+					p_no_of_rec_proce   => 0,
+					p_status            => pkg_common_util.v_status_start,
+					p_process_name      => v_interface_name
+				);
+				sp_out_rates_upload_main;
+
+				sp_mail_sending;
+				-- log event into t_fia_event_log table with Completed status
+				pkg_common_util.pr_event_log
+				(
+					p_event_id          => v_batch_event_id,
+					p_process_id        => v_process_id,
+					p_proc_name         => v_batch_proc_name,
+					p_no_of_rec_proce   => 0,
+					p_status            => pkg_common_util.v_status_end,
+					p_process_name      => v_interface_name
+				);
+			END IF;
+
+			--This will mark the job status to N, once the loading is completed
+			pkg_common_util.pr_update_t_job
+			(
+				v_job_id,
+				pkg_common_util.v_n_status
+			);
+		ELSE
+		--This will log in the event log that the job is already running
+			pkg_common_util.pr_event_log
+			(
+				p_event_id          => v_batch_event_id,
+				p_process_id        => v_process_id,
+				p_proc_name         => v_batch_proc_name,
+				p_no_of_rec_proce   => 0,
+				p_status            => pkg_common_util.v_status_running,
+				p_process_name      => v_interface_name
+			);
+		END IF;
+	ELSE
+	-- if job enable flag is N this will log in the t_fia_event_log table that the job is disabled
+		pkg_common_util.pr_event_log
+		(
+			p_event_id          => v_batch_event_id,
+			p_process_id        => v_process_id,
+			p_proc_name         => v_batch_proc_name,
+			p_no_of_rec_proce   => 0,
+			p_status            => pkg_common_util.v_status_job_disabled,
+			p_process_name      => v_interface_name
+		);
+	END IF;
+
+	-- IF v_count > 0 THEN
+	--Check if any errors are there in the error log table and send email notification for both success and failure
+	-- pkg_common_util.pr_email_message
+	-- (
+		-- p_jobname          => pkg_common_util.v_inb_mail_job_name_inld,
+		-- p_error_process    => pkg_common_util.v_inb_err_process_inld,
+		-- p_process_id       => v_process_id,
+		-- p_interface_name   => v_interface_name
+	-- );
+
+--Check if any errors are there in the error log table and create clear ticket for failure
+
+	-- pkg_common_util.pr_email_message_cl_tk
+	-- (
+		-- p_jobname          => pkg_common_util.v_inb_mail_job_name_inld,
+		-- p_error_process    => pkg_common_util.v_inb_err_process_inld,
+		-- p_process_id       => v_process_id,
+		-- p_interface_name   => v_interface_name
+	-- );
+
+	--END IF;
+
+
+EXCEPTION
+WHEN OTHERS THEN
+	--v_err_msg := SQLERRM;
+	-- log record into t_fia_error_log table for the failure records
+	pkg_common_util.pr_error_log
+	(
+		p_event_id        => v_batch_event_id,
+		p_error_type      => pkg_common_util.v_technical_error,
+		p_error_process   => pkg_common_util.v_inb_err_process_inld,
+		p_log_level       => pkg_common_util.v_error_5,
+		p_log_message     => DBMS_UTILITY.FORMAT_ERROR_BACKTRACE||'-Error:'||SUBSTR(SQLERRM,1,500),--v_err_msg,
+		p_created_by      => v_interface_name
+	);
+
+	-- update current status back to N, when there is an exception during the loading
+	pkg_common_util.pr_update_t_job
+	(
+		v_job_id,
+		pkg_common_util.v_n_status
+	);
+END sp_out_rates_upload_controller;
+
+PROCEDURE sp_mail_sending
+IS
+
+	lv_mail_from          varchar2(100) := 'fip_it_support@adidas-group.com';
+	lv_mail_server        varchar2(30);
+	lv_mail_footer        constant varchar2(1000) := '</font></body></html>';
+	lv_recip				VARCHAR2(200);
+
+	v_connection             UTL_SMTP.connection;
+	-- mime blocks (the sections of the email body that can become attachments)
+	-- must be delimited by a string, this particular string is just an example
+	c_mime_boundary CONSTANT VARCHAR2(256) := '-----AABCDEFBBCCC0123456789DE';
+
+BEGIN
+	--Mailing Server
+	SELECT key_value
+	INTO   lv_mail_server
+	FROM   t_fia_config
+	WHERE  key_category = 'EMAIL' AND key_name = 'HOST_NAME';
+
+	SELECT key_value
+	INTO   lv_recip
+	FROM   t_fia_config
+	WHERE  key_category = 'OUT_RATES_NOTIFICATION' AND key_name = 'RECIEVERS';
+
+    v_connection := UTL_SMTP.open_connection(lv_mail_server);
+    UTL_SMTP.helo(v_connection, lv_mail_server);
+    UTL_SMTP.mail(v_connection, lv_mail_from);
+
+	For i IN (SELECT ''||(column_value)||'' rec FROM  xmltable(('"'|| REPLACE(lv_recip, ',', '","')|| '"')))
+	LOOP
+		UTL_SMTP.rcpt(v_connection, i.rec);
+	END LOOP;
+    UTL_SMTP.open_data(v_connection);
+
+    UTL_SMTP.write_data(v_connection, 'From: ' || lv_mail_from || UTL_TCP.crlf);
+    UTL_SMTP.write_data(v_connection, 'To: ' || lv_recip || UTL_TCP.crlf);
+    UTL_SMTP.write_data(v_connection, 'Subject: '||'Outbound Rates Upload Summary '||TO_CHAR(SYSTIMESTAMP,'YYYY-MON-DD HH24:MI:SS.FF6') || UTL_TCP.crlf);
+    UTL_SMTP.write_data(v_connection, 'MIME-Version: 1.0' || UTL_TCP.crlf);
+    UTL_SMTP.write_data(v_connection, 'Content-Type: multipart/mixed; boundary="' || c_mime_boundary || '"' || UTL_TCP.crlf);
+
+
+    UTL_SMTP.write_data(v_connection,'This is a multi-part message in MIME format.' || UTL_TCP.crlf);
+    UTL_SMTP.write_data(v_connection, '--' || c_mime_boundary || UTL_TCP.crlf);
+
+    UTL_SMTP.write_data(v_connection, 'Content-Type: text/html "' || UTL_TCP.crlf||  UTL_TCP.crlf);
+	UTL_SMTP.write_data(v_connection, 'Hi Team,</BR>');
+	UTL_SMTP.write_data(v_connection, UTL_TCP.crlf||UTL_TCP.crlf);
+	utl_smtp.write_data(v_connection,'<table cellspacing="0" cellpadding="0" border = 2>');
+
+	IF nt_rates_notification_rec_val.COUNT>0 AND nt_rates_notification_rec_val IS NOT NULL THEN
+			utl_smtp.write_data(v_connection,
+			  '<H3><tr>'||
+			  '<td width="60"><font face="Calibri">'||'Batch id'||
+			  '<td width="220"><font face="Calibri">'||'Shiptype'||
+			  '<td width="180"><font face="Calibri">'||'File Name'||
+			  '<td width="800"><font face="Calibri">'||'Status'||
+			  '<td width="1000"><font face="Calibri">'||'Problem At'||
+			  '</tr></H3>'||UTL_TCP.crlf
+			  )	;
+
+		FOR i IN nt_rates_notification_rec_val.FIRST..nt_rates_notification_rec_val.COUNT
+		LOOP
+			utl_smtp.write_data(v_connection,
+			  '<tr>'||
+			  '<td width="60"><font face="Calibri">'||nt_rates_notification_rec_val(i).batch_id||
+			  '<td width="220"><font face="Calibri">'||nt_rates_notification_rec_val(i).ship_type||
+			  '<td width="180"><font face="Calibri">'||nt_rates_notification_rec_val(i).file_name||
+			  '<td width="800"><font face="Calibri">'||nt_rates_notification_rec_val(i).status||
+			  '<td width="1000"><font face="Calibri">'||nt_rates_notification_rec_val(i).problem_at||
+			  '</tr>'||UTL_TCP.crlf
+			  );
+		END LOOP;
+
+		utl_smtp.write_data(v_connection,'</table>');
+		UTL_SMTP.write_data(v_connection, 'Thanks &'||' Regards,');
+		utl_smtp.write_data(v_connection,'</BR>FIP Team');
+		UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);
+		UTL_SMTP.write_data(v_connection, '--' || c_mime_boundary || '--' || UTL_TCP.crlf);
+
+		utl_smtp.close_data(v_connection);
+		utl_smtp.quit(v_connection);
+
+
+	ELSE
+		RETURN;
+	END IF;
+
+EXCEPTION
+	WHEN OTHERS THEN
+	pkg_common_util.pr_error_log
+	(
+		p_event_id        => NULL,
+		p_error_type      => pkg_common_util.v_technical_error,
+		p_error_process   => pkg_common_util.v_inb_err_process_inld,
+		p_log_level       => pkg_common_util.v_error_5,
+		p_log_message     => DBMS_UTILITY.FORMAT_ERROR_BACKTRACE||'-Error:'||SUBSTR(SQLERRM,1,500),--v_err_msg,
+		p_created_by      => 'SP_MAIL_SENDING'
+	);
+END sp_mail_sending;
+
+END pkg_out_rates_upload;

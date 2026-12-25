@@ -1,0 +1,572 @@
+create or replace PACKAGE BODY pkg_ilti_publish
+IS
+   /*--------------------------------------------------------------------------------------
+           NAME        : PKG_ILTI_PUBLISH
+           PURPOSE     : This package is used for Publishing the approved invoices to ILTI
+           REVISIONS   :
+           VER            DATE                   AUTHOR             DESCRIPTION
+           ---------  ----------            ---------------        -----------------------
+           1.0        09/11/2015            Venkata Sudheer        CREATED THIS PACKAGE BODY
+     --------------------------------------------------------------------------------------*/
+   v_interface_name      VARCHAR2 (30) := 'PKG_ILTI_PUBLISH';   -- Package Name
+   v_procedure_name      VARCHAR2 (30) := 'PR_PUBLISH_DATA';  -- Procedure Name
+   v_batch_procedure_name VARCHAR2(30) := 'PR_ILTI_PUBLISH_CONTROLLER'; -- Controller Proc
+   v_last_modified_by   VARCHAR2 (30);
+   v_no_of_rec_proces   NUMBER;
+   v_process_id         NUMBER;
+   v_err_msg            VARCHAR2 (4000);
+   v_idx                NUMBER;
+   v_errno              NUMBER;
+   v_event_id           NUMBER;
+   v_batch_event_id     NUMBER;
+   v_status_flag        VARCHAR2 (1);
+   v_enable_flag        VARCHAR2 (1);
+   lv_config_error_codes	VARCHAR2(120);
+   lv_status 				NUMBER;
+   lr_fia_conf_rec			t_fia_config%ROWTYPE;
+
+
+   PROCEDURE pr_ilti_publish_controller
+   IS
+   /*--------------------------------------------------------------------------------------
+    NAME:       PR_ILTI_PUBLISH_CONTROLLER
+    PURPOSE:    This procedure is used for submitting the job for loading approved Invoices data to ILTI
+
+    REVISIONS:
+    Ver        Date        Author           Description
+    ---------  ----------  ---------------  ------------------------------------
+    1.0        11/10/2015   Venkata Sudheer   Created this package Body
+   --------------------------------------------------------------------------------------*/
+   BEGIN
+      v_batch_procedure_name := 'PR_ILTI_PUBLISH_CONTROLLER';
+      v_batch_event_id := sq_event_id.NEXTVAL;
+      v_process_id := sq_job_id.NEXTVAL;
+      v_last_modified_by := 'PKG_ILTI_PUBLISH';
+      v_no_of_rec_proces := 0;
+
+	lv_status:=pkg_common_util.fn_get_fia_config_det
+			(
+				pi_key_category		=> 'INVOICE_LOADING_ERROR',
+				pi_key_name			=> 'LOADING_ERROR',
+				po_config_rec		=> lr_fia_conf_rec
+			);
+	lv_config_error_codes:=lr_fia_conf_rec.key_value;
+
+      -- Get status of Job
+      v_status_flag :=
+         pkg_common_util.fn_check_job (pkg_common_util.v_publish_ilti_job_id);
+      -- Get enable flag of Job
+      v_enable_flag :=
+         pkg_common_util.fn_enable_flag (
+            pkg_common_util.v_publish_ilti_job_id);
+
+      -- If enable_flag is Y and current_status is N , then load Invoices into Final tables
+      IF v_status_flag = pkg_common_util.v_n_status
+      THEN
+         IF v_enable_flag = pkg_common_util.v_y_status
+         THEN
+            --This will mark the job status to Y before start
+            pkg_common_util.pr_update_start_t_job (
+               pkg_common_util.v_publish_ilti_job_id,
+               pkg_common_util.v_y_status);
+
+            SELECT COUNT (*)
+              INTO v_no_of_rec_proces
+              FROM t_inb_inv_po_line_item inv_li
+             WHERE EXISTS
+                      (SELECT *
+                         FROM t_inb_invoice inv
+                        WHERE     inv.inv_id = inv_li.inv_id
+                              AND invoice_status IN
+                                     (pkg_common_util.v_invoice_approved,
+                                      pkg_common_util.v_auto_approved_status)
+                              AND status =
+                                     pkg_common_util.v_ilti_publish_start
+                              AND inv.inv_version     =  pkg_common_util.v_inb_inv_version_def)
+             AND inv_li.inv_version  =  pkg_common_util.v_inb_inv_version_def;
+
+            IF v_no_of_rec_proces = 0
+            THEN
+               -- if no invoices available to publish, log the event in t_fia_event_log table
+               pkg_common_util.pr_event_log (
+                  p_event_id          => v_batch_event_id,
+                  p_process_id        => v_process_id,
+                  p_proc_name         => v_batch_procedure_name,
+                  p_no_of_rec_proce   => v_no_of_rec_proces,
+                  p_status            => pkg_common_util.v_no_records_to_process,
+                  p_process_name      => v_interface_name,
+                  p_last_modified_by   => v_interface_name);
+            ELSE
+               -- log event into t_fia_event_log table with Started status
+               pkg_common_util.pr_event_log (
+                  p_event_id          => v_batch_event_id,
+                  p_process_id        => v_process_id,
+                  p_proc_name         => v_batch_procedure_name,
+                  p_no_of_rec_proce   => v_no_of_rec_proces,
+                  p_status            => pkg_common_util.v_status_start,
+                  p_process_name      => v_interface_name,
+                  p_last_modified_by   => v_interface_name);
+
+               /*
+               The invoice po line item level data will be published to ILTI table T_INB_PUBLISH_ILTI
+               */
+               pr_publish_data;
+
+
+               /* Trigger mail and create ticket if any errors are found while processing */
+
+               --Check if any errors are there in the error log table and send email notification for both success and failure
+               pkg_common_util.pr_email_message (
+                  p_jobname          => pkg_common_util.v_mail_job_name_ilti,
+                  p_error_process    => pkg_common_util.v_error_process_ilti_load,
+                  p_process_id       => v_process_id,
+                  p_interface_name   => v_interface_name);
+
+               --Check if any errors are there in the error log table and create clear ticket for failure
+
+
+               pkg_common_util.pr_email_message_cl_tk (
+                  p_jobname          => pkg_common_util.v_mail_job_name_ilti,
+                  p_error_process    => pkg_common_util.v_error_process_ilti_load,
+                  p_process_id       => v_process_id,
+                  p_interface_name   => v_interface_name);
+
+
+               -- Updating the event as completed
+               pkg_common_util.pr_event_log (
+                  p_event_id           => v_batch_event_id,
+                  p_process_id         => v_process_id,
+                  p_proc_name          => v_batch_procedure_name,
+                  p_no_of_rec_proce    => v_no_of_rec_proces,
+                  p_status             => pkg_common_util.v_status_end,
+                  p_process_name       => v_interface_name,
+                  p_last_modified_by   => v_interface_name);
+            END IF;
+
+            --This will mark the job status to N, once the loading is completed
+            pkg_common_util.pr_update_t_job (
+               pkg_common_util.v_publish_ilti_job_id,
+               pkg_common_util.v_n_status);
+         ELSE
+            -- if job enable flag is N this will log in the t_fia_event_log table that the job is disabled
+            pkg_common_util.pr_event_log (
+               p_event_id          => v_batch_event_id,
+               p_process_id        => v_process_id,
+               p_proc_name         => v_batch_procedure_name,
+               p_no_of_rec_proce   => 0,
+               p_status            => pkg_common_util.v_status_job_disabled,
+               p_process_name      => v_interface_name,
+               p_last_modified_by   => v_interface_name);
+         END IF;
+      ELSE
+         -- if job enable flag is Y and status is Y, this will log in the event log that the job is already running
+         pkg_common_util.pr_event_log (
+            p_event_id          => v_batch_event_id,
+            p_process_id        => v_process_id,
+            p_proc_name         => v_batch_procedure_name,
+            p_no_of_rec_proce   => 0,
+            p_status            => pkg_common_util.v_status_running,
+            p_process_name      => v_interface_name,
+            p_last_modified_by   => v_interface_name);
+      END IF;
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         -- log record into t_fia_error_log table for the failure records
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_batch_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_error_process_ilti_load,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+
+         -- update current status back to N, when there is an exception during the loading
+         pkg_common_util.pr_update_t_job (
+            pkg_common_util.v_publish_ilti_job_id,
+            pkg_common_util.v_n_status);
+
+
+         pkg_common_util.pr_event_log (
+            p_event_id          => v_batch_event_id,
+            p_process_id        => v_process_id,
+            p_proc_name         => v_batch_procedure_name,
+            p_no_of_rec_proce   => 0,
+            p_status            => pkg_common_util.v_status_error,
+            p_error_message     => v_err_msg,
+            p_process_name      => v_interface_name);
+   END pr_ilti_publish_controller;
+
+
+
+   PROCEDURE pr_publish_data
+   IS
+      /*--------------------------------------------------------------------------------------
+           NAME        : PR_PUBLISH_DATA
+           PURPOSE     : This procedure is used for Publishing the approved invoices to ILTI
+           REVISIONS   :
+           VER            DATE                   AUTHOR             DESCRIPTION
+           ---------  ----------            ---------------        -----------------------
+           1.0        09/11/2015            Venkata Sudheer        CREATED THIS PROCEDURE
+     --------------------------------------------------------------------------------------*/
+
+      /* Collection of data for Publishing the data to ILTI staging tables
+         Fetch the data from Invoice PO Line Item having the status as ILTI Publish Start in Invoice Header table ,
+         and update the status to Ilti publishing completed/error once the loading to ILTI staging table is done */
+  CURSOR publish_ilti_records
+      IS
+    SELECT po_lne_itm_id,
+           inv.inv_id,
+           inv.invoice_no,
+           inv.carrier_id,
+           inv.invoice_status,
+           po.shipment_id,
+           po.container_no,
+           po.po_no,
+		   --CR25 Dont post any ion and gl account for material ledger countries
+           CASE WHEN inv.is_material_country = pkg_common_util.v_y_status THEN NULL ELSE po.ion END ion,
+           inv_li.cost_type_id,
+           CASE WHEN inv.is_material_country = pkg_common_util.v_y_status THEN NULL ELSE inv_li.gl_acct_no END gl_acct_no,
+           inv_li.invoiced_cost,
+           inv_li.currency_id,
+		   CASE WHEN inv.final_dest_ctry_id=35 THEN inv.creation_date END inv_creation_date,
+		   CASE WHEN inv.final_dest_ctry_id=35 THEN inv.invoice_date END invoice_date
+      FROM t_inb_inv_po_line_item inv_li, t_inb_invoice inv, t_inb_po po
+	  WHERE     inv_li.inv_id = inv.inv_id
+       AND inv.invoice_no = inv_li.invoice_no
+       AND inv_li.carrier_id = inv.carrier_id
+                AND inv.invoice_status IN (pkg_common_util.v_invoice_approved,
+                                           pkg_common_util.v_auto_approved_status)
+                AND inv.status = pkg_common_util.v_ilti_publish_start
+				AND inv.po_missing_date IS NULL
+                AND inv.active_status = pkg_common_util.v_y_status
+                AND inv.inv_version     =  pkg_common_util.v_inb_inv_version_def
+                AND inv_li.active_status = pkg_common_util.v_y_status
+                AND inv_li.inv_version  = pkg_common_util.v_inb_inv_version_def
+                AND po.active_status = pkg_common_util.v_y_status
+                AND inv_li.po_no = po.po_no
+                AND inv_li.container_no = po.container_no
+				AND inv_li.bl_no = po.bl_no
+    --<<WAVE2 Requirment>>
+	UNION ALL
+	SELECT po_lne_itm_id,
+           inv.inv_id,
+           inv.invoice_no,
+           inv.carrier_id,
+           inv.invoice_status,
+           po.shipment_no,
+           po.container_no,
+           po.po_no,
+           CASE WHEN inv.is_material_country = pkg_common_util.v_y_status THEN NULL ELSE po.ion END ion,
+           inv_li.cost_type_id,
+           CASE WHEN inv.is_material_country = pkg_common_util.v_y_status THEN NULL ELSE inv_li.gl_acct_no END gl_acct_no,
+           inv_li.invoiced_cost,
+           inv_li.currency_id,
+		   CASE WHEN inv.final_dest_ctry_id=35 THEN inv.creation_date END inv_creation_date,
+		   CASE WHEN inv.final_dest_ctry_id=35 THEN inv.invoice_date END invoice_date
+      FROM t_inb_inv_po_line_item inv_li, t_inb_invoice inv, t_inb_inv_po po
+	  WHERE     inv_li.inv_id = inv.inv_id
+       AND inv.invoice_no = inv_li.invoice_no
+       AND inv_li.carrier_id = inv.carrier_id
+                AND inv.invoice_status IN (pkg_common_util.v_invoice_approved,
+                                           pkg_common_util.v_auto_approved_status)
+                AND inv.status = pkg_common_util.v_ilti_publish_start
+				AND inv.po_missing_date IS NOT NULL
+                AND inv.active_status = pkg_common_util.v_y_status
+                AND inv.inv_version     =  pkg_common_util.v_inb_inv_version_def
+                AND inv_li.active_status = pkg_common_util.v_y_status
+                AND inv_li.inv_version  = pkg_common_util.v_inb_inv_version_def
+                AND inv_li.inv_po_id = po.inv_po_id
+				AND inv.inv_id = po.inv_id
+				AND inv_li.inv_id = po.inv_id
+				AND po.shipment_no IS NOT NULL
+				;
+
+      TYPE publish_ilti_records_tab IS TABLE OF publish_ilti_records%ROWTYPE;
+
+      v_publish_ilti_records_tab   publish_ilti_records_tab;
+
+      CURSOR publish_ilti_errors
+      IS
+      SELECT inv_id, invoice_no ,carrier_id
+                  FROM t_inb_invoice inv
+                 WHERE     status = pkg_common_util.v_ilti_publish_start
+                       AND NOT EXISTS
+                                  (SELECT *
+                                     FROM t_inb_publish_ilti ilti,
+                                          t_inb_inv_po_line_item po,
+                                          t_costtype cost
+                                    WHERE     po.inv_id = inv.inv_id
+                                          AND ilti.po_no = po.po_no
+                                          AND ilti.container_no = po.container_no
+                                          AND ilti.cost_type_code = cost.cost_type_code
+                                          AND cost.cost_type_id = po.cost_type_id);
+
+     TYPE publish_ilti_errors_tab IS TABLE OF publish_ilti_errors%ROWTYPE;
+
+      v_publish_ilti_errors_tab   publish_ilti_errors_tab;
+
+
+   BEGIN
+      /* ------------------------------ Recording Event ------------------------------------- */
+
+      v_event_id := sq_event_id.NEXTVAL;
+      --v_last_modified_by := pkg_common_util.v_inb_modified_by;
+      v_procedure_name := 'PR_PUBLISH_DATA';
+      v_no_of_rec_proces := 0;
+
+               -- Recording event to T_FIA_EVENT_LOG table
+               pkg_common_util.pr_event_log (
+                  p_event_id           => v_event_id,
+                  p_process_id         => v_process_id,
+                  p_proc_name          => v_procedure_name,
+                  p_no_of_rec_proce    => v_no_of_rec_proces,
+                  p_status             => pkg_common_util.v_status_start,
+                  p_process_name       => v_interface_name,
+                  p_last_modified_by   => v_last_modified_by);
+
+		--COMASN Missing Invoices directly move to SAP (PO Missing should be posted to ILTI
+		UPDATE t_inb_invoice inv
+		SET  inv.status = pkg_common_util.v_ilti_publish_completed,
+			 modification_date = SYSDATE,
+             last_modified_by = v_last_modified_by
+		WHERE   inv.bl_no_check=pkg_common_util.v_n_status
+				AND inv.container_no_check =pkg_common_util.v_n_status
+				AND inv.po_missing_date IS NULL  --<<WAVE2 Requirement >>----
+			    AND inv.status = pkg_common_util.v_ilti_publish_start
+			    AND inv.inv_version = pkg_common_util.v_inb_inv_version_def;
+		COMMIT;
+
+		--As per information ITLI was decommissioned and data has been triggered thru MSTR
+		--So Here Bipass the all itli records to SAP Starts
+		UPDATE t_inb_invoice inv
+		SET  inv.status = pkg_common_util.v_ilti_publish_completed,
+			 modification_date = SYSDATE,
+             last_modified_by = v_last_modified_by
+		WHERE   inv.status = pkg_common_util.v_ilti_publish_start
+			    AND inv.inv_version = pkg_common_util.v_inb_inv_version_def;
+		COMMIT;
+
+
+               /* Load the records to ILTI Staging tables */
+               OPEN publish_ilti_records;
+
+               LOOP
+                  FETCH publish_ilti_records
+                     BULK COLLECT INTO v_publish_ilti_records_tab
+                     LIMIT pkg_common_util.v_inb_batch_size;
+
+                  EXIT WHEN v_publish_ilti_records_tab.COUNT = 0;
+
+                  /* Bulk insert of Records to ILTI Publishing Table */
+                  BEGIN
+                     FORALL idx IN 1 .. v_publish_ilti_records_tab.COUNT SAVE EXCEPTIONS
+                        INSERT INTO t_inb_publish_ilti (shipment_id,
+                                                        container_no,
+                                                        po_no,
+                                                        ion,
+                                                        invoice_no,
+                                                        cost_type_code,
+                                                        cost_type_desc,
+                                                        gl_acct_no,
+                                                        gl_acct_name,
+                                                        cost,
+                                                        currency,
+                                                        invoice_status,
+                                                        is_published,
+                                                        creation_date,
+                                                        modification_date,
+                                                        last_modified_by,
+                                                        status,
+														invoice_date,
+														invoice_creation_date
+														)
+                            VALUES (v_publish_ilti_records_tab(idx).shipment_id,
+                                    v_publish_ilti_records_tab(idx).container_no,
+                                    v_publish_ilti_records_tab(idx).po_no,
+                                    v_publish_ilti_records_tab(idx).ion,
+                                    v_publish_ilti_records_tab(idx).invoice_no,
+                                    fn_get_common_description(v_publish_ilti_records_tab(idx).cost_type_id,'COST_TYPE_CODE'),
+                                    fn_get_common_description(v_publish_ilti_records_tab(idx).cost_type_id,'COST_TYPE'),
+                                    v_publish_ilti_records_tab(idx).gl_acct_no,
+                                    (
+									 SELECT distinct gl_acct_name
+                                     FROM t_gl_acct_master gl
+                                     WHERE     gl.gl_acct_no = v_publish_ilti_records_tab(idx).gl_acct_no
+									 ),
+                                    v_publish_ilti_records_tab(idx).invoiced_cost,
+                                    fn_get_common_description(v_publish_ilti_records_tab(idx).currency_id,'CURRENCY_CODE'),
+                                    v_publish_ilti_records_tab (idx).invoice_status,
+                                    pkg_common_util.v_n_status, -- Is Published ?
+                                    SYSDATE,                     -- Created Date
+                                    SYSDATE,                    -- Modified Date
+                                    'FIA', -- Modified By - default value FIA
+                                    pkg_common_util.v_ilti_publish_completed,
+									v_publish_ilti_records_tab(idx).invoice_date,
+									v_publish_ilti_records_tab(idx).inv_creation_date
+									);
+
+					 FOR i IN 1 .. v_publish_ilti_records_tab.COUNT
+                     LOOP
+                        -- count no.of records successfully inserted into ILTI Publishing table
+                        v_no_of_rec_proces :=
+                           v_no_of_rec_proces + SQL%BULK_ROWCOUNT (i);
+                     END LOOP;
+
+
+                      EXCEPTION
+                    WHEN OTHERS
+                    THEN
+                        /* Handles the exception of multiple values returned from mapping tables or unique constraint issues */
+                        FOR ind IN 1 .. SQL%BULK_EXCEPTIONS.COUNT
+                        LOOP
+                            v_idx     := SQL%BULK_EXCEPTIONS (ind).ERROR_INDEX;
+                            v_errno   := SQL%BULK_EXCEPTIONS (ind).ERROR_CODE;
+                            v_err_msg := SQLERRM (-v_errno);
+
+                            -- UPDATE status in invoice header table to ilti publishing error
+                            UPDATE t_inb_invoice
+                            SET    status = pkg_common_util.v_ilti_publish_error,
+								   failed_reason = pkg_common_util.v_ilti_publish_failed_reason,
+								   error_message = pkg_common_util.v_ilti_publish_failed_reason,
+								   error_status = pkg_common_util.v_y_status,--PRB0052468
+                                   modification_date = SYSDATE,
+								   last_modified_by = v_last_modified_by
+                            WHERE  inv_id = v_publish_ilti_records_tab(v_idx).inv_id;
+
+                            -- UPDATE status in invoice po line item table to ilti publishing error
+                            UPDATE t_inb_inv_po_line_item
+                            SET    status = pkg_common_util.v_ilti_publish_error,
+                                   modification_date = SYSDATE,
+								   last_modified_by = v_last_modified_by
+                            WHERE  inv_id = v_publish_ilti_records_tab(v_idx).inv_id
+                            AND    po_lne_itm_id = v_publish_ilti_records_tab(v_idx).po_lne_itm_id;
+
+                              --log record into t_fia_error_log table for the failure records
+                            pkg_common_util.pr_error_log (
+                                                         p_event_id        => v_event_id,
+                                                         p_invoice_no      => v_publish_ilti_records_tab(v_idx).invoice_no,
+                                                         p_error_type      => pkg_common_util.v_technical_error,
+                                                         p_error_process   => pkg_common_util.v_error_process_ilti_load,
+                                                         p_log_level       => pkg_common_util.v_error_5,
+                                                         p_log_message     => v_err_msg,
+                                                         p_created_by      => v_interface_name);
+                       END LOOP;
+
+                  END;
+
+                  COMMIT;
+
+                  END LOOP;
+
+                  /*Updating status for all the error entries in Invoice Header and PO Line Item tables  ,
+                  Checking if the data exists in ilti publishing table */
+
+               OPEN publish_ilti_errors;
+
+               LOOP
+                  FETCH publish_ilti_errors
+                     BULK COLLECT INTO v_publish_ilti_errors_tab
+                     LIMIT pkg_common_util.v_batch_size;
+
+                  EXIT WHEN v_publish_ilti_errors_tab.COUNT = 0;
+
+                  FOR idx IN 1 .. v_publish_ilti_errors_tab.COUNT
+                  LOOP
+                            v_err_msg := 'ILTI Publishing failed due to data issue ';
+                            UPDATE t_inb_invoice
+                              SET status =
+                                     pkg_common_util.v_ilti_publish_error,
+                                  modification_date = SYSDATE,
+								  last_modified_by = v_last_modified_by
+                            WHERE inv_id =
+                                     v_publish_ilti_errors_tab (idx).inv_id;
+
+                           -- UPDATE status in invoice po line item table to ilti publishing error
+                           UPDATE t_inb_inv_po_line_item
+                              SET status =
+                                     pkg_common_util.v_ilti_publish_error,
+                                  modification_date = SYSDATE,
+								  last_modified_by = v_last_modified_by
+                            WHERE     inv_id =
+                                         v_publish_ilti_errors_tab (idx).inv_id;
+
+                           --log record into t_fia_error_log table for the failure records
+                           pkg_common_util.pr_error_log (
+                              p_event_id        => v_event_id,
+                              p_invoice_no      => v_publish_ilti_errors_tab (
+                                                     idx).invoice_no,
+                              p_carrier_id      => v_publish_ilti_errors_tab (
+                                                     idx).carrier_id,
+                              p_error_type      => pkg_common_util.v_technical_error,
+                              p_error_process   => pkg_common_util.v_error_process_ilti_load,
+                              p_log_level       => pkg_common_util.v_error_5,
+                              p_log_message     => v_err_msg,
+                              p_created_by      => v_interface_name);
+
+							 --ILTI Publish errors to FIP team
+							 --//6.10.1 Send notification to Carriers
+							 IF INSTR(lv_config_error_codes,pkg_common_util.v_ilti_publish_error)>0 THEN
+								pkg_load_inbound_invoices.sp_notification_rec_insertion
+								(
+									pi_invoice_no				=> v_publish_ilti_errors_tab (idx).invoice_no,
+									pi_carrier_id				=> v_publish_ilti_errors_tab (idx).carrier_id,
+									pi_notification_category	=> pkg_common_util.v_inb_publish_cat,
+									pi_notification_reason		=> pkg_common_util.v_inb_ilti_processing_error,
+									pi_market_user_id			=> pkg_load_inbound_invoices.fn_get_carrier_assigned_roleid(v_publish_ilti_errors_tab (idx).carrier_id)
+								);
+							 END IF;
+                  END LOOP;
+
+                END LOOP;
+
+                /* Updating the Status in Invoice header as ILTI publish completed for all the successful records */
+                     UPDATE t_inb_invoice
+                        SET status = pkg_common_util.v_ilti_publish_completed,
+                            modification_date = SYSDATE,
+                            last_modified_by = v_last_modified_by
+                      WHERE     status = pkg_common_util.v_ilti_publish_start
+                            AND inv_version = pkg_common_util.v_inb_inv_version_def
+                            AND active_status = pkg_common_util.v_y_status;
+
+                /* Updating the Status in Invoice PO line item as ILTI publish completed for all the successful records */
+                     UPDATE t_inb_inv_po_line_item inv_li
+                        SET status = pkg_common_util.v_ilti_publish_completed,
+                            modification_date = SYSDATE,
+                            last_modified_by = v_last_modified_by
+                      WHERE     EXISTS
+                                   (SELECT *
+                                      FROM t_inb_invoice inv
+                                     WHERE     inv.inv_id = inv_li.inv_id
+                                           AND status = pkg_common_util.v_ilti_publish_start
+                                           AND inv_version = pkg_common_util.v_inb_inv_version_def
+                                           AND active_status = pkg_common_util.v_y_status);
+
+                  COMMIT;
+
+                    -- Updating the event as completed
+               pkg_common_util.pr_event_log (
+                  p_event_id           => v_event_id,
+                  p_process_id         => v_process_id,
+                  p_proc_name          => v_procedure_name,
+                  p_no_of_rec_proce    => v_no_of_rec_proces,
+                  p_status             => pkg_common_util.v_status_end,
+                  p_process_name       => v_interface_name,
+                  p_last_modified_by   => v_interface_name);
+
+                EXCEPTION
+                WHEN OTHERS THEN
+                    pkg_common_util.pr_event_log (
+                      p_event_id           => v_event_id,
+                      p_process_id         => v_process_id,
+                      p_proc_name          => v_procedure_name,
+                      p_no_of_rec_proce    => v_no_of_rec_proces,
+                      p_status             => pkg_common_util.v_status_error,
+                      p_error_message      => sqlerrm,
+                      p_process_name       => v_interface_name,
+                      p_last_modified_by   => v_interface_name);
+
+
+   END pr_publish_data;
+END pkg_ilti_publish;

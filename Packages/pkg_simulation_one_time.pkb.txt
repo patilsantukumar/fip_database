@@ -1,0 +1,1452 @@
+create or replace PACKAGE BODY     pkg_simulation_one_time
+IS
+   /***************************************************************************************************************************************************
+           NAME:       PKv_SIMULATION
+           PURPOSE:    To apply rates for pallet, parcel and express type shipments at shipment level,carton level and order level
+           REVISIONS:
+           VER            DATE                   AUTHOR             DESCRIPTION
+           ---------  ----------            ---------------     ------------------------------------
+           1.0       02/03/2015                 Sai               CREATED THIS PACKAGE BODY.
+        ****************************************************************************************************************************************************/
+
+   v_procedure_name                 VARCHAR2 (100);
+   c_status_start          CONSTANT VARCHAR2 (50) := 'STARTED';
+   c_status_comp           CONSTANT VARCHAR2 (50) := 'COMPLETED';
+
+   c_status_job_disabled   CONSTANT VARCHAR2 (20) := 'JOB DISABLED';
+   v_interface_name                 VARCHAR2 (100) := 'PKG_SIMULATION';
+   v_last_modified_by               VARCHAR2 (30);
+   v_event_id                       NUMBER;
+   v_no_of_rec_proces               NUMBER := 0;
+   v_idx                            NUMBER;
+   v_errno                          NUMBER;
+   v_err_msg                        VARCHAR2 (4000);
+
+   v_exp_shiptype                   NUMBER := 1;
+   v_pallet_shiptype                NUMBER := 2;
+   v_parcel_shiptype                NUMBER := 3;
+   v_time_rate_unit                 VARCHAR2 (10) := 'time';
+   v_number_rate_unit               VARCHAR2 (10) := 'Number';
+   v_kg_rate_unit                   VARCHAR2 (10) := 'kg';
+   v_exp_kg_rate_unit               VARCHAR2 (10) := 'KG';
+   v_exp_per_kg_rate_unit           VARCHAR2 (10) := 'PER KG';
+   v_single_zone_country            VARCHAR2 (50) := 'Single Zone Country';
+   v_return_flow_id                 NUMBER := 1;
+   v_yes_value                      VARCHAR2 (10) := 'Yes';
+   v_no_value                       VARCHAR2 (10) := 'No';
+   v_update_num                     NUMBER;
+   v_warehouse_code                 VARCHAR2 (20);
+   v_enable_flag                    VARCHAR2 (2);
+
+
+   PROCEDURE pr_plt_par_shipments (p_job_id NUMBER)
+   /***************************************************************************************************************************************************
+         NAME:       pr_plt_par_shipments
+         PURPOSE:   1)Apply rates id,bookin_surcharge,toll_rate and add_surcharge at shipment level
+                       for pallets and parcels  from cursor
+
+                    2)Updates for pallets
+                          i) At SHIPMENT LEVEL apply ship_rate,total_freight and total_toll from derived rates_id in step 1
+                          ii)fuel surcharge is zero for pallets
+
+                   3)Updates for parcels
+                         i) At CARTON LEVEL apply toal_freight from derived rates_id in step 1
+                         ii) At SHIPMENT LEVEVL sum up total_freight from carton and calculate total_toll=toll_rate*total_cartons
+                         iii) fuel_surcharge=0
+
+                  4) total_pack_units =total_pallets when pallet type shipment
+                     total_pack_units=total_pack_units when parcel type shipemnt
+
+
+
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     ------------------------------------
+         1.0       02/03/2015                 Sai               CREATED THIS PACKAGE BODY.
+ ****************************************************************************************************************************************************/
+
+   IS
+      CURSOR cur_pallet
+      IS
+           SELECT rt.rates_id,
+                  rt.toll_rate,
+                  rt.add_surcharges,
+                  rt.pallet_id,
+                  rt.channel_id,
+                  rt.warehouse_id,
+                  rt.carrier_id,
+                  rt.service_id,
+                  rt.origin_country_id,
+                  rt.destination_country_id,
+                  rt.postal_codes,
+                  rt.key_account,
+                  rt.validity_start,
+                  rt.validity_end,
+                  rt.shiptype_id
+             FROM t_rates rt
+            WHERE active_status = pkg_common_util.v_y_status
+         ORDER BY postal_codes NULLS FIRST, key_account NULLS FIRST;
+
+      TYPE typ_tb_plt IS TABLE OF cur_pallet%ROWTYPE
+         INDEX BY PLS_INTEGER;
+
+      vtyp_tb_plt   typ_tb_plt;
+   --Wrote separate cursor for parcel as parcel shiptype is having pallet_id as 1 and 5
+   --But in rates table pallet id is null. So to avoid pallet type comparision separate cursor is required
+
+
+   BEGIN
+      v_procedure_name := 'PR_PLT_PAR_SHIPMENTS';
+      v_event_id := sq_event_id.NEXTVAL;
+
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id           => v_event_id,
+         p_process_id         => p_job_id,
+         p_proc_name          => v_procedure_name,
+         p_no_of_rec_proce    => v_no_of_rec_proces,
+         p_status             => c_status_start,
+         p_process_name       => v_interface_name,
+         p_warehouse_code     => v_warehouse_code,
+         p_last_modified_by   => v_last_modified_by);
+
+      OPEN cur_pallet;
+
+
+      LOOP
+         FETCH cur_pallet
+            BULK COLLECT INTO vtyp_tb_plt
+            LIMIT 50;
+
+         EXIT WHEN vtyp_tb_plt.COUNT = 0;
+
+         BEGIN
+            FORALL i IN 1 .. vtyp_tb_plt.COUNT
+               UPDATE t_wms_shipments sh
+                  SET rates_id = vtyp_tb_plt (i).rates_id,
+                      bookin_surcharge =
+                         NVL (
+                            (SELECT rtd.ship_rate
+                               FROM t_rates_details rtd
+                              WHERE     rtd.rate_unit = v_time_rate_unit
+                                    AND rtd.rates_id =
+                                           vtyp_tb_plt (i).rates_id
+                                    AND TO_NUMBER (sh.bookin_end) >
+                                           rtd.low_unit_val * 100
+                                    AND TO_NUMBER (sh.bookin_end) <=
+                                           high_unit_val * 100),
+                            0),
+                      toll_rate = vtyp_tb_plt (i).toll_rate,
+                      add_surcharges = vtyp_tb_plt (i).add_surcharges,
+                      is_simulated = v_yes_value,
+                      error_status = v_no_value,
+                      modification_date = SYSDATE,
+                      last_modified_by = v_procedure_name
+                WHERE     job_id = p_job_id
+                      AND shiptype_id = vtyp_tb_plt (i).shiptype_id
+                      AND carrier_id = vtyp_tb_plt (i).carrier_id
+                      AND service_id = vtyp_tb_plt (i).service_id
+                      AND channel_id = vtyp_tb_plt (i).channel_id
+                      AND warehouse_id = vtyp_tb_plt (i).warehouse_id
+                      AND from_country_id = vtyp_tb_plt (i).origin_country_id
+                      AND to_country_id =
+                             vtyp_tb_plt (i).destination_country_id
+                      AND NVL (pallet_id, 99) =
+                             NVL (vtyp_tb_plt (i).pallet_id, 99)
+                      AND sh.pickup_date BETWEEN vtyp_tb_plt (i).validity_start
+                                             AND vtyp_tb_plt (i).validity_end
+                      AND (   INSTR (vtyp_tb_plt (i).postal_codes,
+                                     SUBSTR (zip_code, 0, 2)) > 0
+                           OR vtyp_tb_plt (i).postal_codes =
+                                 v_single_zone_country
+                           OR vtyp_tb_plt (i).postal_codes IS NULL)
+                      AND (   NVL (customer_id, 'x') =
+                                 NVL (vtyp_tb_plt (i).key_account, 'x')
+                           OR vtyp_tb_plt (i).key_account IS NULL);
+                           
+         --            FOR i IN 1 .. vtyp_tb_plt.COUNT
+         --            LOOP
+         --               v_no_of_rec_proces :=
+         --                  v_no_of_rec_proces + SQL%BULK_ROWCOUNT (i);
+         --            END LOOP;
+         EXCEPTION
+            WHEN OTHERS
+            THEN
+               FOR ind IN 1 .. SQL%BULK_EXCEPTIONS.COUNT
+               LOOP
+                  v_idx := SQL%BULK_EXCEPTIONS (IND).ERROR_INDEX;
+                  v_errno := SQL%BULK_EXCEPTIONS (IND).ERROR_CODE;
+                  v_err_msg := SQLERRM (-v_errno);
+
+                  pkg_common_util.pr_error_log (
+                     p_event_id        => v_event_id,
+                     p_entity_pkey     => vtyp_tb_plt (v_idx).rates_id,
+                     p_error_type      => pkg_common_util.v_technical_error,
+                     p_error_process   => pkg_common_util.v_error_process_shsm,
+                     p_log_level       => pkg_common_util.v_error_5,
+                     p_log_message     => v_err_msg,
+                     p_created_by      => v_interface_name);
+               END LOOP;
+         END;
+         COMMIT;
+      END LOOP;
+
+      CLOSE cur_pallet;
+
+
+      v_update_num := 1;
+
+      --Below update to calculate ship_rate for pallets
+
+      UPDATE t_wms_shipments sh
+         SET ship_rate =
+                (SELECT rtd.ship_rate
+                   FROM t_rates_details rtd
+                  WHERE     rtd.rates_id = sh.rates_id
+                        AND rtd.flow_id = sh.flow_id
+                        AND sh.total_pack_units >= rtd.low_unit_val
+                        AND sh.total_pack_units <= rtd.high_unit_val
+                        AND rtd.rate_unit = v_number_rate_unit
+                        AND rtd.active_status = pkg_common_util.v_y_status),
+             modification_date = SYSDATE,
+             last_modified_by = v_procedure_name
+       WHERE job_id = p_job_id AND shiptype_id = v_pallet_shiptype;
+
+      v_update_num := 2;
+
+      --Updates for total_freight,total_toll for pallet shiptypes
+      UPDATE t_wms_shipments sh
+         SET total_freight = ship_rate * total_pack_units,
+             total_toll = toll_rate * total_pack_units,
+             modification_date = SYSDATE,
+             last_modified_by = v_procedure_name
+       WHERE job_id = p_job_id AND shiptype_id = v_pallet_shiptype;
+
+      v_update_num := 3;
+
+      -- Below two updates only for parcel shiptype shipments
+      --for parcels, total_freight will be calculated first at carton level and then summed up to shipment level
+      UPDATE t_wms_carton ca
+         SET total_freight =
+                (SELECT rtd.ship_rate
+                   FROM t_rates_details rtd
+                        JOIN t_wms_shipments sh ON rtd.rates_id = sh.rates_id
+                  WHERE     sh.wms_id = ca.wms_id
+                        AND rtd.rate_unit = v_kg_rate_unit
+                        AND rtd.active_status = pkg_common_util.v_y_status
+                        AND ca.weight >= rtd.low_unit_val
+                        AND ca.weight <= rtd.high_unit_val
+                        AND ROWNUM = 1), --take first record because upper limit and next lower limit matches in rates details table
+             modification_date = SYSDATE,
+             last_modified_by = v_procedure_name
+       WHERE EXISTS
+                (SELECT 1
+                   FROM t_wms_shipments
+                  WHERE     wms_id = ca.wms_id
+                        AND job_id = p_job_id
+                        AND shiptype_id = v_parcel_shiptype);
+
+      v_update_num := 4;
+
+      -- only for parcel shiptype shipments
+      UPDATE t_wms_shipments sh
+         SET total_freight =
+                (SELECT SUM (total_freight)
+                   FROM t_wms_carton
+                  WHERE     wms_id = sh.wms_id
+                        AND active_status = pkg_common_util.v_y_status), --changed
+             total_toll = toll_rate * total_pack_units,
+             modification_date = SYSDATE,
+             last_modified_by = v_procedure_name
+       WHERE job_id = p_job_id AND shiptype_id = v_parcel_shiptype;
+
+
+      COMMIT;
+
+      SELECT COUNT (rates_id)
+        INTO v_no_of_rec_proces
+        FROM t_wms_shipments
+       WHERE job_id = p_job_id AND shiptype_id <> v_exp_shiptype;
+
+      pkg_common_util.pr_event_log (
+         p_event_id           => v_event_id,
+         p_process_id         => p_job_id,
+         p_proc_name          => v_procedure_name,
+         p_no_of_rec_proce    => v_no_of_rec_proces,
+         p_status             => c_status_comp,
+         p_process_name       => v_interface_name,
+         p_warehouse_code     => v_warehouse_code,
+         p_last_modified_by   => v_last_modified_by);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         ROLLBACK;
+         pkg_common_util.pr_event_log (
+            p_event_id           => v_event_id,
+            p_process_id         => p_job_id,
+            p_proc_name          => v_procedure_name,
+            p_no_of_rec_proce    => v_no_of_rec_proces,
+            p_status             => pkg_common_util.v_status_error,
+            p_process_name       => v_interface_name,
+            p_warehouse_code     => v_warehouse_code,
+            p_last_modified_by   => v_last_modified_by);
+
+         v_err_msg :=
+            SQLERRM || SUBSTR (DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, 1, 300);
+
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_misc1           => 'Update no. failed is ' || v_update_num,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_error_process_shsm,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END;
+
+
+
+   PROCEDURE pr_exp_shpmt_simulation (p_job_id NUMBER)
+   /***************************************************************************************************************************************************
+             NAME:       pr_exp_shpmt_simulation
+             PURPOSE:    1) Calculate volumetric weight(only for express shipments)
+
+                        2) At SHIPMENT LEVEL apply rates id for express type shipments both for in between volumetric weight and
+                           per kg shipments ie volumetric weight exceeding low unit value
+
+                        3) At CARTON LEVEL Apply total_freight as ship rate based on volumetric weight and rates id derived at
+                          shipment level
+
+                        4) At SHIPMENT LEVEL Sum up total_freight from carton level
+
+                         5) total_pack_units =total_pallets when pallet type shipment
+                     total_pack_units=total_pack_units when parcel type shipemnt
+
+
+
+             REVISIONS:
+             VER            DATE                   AUTHOR             DESCRIPTION
+             ---------  ----------            ---------------     ------------------------------------
+             1.0       02/03/2015                 Sai               CREATED THIS PACKAGE BODY.
+     ****************************************************************************************************************************************************/
+
+   IS
+      CURSOR c1
+      IS
+           SELECT rt.rates_exp_id,
+                  rt.origin_country_id,
+                  rt.destination_country_id,
+                  rt.plz,
+                  rt.zip_code,
+                  rt.service_id
+             FROM t_rate_exp rt
+            WHERE     zone_sending IS NOT NULL
+                  AND service_id IS NOT NULL
+                  AND rt.active_status = pkg_common_util.v_y_status
+                  AND EXISTS
+                         (SELECT 1
+                            FROM t_rate_exp_details rtd
+                           WHERE     rt.service_id = rtd.service_id
+                                 AND rt.zone_sending = rtd.zone)
+         ORDER BY plz NULLS FIRST, zip_code NULLS FIRST;
+
+
+
+      TYPE typ_tb1 IS TABLE OF c1%ROWTYPE
+         INDEX BY PLS_INTEGER;
+
+      vtyp_tb1   typ_tb1;
+   BEGIN
+      v_procedure_name := 'PR_EXP_SHPMT_SIMULATION';
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id           => v_event_id,
+         p_process_id         => p_job_id,
+         p_proc_name          => v_procedure_name,
+         p_no_of_rec_proce    => v_no_of_rec_proces,
+         p_status             => c_status_start,
+         p_process_name       => v_interface_name,
+         p_warehouse_code     => v_warehouse_code,
+         p_last_modified_by   => v_last_modified_by);
+
+      OPEN c1;
+
+      LOOP
+         FETCH c1
+            BULK COLLECT INTO vtyp_tb1
+            LIMIT 100;
+
+         EXIT WHEN vtyp_tb1.COUNT = 0;
+
+         FORALL i IN 1 .. vtyp_tb1.COUNT
+            UPDATE t_wms_shipments sh
+               SET rates_id = vtyp_tb1 (i).rates_exp_id,
+                   is_simulated = v_yes_value,
+                   error_status = 'No',
+                   modification_date = SYSDATE,
+                   last_modified_by = v_procedure_name
+             WHERE     job_id = p_job_id
+                   AND shiptype_id = v_exp_shiptype
+                   AND from_country_ID = vtyp_tb1 (i).origin_country_id
+                   AND to_country_id = vtyp_tb1 (i).destination_country_id
+                   AND service_id = vtyp_tb1 (i).service_id
+                   AND (   (sh.zip_code BETWEEN vtyp_tb1 (i).plz
+                                            AND vtyp_tb1 (i).zip_code)
+                        OR (   vtyp_tb1 (i).plz IS NULL
+                            OR vtyp_tb1 (i).zip_code IS NULL));
+      END LOOP;
+
+      CLOSE C1;
+
+      v_update_num := 5;
+
+      UPDATE t_wms_carton ca
+         SET volumetric_weight =
+                  (volume * 100 * 100 * 100)
+                / (SELECT volumetric_factor
+                     FROM t_vol_factor vf
+                    WHERE     ca.carrier_id = vf.carrier_id
+                          AND ca.warehouse_id = vf.warehouse_id
+                          AND vf.active_status = pkg_common_util.v_y_status),
+             last_modified_by = v_procedure_name,
+             modification_date = SYSDATE
+       WHERE EXISTS
+                (SELECT 1
+                   FROM t_wms_shipments
+                  WHERE     wms_id = ca.wms_id
+                        AND job_id = p_job_id
+                        AND shiptype_id = v_exp_shiptype);
+
+      v_update_num := 6;
+
+      UPDATE t_wms_carton ca
+         SET total_freight =
+                (SELECT rtd.ship_rate
+                   FROM t_rate_exp_details rtd
+                        JOIN
+                        t_rate_exp rt
+                           ON (    rt.service_id = rtd.service_id
+                               AND rt.zone_sending = rtd.zone)
+                        JOIN t_wms_shipments sh
+                           ON (sh.rates_id = rt.rates_exp_id)
+                  WHERE     sh.wms_id = ca.wms_id
+                        AND rtd.rate_unit = v_exp_kg_rate_unit
+                        AND rtd.min_ship_rate IS NULL
+                        AND rtd.active_status = pkg_common_util.v_y_status
+                        AND ca.volumetric_weight > rtd.low_unit_val
+                        AND ca.volumetric_weight <= rtd.high_unit_val),
+             modification_date = SYSDATE,
+             last_modified_by = v_procedure_name
+       WHERE EXISTS
+                (SELECT 1
+                   FROM t_wms_shipments
+                  WHERE     wms_id = ca.wms_id
+                        AND job_id = p_job_id
+                        AND shiptype_id = v_exp_shiptype);
+
+
+      v_update_num := 7;
+
+      --Apply rates for shipments where per kg rate value needs to be applied
+
+      UPDATE t_wms_carton ca
+         SET total_freight =
+                (SELECT (  (SELECT rtdp.ship_rate
+                              FROM t_rate_exp_details rtdp
+                             WHERE     rate_unit = v_exp_kg_rate_unit   --'KG'
+                                   AND rtdp.service_id = rtd.service_id
+                                   AND rtdp.zone = rtd.zone
+                                   AND min_ship_rate = v_exp_shiptype)     --1
+                         +   (ca.volumetric_weight - rtd.low_unit_val)
+                           * rtd.ship_rate)
+                   FROM t_rate_exp_details rtd
+                        JOIN
+                        t_rate_exp rt
+                           ON (    rt.service_id = rtd.service_id
+                               AND rt.zone_sending = rtd.zone)
+                        JOIN t_wms_shipments sh
+                           ON (sh.rates_id = rt.rates_exp_id)
+                  WHERE     sh.wms_id = ca.wms_id
+                        AND rtd.rate_unit = v_exp_per_kg_rate_unit  --'PER KG'
+                        AND rtd.active_status = pkg_common_util.v_y_status),
+             modification_date = SYSDATE,
+             last_modified_by = v_procedure_name
+       WHERE EXISTS
+                (SELECT 1
+                   FROM t_rate_exp_details rtd
+                        JOIN
+                        t_rate_exp rt
+                           ON (    rt.service_id = rtd.service_id
+                               AND rt.zone_sending = rtd.zone)
+                        JOIN t_wms_shipments sh
+                           ON (sh.rates_id = rt.rates_exp_id)
+                  WHERE     sh.job_id = p_job_id
+                        AND sh.wms_id = ca.wms_id
+                        AND shiptype_id = v_exp_shiptype
+                        AND rtd.rate_unit = v_exp_per_kg_rate_unit  --'PER KG'
+                        AND rtd.active_status = pkg_common_util.v_y_status
+                        AND ca.volumetric_weight > rtd.low_unit_val);
+
+
+      v_update_num := 8;
+
+      --updates
+      UPDATE t_wms_shipments sh
+         SET total_freight =
+                (SELECT SUM (total_freight)
+                   FROM t_wms_carton
+                  WHERE     wms_id = sh.wms_id
+                        AND active_status = pkg_common_util.v_y_status),
+             modification_date = SYSDATE,
+             last_modified_by = v_procedure_name
+       WHERE job_id = p_job_id AND shiptype_id = v_exp_shiptype;
+
+      COMMIT;
+
+      SELECT COUNT (rates_id)
+        INTO v_no_of_rec_proces
+        FROM t_wms_shipments
+       WHERE job_id = p_job_id AND shiptype_id = v_exp_shiptype;
+
+      pkg_common_util.pr_event_log (
+         p_event_id           => v_event_id,
+         p_process_id         => p_job_id,
+         p_proc_name          => v_procedure_name,
+         p_no_of_rec_proce    => v_no_of_rec_proces,
+         p_status             => c_status_comp,
+         p_process_name       => v_interface_name,
+         p_warehouse_code     => v_warehouse_code,
+         p_last_modified_by   => v_last_modified_by);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         pkg_common_util.pr_event_log (
+            p_event_id           => v_event_id,
+            p_process_id         => p_job_id,
+            p_proc_name          => v_procedure_name,
+            p_no_of_rec_proce    => v_no_of_rec_proces,
+            p_status             => pkg_common_util.v_status_error,
+            p_process_name       => v_interface_name,
+            p_warehouse_code     => v_warehouse_code,
+            p_last_modified_by   => v_last_modified_by);
+
+         v_err_msg :=
+            SQLERRM || SUBSTR (DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_misc1           => 'Update no. failed is ' || v_update_num,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_error_process_shsm,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END;
+
+   PROCEDURE pr_simulation_errors (p_job_id NUMBER)
+   /***************************************************************************************************************************************************
+             NAME:       pr_error_updates
+             PURPOSE:    This is common for all types of shipments
+                         1) Set status=contract validity expired if pickup date is not within the validity start and end dates
+                         2) Set status= rate details not found if rates_id is null
+                         3) log above two errors in t_fia_error_log table
+                         4) Set status=211(SIMULATION ERROR) for the above two types of business errors
+                         5)one of the factor to get total_surcharges null is carrier id in t_wms_carton is null and
+                             --so we cannot derive volumetric weight
+             REVISIONS:
+             VER            DATE                   AUTHOR             DESCRIPTION
+             ---------  ----------            ---------------     ------------------------------------
+             1.0       02/03/2015                 Sai               CREATED THIS PACKAGE BODY.
+     ****************************************************************************************************************************************************/
+
+
+   IS
+   BEGIN
+      v_procedure_name := 'PR_SIMULATION_ERRORS';
+      v_no_of_rec_proces := 0;
+      v_event_id := sq_event_id.NEXTVAL;
+
+      pkg_common_util.pr_event_log (
+         p_event_id           => v_event_id,
+         p_process_id         => p_job_id,
+         p_proc_name          => v_procedure_name,
+         p_no_of_rec_proce    => v_no_of_rec_proces,
+         p_status             => c_status_start,
+         p_process_name       => v_interface_name,
+         p_warehouse_code     => v_warehouse_code,
+         p_last_modified_by   => v_last_modified_by);
+
+      --below are common updates ie for both pallet and parcel
+
+
+
+      INSERT INTO T_FIA_ERROR_LOG (error_id,
+                                   event_id,
+                                   entity_pkey,
+                                   warehouse_id,
+                                   carrier_id,
+                                   flow_id,
+                                   shipment_no,
+                                   active_status,
+                                   ERROR_TYPE,
+                                   error_process,
+                                   log_level,
+                                   fia_error_code,
+                                   log_message,
+                                   creation_date,
+                                   created_by)
+         SELECT SQ_ERROR_ID.NEXTVAL,
+                v_event_id,
+                wms_id,
+                warehouse_id,
+                carrier_id,
+                flow_id,
+                shipment_no,
+                pkg_common_util.v_y_status,
+                pkg_common_util.v_business_error,
+                pkg_common_util.v_error_process_shsm,
+                pkg_common_util.v_error_5,
+                pkg_common_util.v_rates_not_found,
+                pkg_common_util.v_rate_details_msg,
+                SYSDATE,
+                v_interface_name
+           FROM t_wms_shipments
+          WHERE job_id = p_job_id AND (rates_id IS NULL or total_charges is null);
+
+
+      UPDATE t_wms_shipments
+         SET error_status = v_yes_value,
+             last_modified_by = v_procedure_name,
+             modification_date = SYSDATE
+       WHERE job_id = p_job_id AND job_id = p_job_id AND (rates_id IS NULL or total_charges is null);
+
+
+
+      COMMIT;
+
+      SELECT COUNT (1)
+        INTO v_no_of_rec_proces
+        FROM t_wms_shipments
+       WHERE     job_id = p_job_id
+              AND (rates_id IS NULL or total_charges is null);
+
+      pkg_common_util.pr_event_log (
+         p_event_id           => v_event_id,
+         p_process_id         => p_job_id,
+         p_proc_name          => v_procedure_name,
+         p_no_of_rec_proce    => v_no_of_rec_proces,
+         p_status             => c_status_comp,
+         p_process_name       => v_interface_name,
+         p_warehouse_code     => v_warehouse_code,
+         p_last_modified_by   => v_last_modified_by);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         ROLLBACK;
+         pkg_common_util.pr_event_log (
+            p_event_id           => v_event_id,
+            p_process_id         => p_job_id,
+            p_proc_name          => v_procedure_name,
+            p_no_of_rec_proce    => v_no_of_rec_proces,
+            p_status             => pkg_common_util.v_status_error,
+            p_process_name       => v_interface_name,
+            p_warehouse_code     => v_warehouse_code,
+            p_last_modified_by   => v_last_modified_by);
+
+         v_err_msg :=
+            SQLERRM || SUBSTR (DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, 1, 300);
+
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_error_process_shsm,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END;
+
+   PROCEDURE pr_shpmt_tot_surcharges (p_job_id NUMBER)
+   /***************************************************************************************************************************************************
+            NAME:       pr_shipment_total_surcharges
+            PURPOSE:   1) To calculate customer charges for all types of shipments
+                       2)Bookin_surcharges=0 for return type shipments for pallets and parcels. No return type for express.
+
+                       2) add_surcharges =0 where customer id does not exists in customer table or not active in customer table
+
+                       For express type shipments
+                      3)  toll_rate = 0, bookin_surcharge = 0, add_surcharges = 0,  total_toll=0,fuel_surcharge=0(other than ups express)
+
+                       4) But only for UPS EXPRESS  fuel_surcharge = 0.1 * total_freight + total_toll
+
+                       5)At SHIPMENT LEVEL calculate total_surcharges for types of shipments
+
+
+
+            REVISIONS:
+            VER            DATE                   AUTHOR             DESCRIPTION
+            ---------  ----------            ---------------     ------------------------------------
+            1.0       02/03/2015                 Sai               CREATED THIS PACKAGE BODY.
+    ****************************************************************************************************************************************************/
+
+   IS
+      v_ups_carrier         NUMBER := 4;
+      v_key_name_fuel_sur   VARCHAR2 (100) := 'FUEL SURCHARGES';
+      v_key_category_sim    VARCHAR2 (100) := 'SIMULATION';
+   BEGIN
+      v_procedure_name := 'PR_SHPMT_TOT_SURCHARGES';
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id           => v_event_id,
+         p_process_id         => p_job_id,
+         p_proc_name          => v_procedure_name,
+         p_no_of_rec_proce    => v_no_of_rec_proces,
+         p_status             => c_status_start,
+         p_process_name       => v_interface_name,
+         p_warehouse_code     => v_warehouse_code,
+         p_last_modified_by   => v_last_modified_by);
+
+      v_update_num := 9;
+
+      --For customer charges update for all types of shipments
+      UPDATE t_wms_shipments sh
+         SET cust_regular_surcharge =
+                NVL (
+                   (SELECT regular_surcharges
+                      FROM t_customer cu
+                     WHERE     cu.active_status = pkg_common_util.v_y_status
+                           AND cu.customer_code = sh.customer_id
+                           AND cu.carrier_id = sh.carrier_id
+                           AND cu.key_account = v_yes_value
+                           AND cu.warehouse_id = sh.warehouse_id),
+                   0),
+             cust_special_surcharge =
+                NVL (
+                   (SELECT special_surcharges
+                      FROM t_customer cu
+                     WHERE     cu.active_status = pkg_common_util.v_y_status
+                           AND cu.customer_code = sh.customer_id
+                           AND cu.carrier_id = sh.carrier_id
+                           AND cu.key_account = v_yes_value
+                           AND cu.warehouse_id = sh.warehouse_id),
+                   0),
+             modification_date = SYSDATE,
+             last_modified_by = v_procedure_name
+       WHERE job_id = p_job_id;
+
+
+
+      v_update_num := 10;
+
+      --for return shipments bookin_surcharge is zero
+      UPDATE t_wms_shipments sh
+         SET bookin_surcharge = 0,
+             last_modified_by = v_procedure_name,
+             modification_date = SYSDATE
+       WHERE job_id = p_job_id AND flow_id = v_return_flow_id;             --1
+
+      v_update_num := 11;
+
+      --Below tow updates are specific for express type shipments
+      UPDATE t_wms_shipments sh
+         SET toll_rate = 0,
+             total_toll = 0,
+             bookin_surcharge = 0,
+             add_surcharges = 0,
+             modification_date = SYSDATE,
+             last_modified_by = v_procedure_name
+       WHERE job_id = p_job_id AND shiptype_id = v_exp_shiptype;
+
+      --set fuel surcharge = zero for all first and then overwrite in next update
+      UPDATE t_wms_shipments sh
+         SET fuel_surcharge = 0,
+             modification_date = SYSDATE,
+             last_modified_by = v_procedure_name
+       WHERE job_id = p_job_id;
+
+      v_update_num := 12;
+
+      --fuel_surcharge update only for UPS carrier And express type
+      --its 10 percent (0.1) which is configured in t_fia_config
+      UPDATE t_wms_shipments ca
+         SET fuel_surcharge =
+                    (SELECT key_value
+                       FROM t_fia_config
+                      WHERE     key_name = v_key_name_fuel_sur
+                            AND key_category = v_key_category_sim)
+                  * total_freight
+                + total_toll,
+             last_modified_by = v_procedure_name,
+             modification_date = SYSDATE
+       WHERE     job_id = p_job_id
+             AND carrier_id = v_ups_carrier
+             AND shiptype_id = v_exp_shiptype
+             AND job_id = p_job_id;
+
+      v_update_num := 13;
+
+      --When simulation got contract validity expire error then making the already derived values as null
+      UPDATE t_wms_shipments
+         SET toll_rate = NULL,
+             ship_rate = NULL,
+             total_freight = NULL,
+             total_toll = NULL,
+             add_surcharges = NULL,
+             fuel_surcharge = NULL,
+             bookin_surcharge = NULL,
+             cust_regular_surcharge = NULL,
+             cust_special_surcharge = NULL
+       WHERE     job_id = p_job_id
+             AND (rates_id IS NULL or total_charges is null);
+
+      -- For all types of shipments calculate total surcharges
+      UPDATE t_wms_shipments sh
+         SET total_surcharges =
+                  bookin_surcharge
+                + add_surcharges
+                + fuel_surcharge
+                + cust_regular_surcharge
+                + cust_special_surcharge
+                + NVL (misc_charges, 0),
+             last_modified_by = v_procedure_name,
+             modification_date = SYSDATE
+       WHERE job_id = p_job_id;
+
+      v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id           => v_event_id,
+         p_process_id         => p_job_id,
+         p_proc_name          => v_procedure_name,
+         p_no_of_rec_proce    => v_no_of_rec_proces,
+         p_status             => c_status_comp,
+         p_process_name       => v_interface_name,
+         p_warehouse_code     => v_warehouse_code,
+         p_last_modified_by   => v_last_modified_by);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         ROLLBACK;
+         pkg_common_util.pr_event_log (
+            p_event_id           => v_event_id,
+            p_process_id         => p_job_id,
+            p_proc_name          => v_procedure_name,
+            p_no_of_rec_proce    => v_no_of_rec_proces,
+            p_status             => pkg_common_util.v_status_error,
+            p_process_name       => v_interface_name,
+            p_warehouse_code     => v_warehouse_code,
+            p_last_modified_by   => v_last_modified_by);
+
+         v_err_msg := SQLERRM;
+
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_error_process_shsm,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END;
+
+
+
+   PROCEDURE pr_carton_tot_surcharges (p_job_id NUMBER)
+   /***************************************************************************************************************************************************
+             NAME:       pr_carton_tot_surcharges
+             PURPOSE:   At CARTON LEVEL
+                        1) For PALLET type split the total_freight,total_toll and total_surcharges  from shipment level for
+
+                        2) For PARCELS, split the total_toll and total_surcharges from shipment level for parcels
+                         as total_freight is already calculated at the beginning.
+
+                        3) For EXPRESS, split the total_surcharges from shipments level only as total_freight is already calcualted
+                        and total_toll=0
+
+                        4) total_pack_units =total_pallets when pallet type shipment
+                           total_pack_units=total_pack_units when parcel type shipemnt
+
+             REVISIONS:
+             VER            DATE                   AUTHOR             DESCRIPTION
+             ---------  ----------            ---------------     ------------------------------------
+             1.0       02/03/2015                 Sai               CREATED THIS PACKAGE BODY.
+
+
+
+     ****************************************************************************************************************************************************/
+
+   IS
+   BEGIN
+      v_procedure_name := 'PR_CARTON_TOT_SURCHARGES';
+      v_event_id := sq_EVENT_ID.NEXTVAL;
+
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id           => v_event_id,
+         p_process_id         => p_job_id,
+         p_proc_name          => v_procedure_name,
+         p_no_of_rec_proce    => v_no_of_rec_proces,
+         p_status             => c_status_start,
+         p_process_name       => v_interface_name,
+         p_warehouse_code     => v_warehouse_code,
+         p_last_modified_by   => v_last_modified_by);
+
+      --For  updates of total toll and  total_surcharges is the split of the total surcharges from shipment level for
+
+      --pallet  shiptype
+      v_update_num := 14;
+
+      UPDATE t_wms_carton ca
+         SET (total_freight, total_toll, total_surcharges) =
+                (SELECT   ship_rate
+                        / (CASE
+                              WHEN plt_id IS NULL
+                              THEN
+                                 1
+                              ELSE
+                                 (SELECT COUNT (1)
+                                    FROM t_wms_carton ca2
+                                   WHERE     ca2.wms_id = ca.wms_id
+                                         AND ca2.plt_id = ca.plt_id)
+                           END),
+                          toll_rate
+                        / (CASE
+                              WHEN plt_id IS NULL
+                              THEN
+                                 1
+                              ELSE
+                                 (SELECT COUNT (1)
+                                    FROM t_wms_carton ca2
+                                   WHERE     ca2.wms_id = ca.wms_id
+                                         AND ca2.plt_id = ca.plt_id)
+                           END),
+                        (  total_surcharges
+                         / CASE
+                              WHEN total_pack_units = 0 THEN 1
+                              ELSE total_pack_units
+                           END --first get the total_surcharges per pallet values
+                         / (CASE
+                               WHEN plt_id IS NULL
+                               THEN
+                                  1
+                               ELSE
+                                  (SELECT COUNT (1)
+                                     FROM t_wms_carton ca2
+                                    WHERE     ca2.wms_id = ca.wms_id
+                                          AND ca2.plt_id = ca.plt_id)
+                            END))                --then split per carton level
+                   FROM t_wms_shipments
+                  WHERE wms_id = ca.wms_id),
+             -- status = pkg_common_util.v_simulation_compl,
+             modification_date = SYSDATE,
+             last_modified_by = v_procedure_name
+       WHERE     active_status = pkg_common_util.v_y_status
+             AND EXISTS
+                    (SELECT 1
+                       FROM t_wms_shipments
+                      WHERE     wms_id = ca.wms_id
+                            AND job_id = p_job_id
+                            AND shiptype_id = v_pallet_shiptype);
+
+
+      v_update_num := 15;
+      v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+
+      --parcel  shiptype
+
+      UPDATE t_wms_carton ca
+         SET (total_toll, total_surcharges) =
+                (SELECT toll_rate,
+                          total_surcharges
+                        / CASE
+                             WHEN NVL (total_pack_units, 0) = 0 THEN 1
+                             ELSE total_pack_units
+                          END
+                   FROM t_wms_shipments
+                  WHERE wms_id = ca.wms_id),
+             -- status = pkg_common_util.v_simulation_compl,
+             modification_date = SYSDATE,
+             last_modified_by = v_procedure_name
+       WHERE EXISTS
+                (SELECT 1
+                   FROM t_wms_shipments
+                  WHERE     wms_id = ca.wms_id
+                        AND job_id = p_job_id
+                        AND shiptype_id = v_parcel_shiptype);
+
+      v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+
+      v_update_num := 16;
+
+      --express shiptype
+
+      UPDATE t_wms_carton ca
+         SET total_toll = 0,
+             total_surcharges =
+                (SELECT   total_surcharges
+                        / CASE
+                             WHEN NVL (total_pack_units, 0) = 0 THEN 1
+                             ELSE total_pack_units
+                          END
+                   FROM t_wms_shipments
+                  WHERE wms_id = ca.wms_id),
+             -- status = pkg_common_util.v_simulation_compl,
+             modification_date = SYSDATE,
+             last_modified_by = v_procedure_name
+       WHERE EXISTS
+                (SELECT 1
+                   FROM t_wms_shipments
+                  WHERE     wms_id = ca.wms_id
+                        AND job_id = p_job_id
+                        AND shiptype_id = v_exp_shiptype);
+
+      v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+
+
+      pkg_common_util.pr_event_log (
+         p_event_id           => v_event_id,
+         p_process_id         => p_job_id,
+         p_proc_name          => v_procedure_name,
+         p_no_of_rec_proce    => v_no_of_rec_proces,
+         p_status             => c_status_comp,
+         p_process_name       => v_interface_name,
+         p_warehouse_code     => v_warehouse_code,
+         p_last_modified_by   => v_last_modified_by);
+
+      COMMIT;
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         ROLLBACK;
+         pkg_common_util.pr_event_log (
+            p_event_id           => v_event_id,
+            p_process_id         => p_job_id,
+            p_proc_name          => v_procedure_name,
+            p_no_of_rec_proce    => v_no_of_rec_proces,
+            p_status             => pkg_common_util.v_status_error,
+            p_process_name       => v_interface_name,
+            p_warehouse_code     => v_warehouse_code,
+            p_last_modified_by   => v_last_modified_by);
+
+         v_err_msg := SQLERRM;
+
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_misc1           => 'Update no. failed is ' || v_update_num,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_error_process_shsm,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END;
+
+   PROCEDURE pr_update_order_level (p_job_id NUMBER)
+   /***************************************************************************************************************************************************
+              NAME:       pr_order_level
+              PURPOSE:    1) This will update order level total_freight, total_toll and total_surcharges from carton leve for
+                            shipment types
+
+              REVISIONS:
+              VER            DATE                   AUTHOR             DESCRIPTION
+              ---------  ----------            ---------------     ------------------------------------
+              1.0       02/03/2015                 Sai               CREATED THIS PACKAGE BODY.
+      ****************************************************************************************************************************************************/
+
+   IS
+   BEGIN
+      v_procedure_name := 'PR_ORDER_LEVEL';
+      v_event_id := sq_EVENT_ID.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id           => v_event_id,
+         p_process_id         => p_job_id,
+         p_proc_name          => v_procedure_name,
+         p_no_of_rec_proce    => v_no_of_rec_proces,
+         p_status             => c_status_start,
+         p_process_name       => v_interface_name,
+         p_warehouse_code     => v_warehouse_code,
+         p_last_modified_by   => v_last_modified_by);
+
+      v_update_num := 17;
+
+      UPDATE t_wms_order ord
+         SET (total_freight, total_toll, total_surcharges) =
+                (SELECT SUM (total_freight),
+                        SUM (total_toll),
+                        SUM (total_surcharges)
+                   FROM t_wms_carton ca
+                  WHERE     active_status = pkg_common_util.v_y_status
+                        AND ca.shipment_no = ord.shipment_no
+                        AND ca.delivery_note_no = ord.delivery_note_no
+                        AND ca.carrier_id = ord.carrier_id
+                        AND ca.flow_id = ord.flow_id
+                        AND ca.warehouse_id = ord.warehouse_id),
+             --status = pkg_common_util.v_simulation_compl,
+             modification_date = SYSDATE,
+             last_modified_by = v_procedure_name
+       WHERE     active_status = pkg_common_util.v_y_status
+             AND EXISTS
+                    (SELECT 1
+                       FROM t_wms_shipments
+                      WHERE wms_id = ord.wms_id AND job_id = p_job_id);
+
+      v_no_of_rec_proces := SQL%ROWCOUNT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id           => v_event_id,
+         p_process_id         => p_job_id,
+         p_proc_name          => v_procedure_name,
+         p_no_of_rec_proce    => v_no_of_rec_proces,
+         p_status             => c_status_comp,
+         p_process_name       => v_interface_name,
+         p_warehouse_code     => v_warehouse_code,
+         p_last_modified_by   => v_last_modified_by);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         ROLLBACK;
+         pkg_common_util.pr_event_log (
+            p_event_id           => v_event_id,
+            p_process_id         => p_job_id,
+            p_proc_name          => v_procedure_name,
+            p_no_of_rec_proce    => v_no_of_rec_proces,
+            p_status             => pkg_common_util.v_status_error,
+            p_process_name       => v_interface_name,
+            p_warehouse_code     => v_warehouse_code,
+            p_last_modified_by   => v_last_modified_by);
+
+         v_err_msg := SQLERRM;
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_misc1           => 'Update no. failed is ' || v_update_num,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_error_process_shsm,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END;
+
+   PROCEDURE pr_main (p_job_id NUMBER)
+   /***************************************************************************************************************************************************
+             NAME:       pr_main
+             PURPOSE:    1) Call all required procedures
+
+             REVISIONS:
+             VER            DATE                   AUTHOR             DESCRIPTION
+             ---------  ----------            ---------------     ------------------------------------
+             1.0       02/03/2015                 Sai               CREATED THIS PACKAGE BODY.
+     ****************************************************************************************************************************************************/
+
+   IS
+      v_main_event_id        NUMBER;
+      v_cnt                  NUMBER;
+
+      v_m_no_of_rec_proces   NUMBER;
+   BEGIN
+      v_main_event_id := sq_event_id.NEXTVAL;
+      v_m_no_of_rec_proces := 0;
+
+
+      pkg_common_util.pr_event_log (
+         p_event_id           => v_main_event_id,
+         p_process_id         => p_job_id,
+         p_proc_name          => pkg_common_util.v_main_procedure_name,
+         p_no_of_rec_proce    => v_no_of_rec_proces,
+         p_status             => c_status_start,
+         p_process_name       => v_interface_name,
+         p_warehouse_code     => v_warehouse_code,
+         p_last_modified_by   => v_last_modified_by);
+
+
+      --If the shipments which are marked for simulation (ie which have the job id) already exists
+      -- t_fia_error_log then mark them inactive
+--      UPDATE t_fia_error_log er
+--         SET active_status = pkg_common_util.v_n_status
+--       WHERE     error_process = pkg_common_util.v_error_process_shsm
+--             AND EXISTS
+--                    (SELECT 1
+--                       FROM t_wms_shipments
+--                      WHERE job_id = p_job_id AND wms_id = er.entity_pkey);
+
+      COMMIT;
+
+      pr_plt_par_shipments (p_job_id);
+
+      SELECT COUNT (1)
+        INTO v_cnt
+        FROM t_wms_shipments
+       WHERE job_id = p_job_id AND shiptype_id = 1;
+
+      IF v_cnt > 0
+      THEN
+         pr_exp_shpmt_simulation (p_job_id);
+      END IF;
+
+    
+      pr_shpmt_tot_surcharges (p_job_id);
+      pr_carton_tot_surcharges (p_job_id);
+      pr_update_order_level (p_job_id);
+
+      pr_simulation_errors (p_job_id);
+
+      SELECT COUNT (rates_id)                             --not null rates_ids
+        INTO v_m_no_of_rec_proces
+        FROM t_wms_shipments
+       WHERE job_id = p_job_id;
+
+      --Update simulation status as completed
+--            UPDATE t_wms_shipments sh
+--               SET status = pkg_common_util.v_publish_comp
+--             WHERE     job_id = p_job_id
+--                   AND status <> pkg_common_util.v_simulation_error;
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id           => v_main_event_id,
+         p_process_id         => p_job_id,
+         p_proc_name          => pkg_common_util.v_main_procedure_name,
+         p_no_of_rec_proce    => v_m_no_of_rec_proces,
+         p_status             => c_status_comp,
+         p_process_name       => v_interface_name,
+         p_warehouse_code     => v_warehouse_code,
+         p_last_modified_by   => v_last_modified_by);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg :=
+            SQLERRM || SUBSTR (DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, 1, 300);
+
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_main_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_error_process_shsm,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END;
+
+
+   PROCEDURE pr_batch_process (p_warehouse_id NUMBER)
+   /***************************************************************************************************************************************************
+             NAME:       pr_batch_simulation_process
+             PURPOSE:    1) Call pr_main procedure for batch scheduling
+
+       Run the below update when you resimulate the shipments in bulk when new rates nees to be applied
+      --before running the pr_batch_process manually
+
+         UPDATE t_wms_shipments
+            SET  rates_id = NULL,
+                status = pkg_common_util.v_marked_for_batch_simulation
+          WHERE    <give required where conditino here>
+
+             REVISIONS:
+             VER            DATE                   AUTHOR             DESCRIPTION
+             ---------  ----------            ---------------     ------------------------------------
+             1.0       02/03/2015                 Sai               CREATED THIS PACKAGE BODY.
+
+     ****************************************************************************************************************************************************/
+
+   IS
+      v_job_id                 NUMBER;
+      v_batch_event_id         NUMBER;
+      v_batch_procedure_name   VARCHAR2 (50);
+      v_b_no_of_rec_proces     NUMBER := 0;
+   BEGIN
+      v_batch_procedure_name := 'PR_BATCH_PROCESS';
+
+      v_b_no_of_rec_proces := 0;
+      v_job_id := sq_job_id.NEXTVAL;
+      v_batch_event_id := sq_event_id.NEXTVAL;
+      v_last_modified_by := v_interface_name;
+
+      BEGIN
+         SELECT warehouse_code
+           INTO v_warehouse_code
+           FROM t_warehouse
+          WHERE warehouse_id = p_warehouse_id;
+      EXCEPTION
+         WHEN OTHERS
+         THEN
+            NULL;
+      END;
+
+      --Get the status of enable flag
+      v_enable_flag :=
+         pkg_common_util.fn_enable_flag (pkg_common_util.v_simulation_job_id);
+
+      IF v_enable_flag = pkg_common_util.v_y_status
+      THEN
+         pkg_common_util.pr_event_log (
+            p_event_id           => v_batch_event_id,
+            p_process_id         => v_job_id,
+            p_proc_name          => v_batch_procedure_name,
+            p_no_of_rec_proce    => v_no_of_rec_proces,
+            p_status             => c_status_start,
+            p_process_name       => v_interface_name,
+            p_warehouse_code     => v_warehouse_code,
+            p_last_modified_by   => v_last_modified_by);
+
+         UPDATE t_wms_shipments sh
+            SET job_id = v_job_id,
+                STATUS = PKG_COMMON_UTIL.V_PUBLISH_COMP
+          WHERE  last_modified_by='PhaniSHLD';
+
+         --           UPDATE t_wms_shipments sh
+         --            SET job_id = v_job_id,
+         --                status = pkg_common_util.v_marked_for_batch_simulation
+         --          WHERE     status = pkg_common_util.v_shipment_load_to_final_comp
+         --                AND warehouse_id = p_warehouse_id
+         --                AND active_status = pkg_common_util.v_y_status;
+
+         v_b_no_of_rec_proces := SQL%ROWCOUNT;
+
+         COMMIT;
+
+         pr_main (v_job_id);
+
+
+         --Check if any errors are there in the error log table and send email notification for both success and failure
+         pkg_common_util.pr_email_message (
+            p_jobname          => pkg_common_util.v_mail_job_name_shsm,
+            p_error_process    => pkg_common_util.v_error_process_shsm,
+            p_process_id       => v_job_id,
+            p_interface_name   => v_interface_name);
+
+         pkg_common_util.pr_email_message_cl_tk (
+            p_jobname          => pkg_common_util.v_mail_job_name_shsm,
+            p_error_process    => pkg_common_util.v_error_process_shsm,
+            p_process_id       => v_job_id,
+            p_interface_name   => v_interface_name);
+
+         pkg_common_util.pr_event_log (
+            p_event_id           => v_batch_event_id,
+            p_process_id         => v_job_id,
+            p_proc_name          => v_batch_procedure_name,
+            p_no_of_rec_proce    => v_b_no_of_rec_proces,
+            p_status             => c_status_comp,
+            p_process_name       => v_interface_name,
+            p_warehouse_code     => v_warehouse_code,
+            p_last_modified_by   => v_last_modified_by);
+
+         COMMIT;
+      ELSE -- if job enable flag is N this will log in the t_fia_event_log table that the job is disabled
+         pkg_common_util.pr_event_log (
+            p_event_id           => v_batch_event_id,
+            p_process_id         => v_job_id,
+            p_proc_name          => v_batch_procedure_name,
+            p_no_of_rec_proce    => 0,
+            p_status             => c_status_job_disabled,
+            p_process_name       => v_interface_name,
+            p_warehouse_code     => v_warehouse_code,
+            p_last_modified_by   => v_last_modified_by);
+      END IF;
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg :=
+            SQLERRM || SUBSTR (DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, 1, 300);
+
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_batch_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_error_process_shsm,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END;
+
+   PROCEDURE pr_user_invoke (p_wms_values IN VARCHAR2, p_user_name VARCHAR2)
+   /***************************************************************************************************************************************************
+            NAME:       pr_ui_simulation
+            PURPOSE:    1) Call pr_main procedure for simulation from UI
+
+            REVISIONS:
+            VER            DATE                   AUTHOR             DESCRIPTION
+            ---------  ----------            ---------------     ------------------------------------
+            1.0       02/03/2015                 Sai               CREATED THIS PACKAGE BODY.
+    ****************************************************************************************************************************************************/
+
+   AS
+      v_job_id              NUMBER;
+
+      v_ui_procedure_name   VARCHAR2 (30);
+      v_ui_event_id         NUMBER;
+
+      TYPE typ_array IS TABLE OF NUMBER
+         INDEX BY PLS_INTEGER;
+
+      v_array               typ_array;
+   BEGIN
+      v_ui_procedure_name := 'PR_USER_INVOKE';
+      v_ui_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+      v_job_id := SQ_JOB_ID.NEXTVAL;
+      v_last_modified_by := p_user_name;
+
+
+
+      SELECT TRIM (x.COLUMN_VALUE.EXTRACT ('e/text()'))
+        BULK COLLECT INTO v_array
+        FROM TABLE (
+                XMLSEQUENCE (
+                   XMLTYPE (
+                         '<e><e>'
+                      || REPLACE (p_wms_values, ',', '</e><e>')
+                      || '</e></e>').EXTRACT ('e/e'))) x;
+
+
+
+      FORALL i IN 1 .. v_array.COUNT
+         UPDATE t_wms_shipments
+            SET job_id = v_job_id,
+                rates_id = NULL,
+                status = pkg_common_util.v_marked_for_batch_simulation
+          WHERE     wms_id = v_array (i)
+                AND active_status = pkg_common_util.v_y_status;
+
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id           => v_ui_event_id,
+         p_process_id         => v_job_id,
+         p_proc_name          => v_ui_procedure_name,
+         p_no_of_rec_proce    => v_no_of_rec_proces,
+         p_status             => c_status_start,
+         p_process_name       => v_interface_name,
+         p_warehouse_code     => v_warehouse_code,
+         p_last_modified_by   => v_last_modified_by);
+
+      pr_main (v_job_id);
+
+      pkg_common_util.pr_event_log (
+         p_event_id           => v_ui_event_id,
+         p_process_id         => v_job_id,
+         p_proc_name          => v_ui_procedure_name,
+         p_no_of_rec_proce    => v_array.COUNT,
+         p_status             => c_status_comp,
+         p_process_name       => v_interface_name,
+         p_warehouse_code     => v_warehouse_code,
+         p_last_modified_by   => v_last_modified_by);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg :=
+            SQLERRM || SUBSTR (DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, 1, 300);
+
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_error_process_shsm,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END;
+END;

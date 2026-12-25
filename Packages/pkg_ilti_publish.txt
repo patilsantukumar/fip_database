@@ -1,0 +1,20 @@
+create or replace PACKAGE pkg_ilti_publish
+IS
+  /*-------------------------------------------------------------------------------------------------
+         NAME        : PKG_ILTI_PUBLISH
+         PURPOSE     : This package is used for Publishing the approved invoices to ILTI
+         REVISIONS   :
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------        -----------------------
+         1.0        09/11/2015            Venkata Sudheer        CREATED THIS PACKAGE SPEC
+     -------------------------------------------------------------------------------------------------*/
+
+
+   /* Procedure to check the status of Job and process the functionality if the job is enabled and not currently running */
+   PROCEDURE pr_ilti_publish_controller;
+
+   /* Fetches Approved invoices from Invoice Line Item Table along with required fields from Inbound PO table and publishes to ILTI staging table */
+   PROCEDURE pr_publish_data;
+
+
+END pkg_ilti_publish;

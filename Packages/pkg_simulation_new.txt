@@ -1,0 +1,24 @@
+create or replace PACKAGE PKG_SIMULATION_NEW
+IS
+   PROCEDURE pr_shpmt_simulation (p_job_id NUMBER);
+
+   PROCEDURE pr_exp_shpmt_simulation (p_job_id NUMBER);
+
+   PROCEDURE pr_par_shpmt_simulation (p_job_id NUMBER);
+
+   PROCEDURE pr_simulation_errors (p_job_id NUMBER);
+
+   PROCEDURE pr_carton_tot_surcharges (p_job_id NUMBER);
+
+   PROCEDURE pr_update_order_level (p_job_id NUMBER);
+
+   PROCEDURE pr_shpmt_tot_surcharges (p_job_id NUMBER);
+
+   PROCEDURE pr_main (p_job_id NUMBER);
+
+   PROCEDURE pr_batch_process (p_warehouse_id NUMBER);
+
+   PROCEDURE pr_user_invoke (p_wms_values IN VARCHAR2, p_user_name VARCHAR2);
+
+   PROCEDURE sp_find_min_rates_shipment(p_job_id			IN NUMBER);
+END PKG_SIMULATION_NEW;

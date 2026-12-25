@@ -1,0 +1,44 @@
+create or replace PACKAGE pkg_fip_purging
+IS
+	gv_proc_name				VARCHAR2(30):='PKG_FIP_PURGING';
+	gv_fip_stg_purge_key		t_fia_config.key_category%TYPE:='FIP_STG_TABLES';
+	gv_fip_stg_purge_name		t_fia_config.key_name%TYPE:='DELETE';
+	gv_fip_main_purge_key		t_fia_config.key_category%TYPE:='FIP_MAIN_TABLES';
+	gv_fip_main_purge_name		t_fia_config.key_name%TYPE:='DELETE';
+	gv_purge_logging			t_fia_config.key_name%TYPE:='DELETE';
+
+	gv_fip_rate_purge_key		t_fia_config.key_category%TYPE:='FIP_RATES';
+	gv_fip_rate_purge_name		t_fia_config.key_name%TYPE:='DELETE';
+
+	gv_fip_interface_purge_key		t_fia_config.key_category%TYPE:='FIP_INTERFACE';
+	gv_fip_interface_purge_name		t_fia_config.key_name%TYPE:='DELETE';
+
+	gv_fip_te_rate_purge_key		t_fia_config.key_category%TYPE:='TE_RATES_ARCHIVE';
+	gv_fip_te_rate_purge_name		t_fia_config.key_name%TYPE:='DELETE';
+
+	gv_fip_article_purge_key		t_fia_config.key_category%TYPE:='ARTICLE_TABLES';
+	gv_fip_article_purge_name		t_fia_config.key_name%TYPE:='DELETE';
+
+	gv_fip_sspt_purge_key			t_fia_config.key_category%TYPE:='SSPT_TABLES';
+	gv_fip_sspt_purge_name			t_fia_config.key_name%TYPE:='DELETE';
+
+	gv_event_id					NUMBER;
+	gv_job_id					NUMBER;
+
+	TYPE gr_rec_type IS RECORD
+	(
+		rowids			VARCHAR2(100)
+	);
+
+	TYPE gnt_rec_type IS TABLE OF gr_rec_type;
+	gnt_rec_type_val			  gnt_rec_type;
+
+PROCEDURE sp_purging_main;
+
+PROCEDURE sp_purging_main_stg_tables
+(
+		pi_no_months					IN	NUMBER,
+		pi_table_name					IN	VARCHAR2
+);
+
+END pkg_fip_purging;

@@ -1,0 +1,974 @@
+create or replace PACKAGE BODY PKG_FIA_INV_STG_ARCHIVE
+IS
+   /**************************************************************************************************
+            NAME:       PKG_FIA_INV_STG_ARCHIVE
+            PURPOSE:    This package is used to archive invoice loading related stage tables
+            based on criteria, for event/error logging and for deleting data from archive tables
+            REVISIONS:
+            VER            DATE                   AUTHOR             DESCRIPTION
+            ---------  ----------            ---------------     ---------------------
+            1.0        15/04/2015                 Vivek           Created this Package.
+   ***************************************************************************************************/
+   v_interface_name   CONSTANT VARCHAR2 (100) := 'PKG_FIA_INV_STG_ARCHIVE';
+   v_event_id                  NUMBER;
+   v_process_id                NUMBER;
+   v_procedure_name            VARCHAR2 (200);
+   v_no_of_rec_proces          NUMBER;
+   v_err_msg                   VARCHAR2 (4000);
+
+   PROCEDURE pr_t_inv_shpmt_ups_stg_arc
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       PR_T_INV_SHPMT_UPS_STG_ARC
+         PURPOSE:    This procedure is used to archive T_INV_SHPMT_UPS_STG table into fipob_arch.t_inv_shpmt_ups_stg_arc and
+         perform deletion on original table once
+         archival process is done. This is based on date criteria
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        14/04/2015                Vivek         Created this Procedure.
+      ****************************************************************************************************************************************************/
+   BEGIN
+      v_procedure_name := 'PR_T_INV_SHPMT_UPS_STG_ARC';
+      v_process_id := sq_job_id.NEXTVAL;
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      INSERT INTO fipob_arch.t_inv_shpmt_ups_stg_arc
+         (SELECT *
+            FROM t_inv_shpmt_ups_stg upsstg
+           WHERE upsstg.loading_status =
+                    pkg_common_util.v_inv_loading_completed);
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      -- DELETE DATA from T_INV_SHPMT_UPS_STG TABLE AFTER ARCHIVING
+      DELETE FROM t_inv_shpmt_ups_stg upsstg
+            WHERE upsstg.loading_status =
+                     pkg_common_util.v_inv_loading_completed;
+
+      COMMIT;
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_err_process_inld,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_procedure_name);
+   END pr_t_inv_shpmt_ups_stg_arc;
+
+   PROCEDURE pr_t_inv_shpmt_dpd_stg_arc
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       PR_T_INV_SHPMT_DPD_STG_ARC
+         PURPOSE:    This procedure is used to archive T_INV_SHPMT_DPD_STG table into fipob_arch.t_inv_shpmt_dpd_stg_arc and
+         perform deletion on original table once
+         archival process is done. This is based on date criteria
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        14/04/2015                Vivek         Created this Procedure.
+      ****************************************************************************************************************************************************/
+   BEGIN
+      v_procedure_name := 'PR_T_INV_SHPMT_DPD_STG_ARC';
+      v_event_id := sq_event_id.NEXTVAL;
+      v_process_id := sq_job_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      INSERT INTO fipob_arch.t_inv_shpmt_dpd_stg_arc
+         (SELECT *
+            FROM t_inv_shpmt_dpd_stg dpdstg
+           WHERE dpdstg.loading_status =
+                    pkg_common_util.v_inv_loading_completed);
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      -- DELETE DATA from T_INV_SHPMT_dpd_STG TABLE AFTER ARCHIVING
+      DELETE FROM t_inv_shpmt_dpd_stg dpdstg
+            WHERE dpdstg.loading_status =
+                     pkg_common_util.v_inv_loading_completed;
+
+      COMMIT;
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_err_process_inld,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_procedure_name);
+   END pr_t_inv_shpmt_dpd_stg_arc;
+
+   PROCEDURE pr_t_inv_shpmt_nol_stg_arc
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       PR_T_INV_SHPMT_NOL_STG_ARC
+         PURPOSE:    This procedure is used to archive T_INV_SHPMT_NOL_STG table into fipob_arch.t_inv_shpmt_nol_stg_arc and
+         perform deletion on original table once
+         archival process is done. This is based on date criteria
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        14/04/2015                Vivek         Created this Procedure.
+      ****************************************************************************************************************************************************/
+   BEGIN
+      v_procedure_name := 'PR_T_INV_SHPMT_NOL_STG_ARC';
+      v_event_id := sq_event_id.NEXTVAL;
+      v_process_id := sq_job_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      INSERT INTO fipob_arch.t_inv_shpmt_nol_stg_arc
+         (SELECT *
+            FROM t_inv_shpmt_nol_stg nolstg
+           WHERE nolstg.loading_status =
+                    pkg_common_util.v_inv_loading_completed);
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      -- DELETE DATA from T_INV_SHPMT_NOL_STG TABLE AFTER ARCHIVING
+      DELETE FROM t_inv_shpmt_nol_stg nolstg
+            WHERE nolstg.loading_status =
+                     pkg_common_util.v_inv_loading_completed;
+
+      COMMIT;
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_err_process_inld,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_procedure_name);
+   END pr_t_inv_shpmt_nol_stg_arc;
+
+   PROCEDURE pr_t_inv_shpmt_gwe_stg_arc
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       PR_T_INV_SHPMT_GWE_STG_ARC
+         PURPOSE:    This procedure is used to archive T_INV_SHPMT_GWE_STG table into fipob_arch.t_inv_shpmt_gwe_stg_arc and
+         perform deletion on original table once
+         archival process is done. This is based on date criteria
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        14/04/2015                Vivek         Created this Procedure.
+      ****************************************************************************************************************************************************/
+   BEGIN
+      v_procedure_name := 'PR_T_INV_SHPMT_GWE_STG_ARC';
+      v_event_id := sq_event_id.NEXTVAL;
+      v_process_id := sq_job_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      INSERT INTO fipob_arch.t_inv_shpmt_gwe_stg_arc
+         (SELECT *
+            FROM t_inv_shpmt_gwe_stg gwestg
+           WHERE gwestg.loading_status =
+                    pkg_common_util.v_inv_loading_completed);
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      -- DELETE DATA from T_INV_SHPMT_GWE_STG TABLE AFTER ARCHIVING
+      DELETE FROM t_inv_shpmt_gwe_stg gwestg
+            WHERE gwestg.loading_status =
+                     pkg_common_util.v_inv_loading_completed;
+
+      COMMIT;
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_err_process_inld,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_procedure_name);
+   END pr_t_inv_shpmt_gwe_stg_arc;
+
+   PROCEDURE pr_t_inv_shpmt_dhl_stg_arc
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       PR_T_INV_SHPMT_DHL_STG_ARC
+         PURPOSE:    This procedure is used to archive T_INV_SHPMT_DHL_STG table into fipob_arch.t_inv_shpmt_dhl_stg_arc and
+         perform deletion on original table once
+         archival process is done. This is based on date criteria
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        14/04/2015                Vivek         Created this Procedure.
+      ****************************************************************************************************************************************************/
+   BEGIN
+      v_procedure_name := 'PR_T_INV_SHPMT_DHL_STG_ARC';
+      v_event_id := sq_event_id.NEXTVAL;
+      v_process_id := sq_job_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      INSERT INTO fipob_arch.t_inv_shpmt_dhl_stg_arc
+         (SELECT *
+            FROM t_inv_shpmt_dhl_stg dhlstg
+           WHERE dhlstg.loading_status =
+                    pkg_common_util.v_inv_loading_completed);
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      -- DELETE DATA from T_INV_SHPMT_DHL_STG TABLE AFTER ARCHIVING
+      DELETE FROM t_inv_shpmt_dhl_stg dhlstg
+            WHERE dhlstg.loading_status =
+                     pkg_common_util.v_inv_loading_completed;
+
+      COMMIT;
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_err_process_inld,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_procedure_name);
+   END pr_t_inv_shpmt_dhl_stg_arc;
+
+   PROCEDURE pr_t_inv_shpmt_dhlr_stg_arc
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       PR_T_INV_SHPMT_DHLR_STG_ARC
+         PURPOSE:    This procedure is used to archive T_INV_SHPMT_DHLR1_STG and T_INV_SHPMT_DHLR2_STG
+         table into fipob_arch.t_inv_shpmt_dhlr1_stg_arc and fipob_arch.t_inv_shpmt_dhlr2_stg_arc
+         perform deletion on original table once
+         archival process is done. This is based on date criteria
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        14/04/2015                Vivek         Created this Procedure.
+      ****************************************************************************************************************************************************/
+   BEGIN
+      v_procedure_name := 'PR_T_INV_SHPMT_DHLR_STG_ARC';
+      v_event_id := sq_event_id.NEXTVAL;
+      v_process_id := sq_job_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      INSERT INTO fipob_arch.t_inv_shpmt_dhlr1_stg_arc
+         (SELECT *
+            FROM t_inv_shpmt_dhlr1_stg dhlr1stg
+           WHERE dhlr1stg.loading_status =
+                    pkg_common_util.v_inv_loading_completed);
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      -- DELETE DATA from T_INV_SHPMT_DHLR1_STG TABLE AFTER ARCHIVING
+      DELETE FROM t_inv_shpmt_dhlr1_stg dhlr1stg
+            WHERE dhlr1stg.loading_status =
+                     pkg_common_util.v_inv_loading_completed;
+
+      COMMIT;
+
+      INSERT INTO fipob_arch.t_inv_shpmt_dhlr2_stg_arc
+         (SELECT *
+            FROM t_inv_shpmt_dhlr2_stg dhlr2stg
+           WHERE dhlr2stg.loading_status =
+                    pkg_common_util.v_inv_loading_completed);
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      -- DELETE DATA from T_INV_SHPMT_DHLR2_STG TABLE AFTER ARCHIVING
+      DELETE FROM t_inv_shpmt_dhlr2_stg dhlr2stg
+            WHERE dhlr2stg.loading_status =
+                     pkg_common_util.v_inv_loading_completed;
+
+      COMMIT;
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_err_process_inld,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_procedure_name);
+   END pr_t_inv_shpmt_dhlr_stg_arc;
+
+   PROCEDURE pr_t_inv_shpmt_ewl_stg_arc
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       PR_T_INV_SHPMT_EWL_STG_ARC
+         PURPOSE:    This procedure is used to archive T_INV_SHPMT_EWL_STG table into fipob_arch.t_inv_shpmt_ewl_stg_arc and
+         perform deletion on original table once
+         archival process is done. This is based on date criteria
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        14/04/2015                Vivek         Created this Procedure.
+      ****************************************************************************************************************************************************/
+   BEGIN
+      v_procedure_name := 'PR_T_INV_SHPMT_EWL_STG_ARC';
+      v_event_id := sq_event_id.NEXTVAL;
+      v_process_id := sq_job_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      INSERT INTO fipob_arch.t_inv_shpmt_ewl_stg_arc
+         (SELECT *
+            FROM t_inv_shpmt_ewl_stg ewlstg
+           WHERE ewlstg.loading_status =
+                    pkg_common_util.v_inv_loading_completed);
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      -- DELETE DATA from T_INV_SHPMT_EWL_STG TABLE AFTER ARCHIVING
+      DELETE FROM t_inv_shpmt_ewl_stg ewlstg
+            WHERE ewlstg.loading_status =
+                     pkg_common_util.v_inv_loading_completed;
+
+      COMMIT;
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_err_process_inld,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_procedure_name);
+   END pr_t_inv_shpmt_ewl_stg_arc;
+
+   PROCEDURE pr_t_inv_shpmt_dac_stg_arc
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       PR_T_INV_SHPMT_DAC_STG_ARC
+         PURPOSE:    This procedure is used to archive T_INV_SHPMT_DAC_STG table into fipob_arch.t_inv_shpmt_dac_stg_arc and
+         perform deletion on original table once
+         archival process is done. This is based on date criteria
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        14/04/2015                Vivek         Created this Procedure.
+      ****************************************************************************************************************************************************/
+   BEGIN
+      v_procedure_name := 'PR_T_INV_SHPMT_DAC_STG_ARC';
+      v_event_id := sq_event_id.NEXTVAL;
+      v_process_id := sq_job_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      -- insert data into dascher overview stage archive table
+      INSERT INTO fipob_arch.t_inv_shpmt_dac_stg_ovrw_arc
+         (SELECT *
+            FROM t_inv_shpmt_dac_stg_ovrw dacovw
+           WHERE dacovw.loading_status =
+                    pkg_common_util.v_inv_loading_completed);
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      -- DELETE DATA from T_INV_SHPMT_DAC_STG_OVRW TABLE AFTER ARCHIVING
+      DELETE FROM t_inv_shpmt_dac_stg_ovrw dacovw
+            WHERE dacovw.loading_status =
+                     pkg_common_util.v_inv_loading_completed;
+
+      COMMIT;
+
+      -- insert data into dascher shipment sum stage table
+      INSERT INTO fipob_arch.t_inv_shpmt_dac_stg_sum_arc
+         (SELECT *
+            FROM t_inv_shpmt_dac_stg_sum dacsum
+           WHERE dacsum.loading_status =
+                    pkg_common_util.v_inv_loading_completed);
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      -- DELETE DATA from T_INV_SHPMT_DAC_STG_SUM TABLE AFTER ARCHIVING
+      DELETE FROM t_inv_shpmt_dac_stg_sum dacsum
+            WHERE dacsum.loading_status =
+                     pkg_common_util.v_inv_loading_completed;
+
+      COMMIT;
+
+      INSERT INTO fipob_arch.t_inv_shpmt_dac_stg_dtls_arc
+         (SELECT *
+            FROM t_inv_shpmt_dac_stg_dtls dacdtls
+           WHERE dacdtls.loading_status =
+                    pkg_common_util.v_inv_loading_completed);
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      -- DELETE DATA from T_INV_SHPMT_DAC_STG_DTLS TABLE AFTER ARCHIVING
+      DELETE FROM t_inv_shpmt_dac_stg_dtls dacdtls
+            WHERE dacdtls.loading_status =
+                     pkg_common_util.v_inv_loading_completed;
+
+      COMMIT;
+
+	  INSERT INTO T_INV_SHPMT_DAC_STG_REF_ARC
+         (SELECT *
+            FROM T_INV_SHPMT_DAC_STG_REF dacdtls
+           WHERE dacdtls.loading_status =
+                    pkg_common_util.v_inv_loading_completed);
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      -- DELETE DATA from T_INV_SHPMT_DAC_STG_REF TABLE AFTER ARCHIVING
+      DELETE FROM T_INV_SHPMT_DAC_STG_REF dacdtls
+            WHERE dacdtls.loading_status =
+                     pkg_common_util.v_inv_loading_completed;
+
+      COMMIT;
+
+
+      -- insert data into dascher final stage table
+      INSERT INTO fipob_arch.t_inv_shpmt_dac_stg_arc
+         (SELECT *
+            FROM t_inv_shpmt_dac_stg dacstg
+           WHERE dacstg.loading_status =
+                    pkg_common_util.v_inv_loading_completed);
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      -- DELETE DATA from T_INV_SHPMT_DAC_STG TABLE AFTER ARCHIVING
+      DELETE FROM t_inv_shpmt_dac_stg dacstg
+            WHERE dacstg.loading_status =
+                     pkg_common_util.v_inv_loading_completed;
+
+      COMMIT;
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_err_process_inld,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_procedure_name);
+   END pr_t_inv_shpmt_dac_stg_arc;
+
+   PROCEDURE pr_t_inv_shpmt_rab_stg_arc
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       PR_T_INV_SHPMT_RAB_STG_ARC
+         PURPOSE:    This procedure is used to archive T_INV_SHPMT_RAB_STG table into fipob_arch.t_inv_shpmt_rab_stg_arc and
+         perform deletion on original table once
+         archival process is done. This is based on date criteria
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        07/08/2015                Suneeja         Created this Procedure.
+      ****************************************************************************************************************************************************/
+   BEGIN
+      v_procedure_name := 'PR_T_INV_SHPMT_RAB_STG_ARC';
+      v_event_id := sq_event_id.NEXTVAL;
+      v_process_id := sq_job_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      -- insert data into stage archive table
+      INSERT INTO fipob_arch.t_inv_shpmt_rab_stg_arc
+         (SELECT *
+            FROM t_inv_shpmt_rab_stg
+           WHERE loading_status = pkg_common_util.v_inv_loading_completed);
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      -- DELETE DATA from T_INV_SHPMT_RAB_STG TABLE AFTER ARCHIVING
+      DELETE FROM t_inv_shpmt_rab_stg
+            WHERE loading_status = pkg_common_util.v_inv_loading_completed;
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_err_process_inld,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_procedure_name);
+   END pr_t_inv_shpmt_rab_stg_arc;
+
+   PROCEDURE pr_t_inv_shpmt_upload_stg_arc
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       PR_T_INV_SHPMT_UPLOAD_STG_ARC
+         PURPOSE:    This procedure is used to archive T_INV_SHPMT_UPLOAD_STG table into fipob_arch.t_inv_shpmt_upload_stg_arc and
+         perform deletion on original table once
+         archival process is done. This is based on date criteria
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        07/08/2015                Suneeja         Created this Procedure.
+      ****************************************************************************************************************************************************/
+   BEGIN
+      v_procedure_name := 'PR_T_INV_SHPMT_UPLOAD_STG_ARC';
+      v_event_id := sq_event_id.NEXTVAL;
+      v_process_id := sq_job_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      -- insert data into stage archive table
+      INSERT INTO fipob_arch.t_inv_shpmt_upload_stg_arc
+         (SELECT *
+            FROM t_inv_shpmt_upload_stg
+           WHERE loading_status = pkg_common_util.v_inv_loading_completed);
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      -- DELETE DATA from T_INV_SHPMT_UPLOAD_STG TABLE AFTER ARCHIVING
+      DELETE FROM t_inv_shpmt_upload_stg
+            WHERE loading_status = pkg_common_util.v_inv_loading_completed;
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_err_process_inld,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_procedure_name);
+   END pr_t_inv_shpmt_upload_stg_arc;
+
+
+   PROCEDURE pr_t_out_inv_csv_stg_arc
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       PR_T_OUT_INV_CSV_STG_ARC
+         PURPOSE:    This procedure is used to archive T_OUT_INV_CSV_STG table into fipob_arch.T_OUT_INV_CSV_STG_ARC and
+         perform deletion on original table once
+         archival process is done. This is based on date criteria
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        18/09/2019                Santhosh         Created this Procedure.
+      ****************************************************************************************************************************************************/
+   BEGIN
+      v_procedure_name := 'PR_T_OUT_INV_CSV_STG_ARC';
+      v_event_id := sq_event_id.NEXTVAL;
+      v_process_id := sq_job_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      -- insert data into stage archive table
+      INSERT INTO fipob_arch.T_OUT_INV_CSV_STG_ARC
+         (SELECT *
+            FROM T_OUT_INV_CSV_STG
+           WHERE loading_status = pkg_common_util.v_inv_loading_completed);
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      -- DELETE DATA from T_OUT_INV_CSV_STG TABLE AFTER ARCHIVING
+      DELETE FROM T_OUT_INV_CSV_STG
+            WHERE loading_status = pkg_common_util.v_inv_loading_completed;
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_err_process_inld,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_procedure_name);
+   END pr_t_out_inv_csv_stg_arc;
+
+
+   PROCEDURE pr_t_inv_shpmt_dhle_stg_arc
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       PR_T_INV_SHPMT_DHLE_STG_ARC
+         PURPOSE:    This procedure is used to archive T_INV_SHPMT_DHLE_STG table into fipob_arch.T_INV_SHPMT_DHLE_STG_ARC and
+         perform deletion on original table once
+         archival process is done. This is based on date criteria
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        18/09/2019                Santhosh         Created this Procedure.
+      ****************************************************************************************************************************************************/
+   BEGIN
+      v_procedure_name := 'PR_T_INV_SHPMT_DHLE_STG_ARC';
+      v_event_id := sq_event_id.NEXTVAL;
+      v_process_id := sq_job_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      -- insert data into stage archive table
+      INSERT INTO fipob_arch.T_INV_SHPMT_DHLE_STG_ARC
+         (SELECT *
+            FROM T_INV_SHPMT_DHLE_STG
+           WHERE loading_status = pkg_common_util.v_inv_loading_completed);
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      -- DELETE DATA from T_INV_SHPMT_DHLE_STG TABLE AFTER ARCHIVING
+      DELETE FROM T_INV_SHPMT_DHLE_STG
+            WHERE loading_status = pkg_common_util.v_inv_loading_completed;
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_err_process_inld,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_procedure_name);
+   END pr_t_inv_shpmt_dhle_stg_arc;
+
+
+   PROCEDURE PR_INV_LOAD_ARCHIVE
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       PR_INV_LOAD_ARCHIVE
+         PURPOSE:    This procedure is organises all procedures in order to archive invoice data from tables
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        15/04/2015                Vivek         Created this Procedure.
+      ****************************************************************************************************************************************************/
+   BEGIN
+      v_procedure_name := 'PR_INV_LOAD_ARCHIVE';
+      v_event_id := sq_event_id.NEXTVAL;
+      v_process_id := sq_job_id.NEXTVAL;
+      -- log event into t_fia_event_log table with Started status
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => 0,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+      -- archive UPS staging table data
+      pr_t_inv_shpmt_ups_stg_arc;
+      -- archive DPD staging table data
+      pr_t_inv_shpmt_dpd_stg_arc;
+      -- archive NOL staging table data
+      pr_t_inv_shpmt_nol_stg_arc;
+      -- archive DHL staging table data
+      pr_t_inv_shpmt_dhl_stg_arc;
+      -- archive DHLR staging table data
+      pr_t_inv_shpmt_dhlr_stg_arc;
+      -- archive EWL staging table data
+      pr_t_inv_shpmt_ewl_stg_arc;
+      -- archive DAC staging table data
+      pr_t_inv_shpmt_dac_stg_arc;
+      -- archive GWE staging table data
+      pr_t_inv_shpmt_gwe_stg_arc;
+      -- archive RAB staging table data
+      pr_t_inv_shpmt_rab_stg_arc;
+      -- archive Upload staging table data
+      pr_t_inv_shpmt_upload_stg_arc;
+      -- archive PNL,PAF Upload staging table data
+	    pr_t_out_inv_csv_stg_arc;
+	  -- archive DHLE staging table data
+      pr_t_inv_shpmt_dhle_stg_arc;
+      -- log event into t_fia_event_log table with End status
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => 0,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   END pr_inv_load_archive;
+END pkg_fia_inv_stg_archive;

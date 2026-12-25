@@ -1,0 +1,198 @@
+create or replace PACKAGE pkg_cost_split_across_po
+IS
+	gv_event_id						NUMBER;
+	gv_invoice_logging				VARCHAR2(50):='INB_INVVFY';
+	gv_proc_name					VARCHAR2(30):='PKG_COST_SPLIT_ACROSS_PO';
+	gv_default_po_no				VARCHAR2(40):='PODEF';
+	gv_customer_no					VARCHAR2(40):='9999999';
+	gv_customer_order_no			VARCHAR2(40):='999999';
+
+	gv_user_group_notification		VARCHAR2(40):='User group missing for an ION';
+    gv_milestone_not_avail          VARCHAR2(200) := 'Invoice cannot be auto approved as required milestone is not available in the shipment';    
+    gv_ml_shp_not_avail             VARCHAR2(200) := 'Invoices cannot be Auto approved as the shipment is not available';										 
+	--FIPInbound is going to assign to the invoice where ion is existed but corresponding market group is not found.
+	gv_fip_team_group_id			NUMBER:=5;
+	--RFC 319 Shipment tolerance limit change for min_value: -45 and max_value: +75
+    v_ship_date_tolerance_min       VARCHAR2 (50) := 'SHIP_DATE_TOLERANCE_MIN';
+    v_ship_date_tolerance_max       VARCHAR2 (50) := 'SHIP_DATE_TOLERANCE_MAX';
+    --RFC 323 Main‑leg cost logic updated, POD & FD included. For invoicing, POD is treated as POL when shipment >= 01.Jan.2026
+	lv_truck_mainleg_new_logic      DATE := to_date('01-JAN-2026'); 
+
+	TYPE lrec_invoice_split IS RECORD
+	(
+		gv_invoice_no			varchar2(40),
+		gv_carrier_id			number,
+		gv_inv_id				number,
+		gv_gl_acct_no			varchar2(40),
+		gv_cost_type_id			number,
+		gv_container_no			varchar2(40),
+		gv_bl_no				varchar2(40),
+		gv_po_no				varchar2(50),
+		gv_ion					varchar2(40),
+		gv_process_type			varchar2(20),
+		gv_cost					number,
+		gv_shipment_type		number,
+		gv_notify_party_name	varchar2(100),
+		gv_notify_city			varchar2(100),
+		gv_final_dest_ctry_id	varchar2(40),
+		gv_role_id				varchar2(40),
+		gv_inv_po_id			integer,
+		gv_material_tax_code	VARCHAR2(20),
+		gv_ship_mode_id			NUMBER,
+		gv_truck_invoice_identifier VARCHAR2(10),
+		gv_so_no				VARCHAR2(100),
+		gv_sail_type_id			NUMBER,
+        legal_entity varchar2(4000),
+        source_system varchar2(25)           --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+        );
+
+    TYPE ltrec_invoice_split IS REF CURSOR RETURN lrec_invoice_split;
+
+	TYPE ltrec_invoice_split1 IS TABLE OF lrec_invoice_split;
+
+	gv_limit					NUMBER:=10000;
+
+	gv_po_cnt					NUMBER:=0;
+
+	TYPE lrec_invoice_det IS RECORD
+	(
+		lr_invoice_no			t_inb_invoice.invoice_no%TYPE,
+		lr_inv_id				t_inb_invoice.inv_id%TYPE,
+		lr_shiptype_id			t_inb_invoice.shiptype_id%TYPE,
+		lr_carrier_id			t_inb_invoice.carrier_id%TYPE,
+		lr_shipment_date		t_inb_invoice.shipment_date%TYPE,
+		lr_currency_id			t_inb_invoice.currency_id%TYPE,
+		lr_is_material_ctry		VARCHAR2(1),   --<<WAVE2 Requirement >>----
+		lr_dest_ctry_id			NUMBER,
+		--Phase II
+		lr_ship_mode_id			NUMBER,
+		lr_truck_invoice_identifier	VARCHAR2(10),
+		lr_sailtype_id			NUMBER,
+        receiver_name        t_inb_invoice.receiver_name%TYPE
+
+	);
+	TYPE lntt_invoice_det IS TABLE OF lrec_invoice_det;
+
+	lt_invoice_det1				lntt_invoice_det:=lntt_invoice_det();
+
+	TYPE lrec_notification_det IS RECORD
+	(
+		lr_invoice_no			varchar2(40),
+		lr_carrier_id			number,
+		lr_container_no			varchar2(40),
+		lr_bl_no				varchar2(40),
+		lr_cost_type_id			number,
+		lr_notification_category varchar2(40),
+		lr_notification_msg		varchar2(200),
+		lr_customer_no			varchar2(100),
+		lr_so_no				VARCHAR2(100)
+	);
+
+	TYPE ltnn_notification_det IS TABLE OF lrec_notification_det;
+
+	ltn_notiification_det ltnn_notification_det:=ltnn_notification_det();
+
+	gv_default_po_cnt			NUMBER:=0;
+
+	TYPE lrec_default_po_det IS RECORD
+	(
+		lr_invoice_no			t_inb_invoice.invoice_no%TYPE,
+		lr_inv_id				t_inb_invoice.inv_id%TYPE,
+		lr_shiptype_id			t_inb_invoice.shiptype_id%TYPE,
+		lr_carrier_id			t_inb_invoice.carrier_id%TYPE,
+		lr_shipment_date		t_inb_invoice.shipment_date%TYPE,
+		lr_default_po			varchar2(40),
+		lr_currency_id			t_inb_invoice.currency_id%TYPE
+	);
+	TYPE lntt_default_po_det IS TABLE OF lrec_default_po_det;
+
+
+
+/*-------------------------------------------------------------------------------------------------
+	 NAME:          sp_cost_spliting_po
+	 PURPOSE:     Cost split Process Main Flow
+	 REVISIONS:
+	 VER            DATE                     AUTHOR                       DESCRIPTION
+	 ---------  ----------                  ---------------       ------------------------------------
+	 1.0        DEC/01/2015                 NARESH               Procedure is created
+  -------------------------------------------------------------------------------------------------*/
+PROCEDURE sp_cost_spliting_po
+(
+	pi_job_id					IN	 NUMBER
+);
+
+FUNCTION fn_ion_legal_entity
+(
+p_customer_code  number,
+P_MOT_ID  number ,
+P_SAIL_TYPE_ID  number ,
+p_legal_entity  varchar2
+)
+return  varchar2 ;
+
+/*-------------------------------------------------------------------------------------------------
+	 NAME:          fn_generic_pipeline
+	 PURPOSE:     Pipelined function to get the required information
+	 REVISIONS:
+	 VER            DATE                     AUTHOR                       DESCRIPTION
+	 ---------  ----------                  ---------------       ------------------------------------
+	 1.0        DEC/01/2015                 NARESH               Function is created
+  -------------------------------------------------------------------------------------------------*/
+FUNCTION fn_generic_pipeline
+(
+	pr_data								IN 	ltrec_invoice_split
+)
+RETURN gvt_invoice_split PIPELINED;
+
+
+/*-------------------------------------------------------------------------------------------------
+	 NAME:          sp_failed_cost_split_invoice
+	 PURPOSE:     Failed Invoices deletion process
+	 REVISIONS:
+	 VER            DATE                     AUTHOR                       DESCRIPTION
+	 ---------  ----------                  ---------------       ------------------------------------
+	 1.0        DEC/01/2015                 NARESH               Procedure is created
+  -------------------------------------------------------------------------------------------------*/
+PROCEDURE sp_failed_cost_split_invoice;
+
+/*-------------------------------------------------------------------------------------------------
+	 NAME:          sp_ion_updation_check
+	 PURPOSE:     For un batch job records processing
+	 REVISIONS:
+	 VER            DATE                     AUTHOR                       DESCRIPTION
+	 ---------  ----------                  ---------------       ------------------------------------
+	 1.0        DEC/01/2015                 NARESH               Procedure is created
+  -------------------------------------------------------------------------------------------------*/
+PROCEDURE sp_ion_updation_check
+(
+	pi_job_id					IN	NUMBER
+);
+
+/*
+-------------------------------------------------------------------------------------------------
+	 NAME:        sp_credit_note_check
+	 PURPOSE:     Credit Note Check
+	 REVISIONS:
+	 VER            DATE                     AUTHOR                       DESCRIPTION
+	 ---------  ----------                  ---------------       ------------------------------------
+	 1.0        Mar/09/2016                 NARESH               Procedure is created
+  -------------------------------------------------------------------------------------------------
+*/
+PROCEDURE sp_credit_note_check
+(
+	pi_job_id					IN	NUMBER
+);
+
+PROCEDURE sp_po_upload_for_missing_pos
+(
+	pi_inv_id						IN 	NUMBER,
+	po_message						OUT VARCHAR2
+);
+
+PROCEDURE sp_awaiting_ions_error
+(
+	pi_job_id				IN NUMBER
+);
+
+PROCEDURE sp_update_chargeable_days(p_job_id NUMBER);													 
+END pkg_cost_split_across_po;

@@ -1,0 +1,1979 @@
+create or replace PACKAGE BODY  PKG_FIAR_PUBLISH_UI
+IS
+   /***************************************************************************************************************************************************
+         NAME:       PKG_FIAR_PUBLISH_UI
+         PURPOSE:    To publish the shipment and invoice data from FIA to FIAR reporting schema from UI
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     ------------------------------------
+         1.0        10/23/2018                 Sarath               CREATED THIS PACKAGE BODY.
+      ****************************************************************************************************************************************************/
+
+   v_interface_name   CONSTANT VARCHAR2 (100) := 'PKG_FIAR_PUBLISH_UI';
+   v_procedure_name                   VARCHAR2 (50);
+
+   v_exec_time                   NUMBER;
+   v_event_id                    NUMBER;
+   v_no_of_rec_proces            NUMBER;
+
+   v_batch_size                  NUMBER := 1000;
+   v_errno                       NUMBER;
+   v_err_msg                     VARCHAR2 (4000);
+   v_idx                         NUMBER;
+
+   cons_job_name          CONSTANT VARCHAR2 (50) := 'FIAR_PUBLISH_UI';
+   v_job_id number;
+   v_publish_status_UI			 NUMBER :=880;
+
+   FUNCTION fn_check_job
+      RETURN VARCHAR2
+   IS
+      /***************************************************************************************************************************************************
+          NAME:       fn_check_job
+          PURPOSE:    This procedure is used to check the status of the previous publishing
+          REVISIONS:
+          VER            DATE                   AUTHOR             DESCRIPTION
+          ---------  ----------            ---------------     ------------------------------------
+          1.0        10/23/2018                 Sarath               Created this Procedure.
+       ****************************************************************************************************************************************************/
+
+      v_check_status   VARCHAR2 (10);
+   BEGIN
+      SELECT current_status
+        INTO v_check_status
+        FROM t_job
+       WHERE job_id = 4;
+
+
+      RETURN v_check_status;
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         RAISE;
+   END fn_check_job;
+
+
+   PROCEDURE pr_update_fia_tables (p_proc_name      VARCHAR2,
+                                   p_from_status    VARCHAR2,
+                                   p_to_status      VARCHAR2)
+   IS
+   /***************************************************************************************************************************************************
+          NAME:       pr_update_fia_tables
+          PURPOSE:    This procedure is used to update the migration status (status) of  FIA tables
+          REVISIONS:
+          VER            DATE                   AUTHOR             DESCRIPTION
+          ---------  ----------            ---------------     ------------------------------------
+		  1.0        10/23/2018                 Sarath               Created this Procedure.
+       ****************************************************************************************************************************************************/
+
+   BEGIN
+      IF p_proc_name = 'PR_PUBLISH_SHIPMENTS'
+      THEN
+         UPDATE t_wms_shipments
+            SET status = p_to_status,                               --'MS'
+                MODIFICATION_DATE = SYSDATE,
+                LAST_MODIFIED_BY = cons_job_name
+          WHERE status = p_from_status;                            --'RM';
+      ELSIF p_proc_name = 'PR_PUBLISH_ORDERS'
+      THEN
+         UPDATE t_wms_order
+            SET status = p_to_status,
+                MODIFICATION_DATE = SYSDATE,
+                LAST_MODIFIED_BY = cons_job_name
+          WHERE status = p_from_status;
+      ELSIF p_proc_name = 'PR_PUBLISH_CARTONS'
+      THEN
+         UPDATE T_WMS_CARTON
+            SET status = p_to_status,
+                MODIFICATION_DATE = SYSDATE,
+                LAST_MODIFIED_BY = cons_job_name
+          WHERE status = p_from_status;
+      ELSIF p_proc_name = 'PR_PUBLISH_INV_SHIPMENTS'
+      THEN
+         UPDATE T_INVOICE_SHIPMENTS
+            SET status = p_to_status,
+                MODIFICATION_DATE = SYSDATE,
+                LAST_MODIFIED_BY = cons_job_name
+          WHERE status = p_from_status;
+      ELSIF p_proc_name = 'PR_PUBLISH_INV_ORDERS'
+      THEN
+         UPDATE T_INVOICE_ORDER
+            SET status = p_to_status,
+                MODIFICATION_DATE = SYSDATE,
+                LAST_MODIFIED_BY = cons_job_name
+          WHERE status = p_from_status;
+      ELSIF p_proc_name = 'PR_PUBLISH_INV_PACKUNITS'
+      THEN
+         UPDATE t_invoice_carton
+            SET status = p_to_status,
+                MODIFICATION_DATE = SYSDATE,
+                LAST_MODIFIED_BY = cons_job_name
+          WHERE status = p_from_status;
+      ELSIF p_proc_name = 'PR_PUBLISH_INV_SUMMARY'
+      THEN
+         UPDATE T_INVOICE_SUMMARY
+            SET status = p_to_status,
+                MODIFICATION_DATE = SYSDATE,
+                LAST_MODIFIED_BY = cons_job_name
+          WHERE status = p_from_status;
+      END IF;
+
+      COMMIT;
+   EXCEPTION WHEN OTHERS THEN
+   RAISE;
+   END;
+
+
+   PROCEDURE pr_publish_shipments
+   IS
+      /***************************************************************************************************************************************************
+              NAME:       pr_publish_shipments
+              PURPOSE:    This procedure is used to publish shipments data
+              REVISIONS:
+              VER            DATE                   AUTHOR             DESCRIPTION
+              ---------  ----------            ---------------     ------------------------------------
+              1.0        10/23/2018                 Sarath               Created this Procedure.
+        ****************************************************************************************************************************************************/
+
+      CURSOR cur_fia_vw
+      IS
+         SELECT *
+           FROM vw_shipment
+          WHERE status = v_publish_status_UI;
+
+      TYPE t_rec IS TABLE OF cur_fia_vw%ROWTYPE
+         INDEX BY PLS_INTEGER;
+
+      tt_rec   t_rec;
+   BEGIN
+      v_procedure_name := 'PR_PUBLISH_SHIPMENTS';
+
+      v_exec_time := 0;
+      v_event_id := sq_EVENT_ID.NEXTVAL;
+      v_no_of_rec_proces := 0;
+pkg_common_util.pr_event_log (p_event_id          => v_event_id,
+                                    p_process_id        => v_job_id,
+                                    p_proc_name         => v_procedure_name,
+                                    p_no_of_rec_proce   => v_no_of_rec_proces,
+                                    p_status            => pkg_common_util.v_status_start,
+                                    p_process_name      => v_interface_name);
+
+      --pr_update_fia_tables (v_procedure_name, pkg_common_util.v_simulation_compl, v_publish_status_UI);
+
+      --pr_update_fia_tables (v_procedure_name, pkg_common_util.v_invoice_matching_compl, v_publish_status_UI);
+
+
+      OPEN cur_fia_vw;
+
+      LOOP
+         FETCH cur_fia_vw BULK COLLECT INTO tt_rec LIMIT v_batch_size;
+
+         v_no_of_rec_proces := v_no_of_rec_proces + tt_rec.COUNT;
+
+         BEGIN
+            EXIT WHEN tt_rec.COUNT = 0;
+
+            FORALL i IN 1 .. tt_rec.COUNT SAVE EXCEPTIONS
+               MERGE INTO FIAR.T_SHIPMENT SH
+                    USING DUAL
+                       ON (    SH.SHIPMENT_NO = tt_rec (i).SHIPMENT_NO
+                           AND SH.CARRIER_CODE = tt_rec (i).CARRIER_CODE
+                           AND SH.FLOW_ID = tt_rec (i).FLOW_ID
+                           AND SH.WAREHOUSE = tt_rec (i).WAREHOUSE)
+               WHEN MATCHED
+               THEN
+                  UPDATE SET SERVICE_CODE = tt_rec (i).SERVICE_CODE,
+                             SHIPTO = tt_rec (i).SHIPTO,
+                             SHIPTO_NAME = tt_rec (i).SHIPTO_NAME,
+                             SHIPTO_ADDR_1 = tt_rec (i).SHIPTO_ADDR_1,
+                             SHIPTO_ADDR_2 = tt_rec (i).SHIPTO_ADDR_2,
+                             SHIPTO_ADDR_3 = tt_rec (i).SHIPTO_ADDR_3,
+                             TO_COUNTRY = tt_rec (i).TO_COUNTRY,
+                             TO_CITY = tt_rec (i).TO_CITY,
+                             TO_ZIP = tt_rec (i).TO_ZIP,
+                             FROM_COUNTRY = tt_rec (i).FROM_COUNTRY,
+                             FROM_CITY = tt_rec (i).FROM_CITY,
+                             FROM_ZIP = tt_rec (i).FROM_ZIP,
+                             SHIPTYPE = tt_rec (i).SHIPTYPE,
+                             TOTAL_CARTONS = tt_rec (i).TOTAL_CARTONS,
+                             TOTAL_PALLETS = tt_rec (i).TOTAL_PALLETS,
+                             TOTAL_SKUS = tt_rec (i).TOTAL_SKUS,
+                             APP_SKU = tt_rec (i).APP_SKU,
+                             FTW_SKU = tt_rec (i).FTW_SKU,
+                             AG_SKU = tt_rec (i).AG_SKU,
+                             OTH_SKU = tt_rec (i).OTH_SKU,
+                             TOTAL_WEIGHT = tt_rec (i).TOTAL_WEIGHT,
+                             TOTAL_VOLUME = tt_rec (i).TOTAL_VOLUME,
+                             LOAD_NBR = tt_rec (i).LOAD_NBR,
+                             SOLDTO = tt_rec (i).SOLDTO,
+                             TOTAL_FREIGHT = tt_rec (i).TOTAL_FREIGHT,
+                             TOTAL_TOLL = tt_rec (i).TOTAL_TOLL,
+                             TOTAL_SURCHARGES = tt_rec (i).TOTAL_SURCHARGES,
+                             TOTAL_CHARGES = tt_rec (i).TOTAL_CHARGES,
+                             BOOKIN_START = tt_rec (i).BOOKIN_START,
+                             BOOKIN_END = tt_rec (i).BOOKIN_END,
+                             PICKUP_DATE = tt_rec (i).PICKUP_DATE,
+                           --  ISSUE_DATE = tt_rec (i).ISSUE_DATE,
+                             PARCEL_SHIPMENT = tt_rec (i).PARCEL_SHIPMENT,
+                             PICKUP_MONTH = tt_rec (i).PICKUP_MONTH,
+                             PICKUP_YEAR = tt_rec (i).PICKUP_YEAR,
+                             MODIFICATION_DATE = SYSDATE,
+                             LAST_MODIFIED_BY = cons_job_name,
+                           --  SOURCE_NAME = tt_rec (i).SOURCE_NAME, --added during Omnihub implementation
+                             SERVICE_TYPE = tt_rec (i).SERVICE_TYPE
+               WHEN NOT MATCHED
+               THEN
+                  INSERT     (SHIPMENT_NO,
+                              CARRIER_CODE,
+                              FLOW_ID,
+                              WAREHOUSE,
+                              SERVICE_CODE,
+                              SHIPTO,
+                              SHIPTO_NAME,
+                              SHIPTO_ADDR_1,
+                              SHIPTO_ADDR_2,
+                              SHIPTO_ADDR_3,
+                              TO_COUNTRY,
+                              TO_CITY,
+                              TO_ZIP,
+                              FROM_COUNTRY,
+                              FROM_CITY,
+                              FROM_ZIP,
+                              SHIPTYPE,
+                              TOTAL_CARTONS,
+                              TOTAL_PALLETS,
+                              TOTAL_SKUS,
+                              APP_SKU,
+                              FTW_SKU,
+                              AG_SKU,
+                              OTH_SKU,
+                              TOTAL_WEIGHT,
+                              TOTAL_VOLUME,
+                              LOAD_NBR,
+                              SOLDTO,
+                              TOTAL_FREIGHT,
+                              TOTAL_TOLL,
+                              TOTAL_SURCHARGES,
+                              TOTAL_CHARGES,
+                              BOOKIN_START,
+                              BOOKIN_END,
+                              PICKUP_DATE,
+                            --  ISSUE_DATE,
+                              PARCEL_SHIPMENT,
+                              PICKUP_MONTH,
+                              PICKUP_YEAR,
+                              CREATION_DATE,
+                              MODIFICATION_DATE,
+                              LAST_MODIFIED_BY,
+                            --  SOURCE_NAME,          --added during Omnihub implementation
+                              SERVICE_TYPE)
+                      VALUES (tt_rec (i).SHIPMENT_NO,
+                              tt_rec (i).CARRIER_CODE,
+                              tt_rec (i).FLOW_ID,
+                              tt_rec (i).WAREHOUSE,
+                              tt_rec (i).SERVICE_CODE,
+                              tt_rec (i).SHIPTO,
+                              tt_rec (i).SHIPTO_NAME,
+                              tt_rec (i).SHIPTO_ADDR_1,
+                              tt_rec (i).SHIPTO_ADDR_2,
+                              tt_rec (i).SHIPTO_ADDR_3,
+                              tt_rec (i).TO_COUNTRY,
+                              tt_rec (i).TO_CITY,
+                              tt_rec (i).TO_ZIP,
+                              tt_rec (i).FROM_COUNTRY,
+                              tt_rec (i).FROM_CITY,
+                              tt_rec (i).FROM_ZIP,
+                              tt_rec (i).SHIPTYPE,
+                              tt_rec (i).TOTAL_CARTONS,
+                              tt_rec (i).TOTAL_PALLETS,
+                              tt_rec (i).TOTAL_SKUS,
+                              tt_rec (i).APP_SKU,
+                              tt_rec (i).FTW_SKU,
+                              tt_rec (i).AG_SKU,
+                              tt_rec (i).OTH_SKU,
+                              tt_rec (i).TOTAL_WEIGHT,
+                              tt_rec (i).TOTAL_VOLUME,
+                              tt_rec (i).LOAD_nbr,
+                              tt_rec (i).SOLDTO,
+                              tt_rec (i).TOTAL_FREIGHT,
+                              tt_rec (i).TOTAL_TOLL,
+                              tt_rec (i).TOTAL_SURCHARGES,
+                              tt_rec (i).TOTAL_CHARGES,
+                              tt_rec (i).BOOKIN_START,
+                              tt_rec (i).BOOKIN_END,
+                              tt_rec (i).PICKUP_DATE,
+                             -- tt_rec (i).ISSUE_DATE,
+                              tt_rec (i).PARCEL_SHIPMENT,
+                              tt_rec (i).PICKUP_MONTH,
+                              tt_rec (i).PICKUP_YEAR,
+                              SYSDATE,
+                              SYSDATE,
+                              cons_job_name,
+                             -- tt_rec (i).SOURCE_NAME,
+                              tt_rec (i).SERVICE_TYPE);
+         EXCEPTION
+            WHEN OTHERS
+            THEN
+               FOR ind IN 1 .. SQL%BULK_EXCEPTIONS.COUNT
+               LOOP
+                  v_idx := SQL%BULK_EXCEPTIONS (IND).ERROR_INDEX;
+                  v_errno := SQL%BULK_EXCEPTIONS (IND).ERROR_CODE;
+                  v_err_msg := SQLERRM (-v_errno);
+                  v_err_msg :=
+                        v_err_msg
+                     || 'for SHIPMENT_NO: '
+                     || tt_rec (v_idx).SHIPMENT_NO
+                     || '~CARRIER_CODE: '
+                     || tt_rec (v_idx).CARRIER_CODE
+                     || '~FLOW_ID: '
+                     || tt_rec (v_idx).FLOW_ID
+                     || '~WAREHOUSE: '
+                     || tt_rec (v_idx).WAREHOUSE;
+
+
+                            pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+
+
+                  UPDATE t_wms_shipments
+                     SET status = pkg_common_util.v_publish_error,
+                         MODIFICATION_DATE = SYSDATE,
+                         LAST_MODIFIED_BY = cons_job_name
+                   WHERE     status = v_publish_status_UI
+                         AND SHIPMENT_NO = tt_rec (v_idx).SHIPMENT_NO
+                         AND CARRIER_id = (select carrier_id from t_carrier where carrier_code=tt_rec (v_idx).CARRIER_CODE)
+                         AND FLOW_ID = tt_rec (v_idx).FLOW_ID
+                         AND    WAREHOUSE_id = (select warehouse_id from t_warehouse where warehouse_code=tt_rec (v_idx).WAREHOUSE);
+               END LOOP;
+         END;
+
+         COMMIT;
+      END LOOP;
+
+      CLOSE cur_fia_vw;
+
+      pr_update_fia_tables (v_procedure_name, v_publish_status_UI, pkg_common_util.v_publish_comp);
+      COMMIT;
+
+        pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_errno := SQLCODE;
+         v_err_msg := SQLERRM;
+
+         IF cur_fia_vw%ISOPEN
+         THEN
+            CLOSE cur_fia_vw;
+         END IF;
+
+            pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END pr_PUBLISH_shipments;
+
+   PROCEDURE pr_publish_orders
+   IS
+      /***************************************************************************************************************************************************
+             NAME:       pr_publish_orders
+             PURPOSE:    This procedure is used to publish orders data
+             REVISIONS:
+             VER            DATE                   AUTHOR             DESCRIPTION
+             ---------  ----------            ---------------     ------------------------------------
+             1.0        10/23/2018                 Sarath               Created this Procedure.
+          ****************************************************************************************************************************************************/
+
+      CURSOR cur_fia_vw
+      IS
+         SELECT *
+           FROM vw_order
+          WHERE status = v_publish_status_UI;
+
+      TYPE t_rec IS TABLE OF cur_fia_vw%ROWTYPE
+         INDEX BY PLS_INTEGER;
+
+      tt_rec   t_rec;
+   BEGIN
+      v_procedure_name := 'PR_PUBLISH_ORDERS';
+
+      v_exec_time := 0;
+      v_event_id := sq_EVENT_ID.NEXTVAL;
+      v_no_of_rec_proces := 0;
+        pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+
+      --pr_update_fia_tables (v_procedure_name, pkg_common_util.v_simulation_compl, v_publish_status_UI);
+
+      --pr_update_fia_tables (v_procedure_name, pkg_common_util.v_invoice_matching_compl, v_publish_status_UI);
+
+      OPEN cur_fia_vw;
+
+      LOOP
+         FETCH cur_fia_vw BULK COLLECT INTO tt_rec LIMIT v_batch_size;
+
+         v_no_of_rec_proces := v_no_of_rec_proces + tt_rec.COUNT;
+
+         BEGIN
+            EXIT WHEN tt_rec.COUNT = 0;
+
+            FORALL i IN 1 .. tt_rec.COUNT SAVE EXCEPTIONS
+               MERGE INTO FIAR.T_ORDER ORD
+                    USING DUAL
+                       ON (    ORD.SHIPMENT_NO = tt_rec (i).SHIPMENT_NO
+                           AND ORD.DELIVERY_NOTE_NO =
+                                  tt_rec (i).DELIVERY_NOTE_NO
+                           AND ORD.CARRIER_CODE = tt_rec (i).CARRIER_CODE
+                           AND ORD.FLOW_ID = tt_rec (i).FLOW_ID
+                           AND ORD.WAREHOUSE = tt_rec (i).WAREHOUSE)
+               WHEN MATCHED
+               THEN
+                  UPDATE SET
+                     INTERNAL_ORDER_NO = tt_rec (i).INTERNAL_ORDER_NO,
+                     BRAND_CODE = tt_rec (i).BRAND_CODE,
+                     PLANT_CODE = tt_rec (i).PLANT_CODE,
+                     CUSTOMER_SHIPTO = tt_rec (i).CUSTOMER_SHIPTO,
+                     CUSTOMER_SOLDTO = tt_rec (i).CUSTOMER_SOLDTO,
+                     CUSTOMER_NAME = tt_rec (i).CUSTOMER_NAME,
+                     CUSTOMER_ADDR1 = tt_rec (i).CUSTOMER_ADDR1,
+                     CUSTOMER_ADDR2 = tt_rec (i).CUSTOMER_ADDR2,
+                     CUSTOMER_ADDR3 = tt_rec (i).CUSTOMER_ADDR3,
+                     TO_CITY = tt_rec (i).TO_CITY,
+                     TO_ZIP = tt_rec (i).TO_ZIP,
+                     TO_COUNTRY = tt_rec (i).TO_COUNTRY,
+                     TOTAL_CHARGES = tt_rec (i).TOTAL_CHARGES,
+                     CURRENCY_ID = tt_rec (i).CURRENCY_ID,
+                     SALES_ORG = tt_rec (i).SALES_ORG,
+                     SALES_OFFICE = tt_rec (i).SALES_OFFICE,
+                     TOLL_CHARGES = tt_rec (i).TOLL_CHARGES,
+                     SURCHARGES = tt_rec (i).SURCHARGES,
+                     FREIGHT_CHARGES = tt_rec (i).FREIGHT_CHARGES,
+                     TOTAL_CARTONS = tt_rec (i).TOTAL_CARTONS,
+                     TOTAL_SKUS = tt_rec (i).TOTAL_SKUS,
+                     APP_SKU = tt_rec (i).APP_SKU,
+                     FTW_SKU = tt_rec (i).FTW_SKU,
+                     AG_SKU = tt_rec (i).AG_SKU,
+                     OTH_SKU = tt_rec (i).OTH_SKU,
+                     PRTY_CODE = tt_rec (i).PRTY_CODE,
+                     PRTY_SFX = tt_rec (i).PRTY_SFX,
+                     PROFILE = tt_rec (i).PROFILE,
+                     WAVE_NBR = tt_rec (i).WAVE_NBR,
+                     WAVE_DATE = tt_rec (i).WAVE_DATE,
+                 --    DELIVERY_DATE = tt_rec (i).DELIVERY_DATE,
+                     TRANSFER_FROM_SAP = tt_rec (i).TRANSFER_FROM_SAP,
+                     PICK_BY_DATE = tt_rec (i).PICK_BY_DATE,
+                     BOOKING_IN_DATE = tt_rec (i).BOOKING_IN_DATE,
+                     REQUESTED_DELIVERY_DATE =
+                        tt_rec (i).REQUESTED_DELIVERY_DATE,
+                     PGI_DATE = tt_rec (i).PGI_DATE,
+                     MODIFICATION_DATE = SYSDATE,
+                     LAST_MODIFIED_BY = cons_job_name
+               WHEN NOT MATCHED
+               THEN
+                  INSERT     (SHIPMENT_NO,
+                              DELIVERY_NOTE_NO,
+                              CARRIER_CODE,
+                              FLOW_ID,
+                              WAREHOUSE,
+                              INTERNAL_ORDER_NO,
+                              BRAND_CODE,
+                              PLANT_CODE,
+                              CUSTOMER_SHIPTO,
+                              CUSTOMER_SOLDTO,
+                              CUSTOMER_NAME,
+                              CUSTOMER_ADDR1,
+                              CUSTOMER_ADDR2,
+                              CUSTOMER_ADDR3,
+                              TO_CITY,
+                              TO_ZIP,
+                              TO_COUNTRY,
+                              TOTAL_CHARGES,
+                              CURRENCY_ID,
+                              SALES_ORG,
+                              SALES_OFFICE,
+                              TOLL_CHARGES,
+                              SURCHARGES,
+                              FREIGHT_CHARGES,
+                              TOTAL_CARTONS,
+                              TOTAL_SKUS,
+                              APP_SKU,
+                              FTW_SKU,
+                              AG_SKU,
+                              OTH_SKU,
+                              PRTY_CODE,
+                              PRTY_SFX,
+                              PROFILE,
+                              WAVE_NBR,
+                              WAVE_DATE,
+                            --  DELIVERY_DATE,
+                              TRANSFER_FROM_SAP,
+                              PICK_BY_DATE,
+                              BOOKING_IN_DATE,
+                              REQUESTED_DELIVERY_DATE,
+                              PGI_DATE,
+                              CREATION_DATE,
+                              MODIFICATION_DATE,
+                              LAST_MODIFIED_BY)
+                      VALUES (tt_rec (i).SHIPMENT_NO,
+                              tt_rec (i).DELIVERY_NOTE_NO,
+                              tt_rec (i).CARRIER_CODE,
+                              tt_rec (i).FLOW_ID,
+                              tt_rec (i).WAREHOUSE,
+                              tt_rec (i).INTERNAL_ORDER_NO,
+                              tt_rec (i).BRAND_CODE,
+                              tt_rec (i).PLANT_CODE,
+                              tt_rec (i).CUSTOMER_SHIPTO,
+                              tt_rec (i).CUSTOMER_SOLDTO,
+                              tt_rec (i).CUSTOMER_NAME,
+                              tt_rec (i).CUSTOMER_ADDR1,
+                              tt_rec (i).CUSTOMER_ADDR2,
+                              tt_rec (i).CUSTOMER_ADDR3,
+                              tt_rec (i).TO_CITY,
+                              tt_rec (i).TO_ZIP,
+                              tt_rec (i).TO_COUNTRY,
+                              tt_rec (i).TOTAL_CHARGES,
+                              tt_rec (i).CURRENCY_ID,
+                              tt_rec (i).SALES_ORG,
+                              tt_rec (i).SALES_OFFICE,
+                              tt_rec (i).TOLL_CHARGES,
+                              tt_rec (i).SURCHARGES,
+                              tt_rec (i).FREIGHT_CHARGES,
+                              tt_rec (i).TOTAL_CARTONS,
+                              tt_rec (i).TOTAL_SKUS,
+                              tt_rec (i).APP_SKU,
+                              tt_rec (i).FTW_SKU,
+                              tt_rec (i).AG_SKU,
+                              tt_rec (i).OTH_SKU,
+                              tt_rec (i).PRTY_CODE,
+                              tt_rec (i).PRTY_SFX,
+                              tt_rec (i).PROFILE,
+                              tt_rec (i).WAVE_NBR,
+                              tt_rec (i).WAVE_DATE,
+                             -- tt_rec (i).DELIVERY_DATE,
+                              tt_rec (i).TRANSFER_FROM_SAP,
+                              tt_rec (i).PICK_BY_DATE,
+                              tt_rec (i).BOOKING_IN_DATE,
+                              tt_rec (i).REQUESTED_DELIVERY_DATE,
+                              tt_rec (i).PGI_DATE,
+                              SYSDATE,
+                              SYSDATE,
+                              cons_job_name);
+         EXCEPTION
+            WHEN OTHERS
+            THEN
+               FOR ind IN 1 .. SQL%BULK_EXCEPTIONS.COUNT
+               LOOP
+                  v_idx := SQL%BULK_EXCEPTIONS (IND).ERROR_INDEX;
+                  v_errno := SQL%BULK_EXCEPTIONS (IND).ERROR_CODE;
+                  v_err_msg := SQLERRM (-v_errno);
+                  v_err_msg :=
+                        v_err_msg
+                     || ' '
+                     || 'for SHIPMENT_NO: '
+                     || tt_rec (v_idx).SHIPMENT_NO
+                     || '~DELIVERY_NOTE_NO '
+                     || tt_rec (v_idx).DELIVERY_NOTE_NO
+                     || '~CARRIER_CODE: '
+                     || tt_rec (v_idx).CARRIER_CODE
+                     || '~FLOW_ID: '
+                     || tt_rec (v_idx).FLOW_ID
+                     || '~WAREHOUSE: '
+                     || tt_rec (v_idx).WAREHOUSE;
+
+                    pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+
+                  UPDATE t_wms_order
+                     SET status = pkg_common_util.v_publish_error,
+                         MODIFICATION_DATE = SYSDATE,
+                         LAST_MODIFIED_BY = cons_job_name
+                   WHERE     status = v_publish_status_UI
+                         AND SHIPMENT_NO = tt_rec (v_idx).SHIPMENT_NO
+                         AND DELIVERY_NOTE_NO =
+                                tt_rec (v_idx).DELIVERY_NOTE_NO
+                         AND CARRIER_id = (select carrier_id from t_carrier where carrier_code=tt_rec (v_idx).CARRIER_CODE)
+                         AND FLOW_ID = tt_rec (v_idx).FLOW_ID
+                         AND    WAREHOUSE_id = (select warehouse_id from t_warehouse where warehouse_code=tt_rec (v_idx).WAREHOUSE);
+
+               END LOOP;
+         END;
+
+         COMMIT;
+      END LOOP;
+
+      CLOSE cur_fia_vw;
+
+      pr_update_fia_tables (v_procedure_name, v_publish_status_UI, pkg_common_util.v_publish_comp);
+
+      COMMIT;
+
+
+        pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_errno := SQLCODE;
+         v_err_msg := SQLERRM;
+
+         IF cur_fia_vw%ISOPEN
+         THEN
+            CLOSE cur_fia_vw;
+         END IF;
+
+           pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END pr_PUBLISH_orders;
+
+   PROCEDURE pr_publish_cartons
+   IS
+      /***************************************************************************************************************************************************
+             NAME:       pr_publish_cartons
+             PURPOSE:    This procedure is used to publish Cartons data
+             REVISIONS:
+             VER            DATE                   AUTHOR             DESCRIPTION
+             ---------  ----------            ---------------     ------------------------------------
+             1.0        10/23/2018                 Sarath               Created this Procedure.
+          ****************************************************************************************************************************************************/
+
+      CURSOR cur_fia_vw
+      IS
+         SELECT *
+           FROM vw_carton
+          WHERE status = v_publish_status_UI;
+
+      TYPE t_rec IS TABLE OF cur_fia_vw%ROWTYPE
+         INDEX BY PLS_INTEGER;
+
+      tt_rec   t_rec;
+   BEGIN
+      v_procedure_name := 'PR_PUBLISH_CARTONS';
+
+      v_exec_time := 0;
+      v_event_id := sq_EVENT_ID.NEXTVAL;
+      v_no_of_rec_proces := 0;
+     pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+
+
+      --pr_update_fia_tables (v_procedure_name, pkg_common_util.v_simulation_compl, v_publish_status_UI);
+
+      --pr_update_fia_tables (v_procedure_name, pkg_common_util.v_invoice_matching_compl, v_publish_status_UI);
+
+      COMMIT;
+
+      OPEN cur_fia_vw;
+
+      LOOP
+         FETCH cur_fia_vw BULK COLLECT INTO tt_rec LIMIT v_batch_size;
+
+         v_no_of_rec_proces := v_no_of_rec_proces + tt_rec.COUNT;
+
+         BEGIN
+            EXIT WHEN tt_rec.COUNT = 0;
+
+            FORALL i IN 1 .. tt_rec.COUNT SAVE EXCEPTIONS
+               MERGE INTO FIAR.t_carton
+                    USING DUAL
+                       ON (    SHIPMENT_NO = tt_rec (i).SHIPMENT_NO
+                           AND CARRIER_CODE = tt_rec (i).CARRIER_CODE
+                           AND FLOW_ID = tt_rec (i).FLOW_ID
+                           AND carton_no = tt_rec (i).carton_no)
+               WHEN MATCHED
+               THEN
+                  UPDATE SET WAREHOUSE = tt_rec (i).WAREHOUSE,
+                             DELIVERY_NOTE_NO = tt_rec (i).DELIVERY_NOTE_NO,
+                             WMS_CARTON_ID = tt_rec (i).WMS_CARTON_ID,
+                             WMS_ID = tt_rec (i).WMS_ID,
+                             PLT_ID = tt_rec (i).PLT_ID,
+                             SHIP_VIA = tt_rec (i).SHIP_VIA,
+                             CARTON_SIZE = tt_rec (i).CARTON_SIZE,
+                             WEIGHT = tt_rec (i).WEIGHT,
+                             VOLUME = tt_rec (i).VOLUME,
+                             LOAD_LOGIC = tt_rec (i).LOAD_LOGIC,
+                             WEIGHT_UNIT = tt_rec (i).WEIGHT_UNIT,
+                             TRACKING_NO = tt_rec (i).TRACKING_NO,
+                             PALLET_CODE = tt_rec (i).PALLET_CODE,
+                             TOTAL_SKUS = tt_rec (i).TOTAL_SKUS,
+                             APP_SKU = tt_rec (i).APP_SKU,
+                             FTW_SKU = tt_rec (i).FTW_SKU,
+                             AG_SKU = tt_rec (i).AG_SKU,
+                             OTH_SKU = tt_rec (i).OTH_SKU,
+                             CARTON_TYPE = tt_rec (i).CARTON_TYPE,
+                             MASTER_CARTON = tt_rec (i).MASTER_CARTON,
+                             PARCEL_SHIPMENT = tt_rec (i).PARCEL_SHIPMENT,
+                             ESTIMATED_WGT = tt_rec (i).ESTIMATED_WGT,
+                             LOAD_NBR = tt_rec (i).LOAD_NBR,
+                             LOAD_DATE = tt_rec (i).LOAD_DATE,
+                             MODIFICATION_DATE = SYSDATE,
+                             LAST_MODIFIED_BY = cons_job_name
+               WHEN NOT MATCHED
+               THEN
+                  INSERT     (WMS_CARTON_ID,
+                              SHIPMENT_NO,
+                              WMS_ID,
+                              carton_no,
+                              PLT_ID,
+                              SHIP_VIA,
+                              CARTON_SIZE,
+                              WEIGHT,
+                              VOLUME,
+                              LOAD_LOGIC,
+                              WEIGHT_UNIT,
+                              TRACKING_NO,
+                              DELIVERY_NOTE_NO,
+                              FLOW_ID,
+                              PALLET_CODE,
+                              CARRIER_CODE,
+                              TOTAL_SKUS,
+                              APP_SKU,
+                              FTW_SKU,
+                              AG_SKU,
+                              OTH_SKU,
+                              CARTON_TYPE,
+                              MASTER_CARTON,
+                              PARCEL_SHIPMENT,
+                              ESTIMATED_WGT,
+                              WAREHOUSE,
+                              LOAD_NBR,
+                              LOAD_DATE,
+                              CREATION_DATE,
+                              MODIFICATION_DATE,
+                              LAST_MODIFIED_BY)
+                      VALUES (tt_rec (i).WMS_CARTON_ID,
+                              tt_rec (i).SHIPMENT_NO,
+                              tt_rec (i).WMS_ID,
+                              tt_rec (i).carton_no,
+                              tt_rec (i).PLT_ID,
+                              tt_rec (i).SHIP_VIA,
+                              tt_rec (i).CARTON_SIZE,
+                              tt_rec (i).WEIGHT,
+                              tt_rec (i).VOLUME,
+                              tt_rec (i).LOAD_LOGIC,
+                              tt_rec (i).WEIGHT_UNIT,
+                              tt_rec (i).TRACKING_NO,
+                              tt_rec (i).DELIVERY_NOTE_NO,
+                              tt_rec (i).FLOW_ID,
+                              tt_rec (i).PALLET_CODE,
+                              tt_rec (i).CARRIER_CODE,
+                              tt_rec (i).TOTAL_SKUS,
+                              tt_rec (i).APP_SKU,
+                              tt_rec (i).FTW_SKU,
+                              tt_rec (i).AG_SKU,
+                              tt_rec (i).OTH_SKU,
+                              tt_rec (i).CARTON_TYPE,
+                              tt_rec (i).MASTER_CARTON,
+                              tt_rec (i).PARCEL_SHIPMENT,
+                              tt_rec (i).ESTIMATED_WGT,
+                              tt_rec (i).WAREHOUSE,
+                              tt_rec (i).LOAD_NBR,
+                              tt_rec (i).LOAD_DATE,
+                              SYSDATE,
+                              SYSDATE,
+                              cons_job_name);
+         EXCEPTION
+            WHEN OTHERS
+            THEN
+               FOR ind IN 1 .. SQL%BULK_EXCEPTIONS.COUNT
+               LOOP
+                  v_idx := SQL%BULK_EXCEPTIONS (IND).ERROR_INDEX;
+                  v_errno := SQL%BULK_EXCEPTIONS (IND).ERROR_CODE;
+                  v_err_msg := SQLERRM (-v_errno);
+                  v_err_msg :=
+                        v_err_msg
+                     || 'for SHIPMENT_NO: '
+                     || tt_rec (v_idx).SHIPMENT_NO
+                     || '~DELIVERY_NOTE_NO: '
+                     || tt_rec (v_idx).DELIVERY_NOTE_NO
+                     || '~CARRIER_CODE: '
+                     || tt_rec (v_idx).CARRIER_CODE
+                     || '~FLOW_ID: '
+                     || tt_rec (v_idx).FLOW_ID
+                     || '~WAREHOUSE: '
+                     || tt_rec (v_idx).WAREHOUSE;
+
+                    pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+
+                  UPDATE t_wms_carton
+                     SET status = pkg_common_util.v_publish_error,
+                         MODIFICATION_DATE = SYSDATE,
+                         LAST_MODIFIED_BY = cons_job_name
+                   WHERE     status = v_publish_status_UI
+                         AND SHIPMENT_NO = tt_rec (v_idx).SHIPMENT_NO
+                         AND DELIVERY_NOTE_NO =
+                                tt_rec (v_idx).DELIVERY_NOTE_NO
+                         AND CARRIER_id = (select carrier_id from t_carrier where carrier_code=tt_rec (v_idx).CARRIER_CODE)
+                         AND FLOW_ID = tt_rec (v_idx).FLOW_ID
+                         AND    WAREHOUSE_id = (select warehouse_id from t_warehouse where warehouse_code=tt_rec (v_idx).WAREHOUSE);
+
+               END LOOP;
+         END;
+
+         COMMIT;
+      END LOOP;
+
+      CLOSE cur_fia_vw;
+
+      pr_update_fia_tables (v_procedure_name, v_publish_status_UI, pkg_common_util.v_publish_comp);
+
+      COMMIT;
+
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_errno := SQLCODE;
+         v_err_msg := SQLERRM;
+
+         IF cur_fia_vw%ISOPEN
+         THEN
+            CLOSE cur_fia_vw;
+         END IF;
+
+             pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END pr_PUBLISH_cartons;
+
+   PROCEDURE pr_publish_inv_shipments
+   IS
+      /***************************************************************************************************************************************************
+             NAME:       pr_publish_inv_shipments
+             PURPOSE:    This procedure is used to publish invoice shipments data
+             REVISIONS:
+             VER            DATE                   AUTHOR             DESCRIPTION
+             ---------  ----------            ---------------     ------------------------------------
+             1.0        10/23/2018                 Sarath               Created this Procedure.
+          ****************************************************************************************************************************************************/
+
+
+      CURSOR cur_fia_vw
+      IS
+         SELECT *
+           FROM vw_invoice_shipment
+          WHERE status = v_publish_status_UI;
+
+      TYPE t_rec IS TABLE OF cur_fia_vw%ROWTYPE
+         INDEX BY PLS_INTEGER;
+
+      tt_rec   t_rec;
+   BEGIN
+      v_procedure_name := 'PR_PUBLISH_INV_SHIPMENTS';
+
+      v_exec_time := 0;
+      v_event_id := sq_EVENT_ID.NEXTVAL;
+      v_no_of_rec_proces := 0;
+        pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+
+
+      --pr_update_fia_tables (v_procedure_name, pkg_common_util.v_simulation_compl, v_publish_status_UI);
+
+      --pr_update_fia_tables (v_procedure_name, pkg_common_util.v_invoice_matching_compl, v_publish_status_UI);
+
+      COMMIT;
+
+      OPEN cur_fia_vw;
+
+      LOOP
+         FETCH cur_fia_vw BULK COLLECT INTO tt_rec LIMIT v_batch_size;
+
+         v_no_of_rec_proces := v_no_of_rec_proces + tt_rec.COUNT;
+
+         BEGIN
+            EXIT WHEN tt_rec.COUNT = 0;
+
+            FORALL i IN 1 .. tt_rec.COUNT SAVE EXCEPTIONS
+               MERGE INTO FIAR.t_invoice_shipment
+                    USING DUAL
+                       ON (    INV_INVOICE_NO = tt_rec (i).INV_INVOICE_NO
+                           AND INV_CARRIER_CODE = tt_rec (i).INV_CARRIER_CODE
+                           AND INV_SHIPMENT_NO = tt_rec (i).INV_SHIPMENT_NO
+                           AND INV_FLOW_ID = tt_rec (i).INV_FLOW_ID
+                           AND INV_WAREHOUSE = tt_rec (i).INV_WAREHOUSE)
+               WHEN MATCHED
+               THEN
+                  UPDATE SET
+                     INV_SERVICE_CODE = tt_rec (i).INV_SERVICE_CODE,
+                     INV_MATCH_STATUS = tt_rec (i).INV_MATCH_STATUS,
+                     INV_APPROVAL_STATUS = tt_rec (i).INV_APPROVAL_STATUS,
+                     INV_ERROR_STATUS = tt_rec (i).INV_ERROR_STATUS,
+                     INV_TOTAL_CHARGES = tt_rec (i).INV_TOTAL_CHARGES,
+                     INV_CURRENCY_CODE = tt_rec (i).INV_CURRENCY_CODE,
+                     INV_TOTAL_PACK_UNITS = tt_rec (i).INV_TOTAL_PACK_UNITS,
+                     INV_TOTAL_CARTONS = tt_rec (i).INV_TOTAL_CARTONS,
+                     INV_TOTAL_PALLETS = tt_rec (i).INV_TOTAL_PALLETS,
+                     INV_TOTAL_WEIGHT = tt_rec (i).INV_TOTAL_WEIGHT,
+                     INV_TOTAL_VOLUME = tt_rec (i).INV_TOTAL_VOLUME,
+                     INV_TOTAL_FREIGHT = tt_rec (i).INV_TOTAL_FREIGHT,
+                     INV_TOTAL_TOLL = tt_rec (i).INV_TOTAL_TOLL,
+                     INV_TOTAL_SURCHARGES = tt_rec (i).INV_TOTAL_SURCHARGES,
+                     INV_WEIGHT_UNIT = tt_rec (i).INV_WEIGHT_UNIT,
+                     INV_PACK_UNIT_VOLUME = tt_rec (i).INV_PACK_UNIT_VOLUME,
+                     INV_PICKUP_DATE = tt_rec (i).INV_PICKUP_DATE,
+                     INV_LOAD_NO = NULL,
+                     INV_TRACKING_NO = tt_rec(i).INV_TRACKING_NO,
+                     INV_ACCOUNT_NO = tt_rec (i).INV_ACCOUNT_NO,
+                     INV_TO_CITY = tt_rec (i).INV_TO_CITY,
+                     INV_ZIP_CODE = tt_rec (i).INV_ZIP_CODE,
+                     INV_TO_COUNTRY_CODE = tt_rec (i).INV_TO_COUNTRY_CODE,
+                     INV_SENDER_NAME = tt_rec (i).INV_SENDER_NAME,
+                     INV_CUSTOMER_NAME = tt_rec (i).INV_CUSTOMER_NAME,
+                     INV_SHIPTYPE = tt_rec (i).INV_SHIPTYPE,
+                     INV_FROM_COUNTRY_CODE = tt_rec (i).INV_FROM_COUNTRY_CODE,
+                     INV_FROM_ZIP = tt_rec (i).INV_FROM_ZIP,
+                     INV_FROM_CITY = tt_rec (i).INV_FROM_CITY,
+                     INV_CHARGE_DESC = tt_rec (i).INV_CHARGE_DESC,
+                     INV_INCOTERM = NULL,
+                     INV_SHIPMENT_INFO = NULL,
+                     INV_SHIP_REF_NO = NULL,
+                     INV_INVOICE_NAME = NULL,
+                     INV_INVOICE_DATE = tt_rec (i).INV_INVOICE_DATE,
+                     INV_REJECT_STATUS = tt_rec (i).INV_REJECT_STATUS,
+                     INV_SENT_TO_AMS_STATUS =
+                        tt_rec (i).INV_SENT_TO_AMS_STATUS,
+                     INV_REGION_CODE = tt_rec (i).INV_REGION_CODE,
+                     INV_NOTES = tt_rec (i).INV_NOTES,
+                     INV_ERROR_MESSAGE = tt_rec (i).INV_ERROR_MESSAGE,
+                     INV_MODIFICATION_DATE = SYSDATE,
+                     INV_LAST_MODIFIED_BY = cons_job_name
+               WHEN NOT MATCHED
+               THEN
+                  INSERT     (INV_INVOICE_NO,
+                              INV_CARRIER_CODE,
+                              INV_SHIPMENT_NO,
+                              INV_FLOW_ID,
+                              INV_WAREHOUSE,
+                              INV_SERVICE_CODE,
+                              INV_MATCH_STATUS,
+                              INV_APPROVAL_STATUS,
+                              INV_ERROR_STATUS,
+                              INV_TOTAL_CHARGES,
+                              INV_CURRENCY_CODE,
+                              INV_TOTAL_PACK_UNITS,
+                              INV_TOTAL_CARTONS,
+                              INV_TOTAL_PALLETS,
+                              INV_TOTAL_WEIGHT,
+                              INV_TOTAL_VOLUME,
+                              INV_TOTAL_FREIGHT,
+                              INV_TOTAL_TOLL,
+                              INV_TOTAL_SURCHARGES,
+                              INV_WEIGHT_UNIT,
+                              INV_PACK_UNIT_VOLUME,
+                              INV_PICKUP_DATE,
+                              INV_LOAD_NO,
+                              INV_TRACKING_NO,
+                              INV_ACCOUNT_NO,
+                              INV_TO_CITY,
+                              INV_ZIP_CODE,
+                              INV_TO_COUNTRY_CODE,
+                              INV_SENDER_NAME,
+                              INV_CUSTOMER_NAME,
+                              INV_SHIPTYPE,
+                              INV_FROM_COUNTRY_CODE,
+                              INV_FROM_ZIP,
+                              INV_FROM_CITY,
+                              INV_CHARGE_DESC,
+                              INV_INCOTERM,
+                              INV_SHIPMENT_INFO,
+                              INV_SHIP_REF_NO,
+                              INV_INVOICE_NAME,
+                              INV_INVOICE_DATE,
+                              INV_REJECT_STATUS,
+                              INV_SENT_TO_AMS_STATUS,
+                              INV_REGION_CODE,
+                              INV_NOTES,
+                              INV_ERROR_MESSAGE,
+                              INV_CREATION_DATE,
+                              INV_MODIFICATION_DATE,
+                              INV_LAST_MODIFIED_BY)
+                      VALUES (tt_rec (i).INV_INVOICE_NO,
+                              tt_rec (i).INV_CARRIER_CODE,
+                              tt_rec (i).INV_SHIPMENT_NO,
+                              tt_rec (i).INV_FLOW_ID,
+                              tt_rec (i).INV_WAREHOUSE,
+                              tt_rec (i).INV_SERVICE_CODE,
+                              tt_rec (i).INV_MATCH_STATUS,
+                              tt_rec (i).INV_APPROVAL_STATUS,
+                              tt_rec (i).INV_ERROR_STATUS,
+                              tt_rec (i).INV_TOTAL_CHARGES,
+                              tt_rec (i).INV_CURRENCY_CODE,
+                              tt_rec (i).INV_TOTAL_PACK_UNITS,
+                              tt_rec (i).INV_TOTAL_CARTONS,
+                              tt_rec (i).INV_TOTAL_PALLETS,
+                              tt_rec (i).INV_TOTAL_WEIGHT,
+                              tt_rec (i).INV_TOTAL_VOLUME,
+                              tt_rec (i).INV_TOTAL_FREIGHT,
+                              tt_rec (i).INV_TOTAL_TOLL,
+                              tt_rec (i).INV_TOTAL_SURCHARGES,
+                              tt_rec (i).INV_WEIGHT_UNIT,
+                              tt_rec (i).INV_PACK_UNIT_VOLUME,
+                              tt_rec (i).INV_PICKUP_DATE,
+                              NULL,
+                              tt_rec(i).INV_TRACKING_NO,
+                              tt_rec (i).INV_ACCOUNT_NO,
+                              tt_rec (i).INV_TO_CITY,
+                              tt_rec (i).INV_ZIP_CODE,
+                              tt_rec (i).INV_TO_COUNTRY_CODE,
+                              tt_rec (i).INV_SENDER_NAME,
+                              tt_rec (i).INV_CUSTOMER_NAME,
+                              tt_rec (i).INV_SHIPTYPE,
+                              tt_rec (i).INV_FROM_COUNTRY_CODE,
+                              tt_rec (i).INV_FROM_ZIP,
+                              tt_rec (i).INV_FROM_CITY,
+                              tt_rec (i).INV_CHARGE_DESC,
+                              NULL,
+                              NULL,
+                              NULL,
+                              NULL,
+                              tt_rec (i).INV_INVOICE_DATE,
+                              tt_rec (i).INV_REJECT_STATUS,
+                              tt_rec (i).INV_SENT_TO_AMS_STATUS,
+                              tt_rec (i).INV_REGION_CODE,
+                              tt_rec (i).INV_NOTES,
+                              tt_rec (i).INV_ERROR_MESSAGE,
+                              SYSDATE,
+                              SYSDATE,
+                              cons_job_name);
+         EXCEPTION
+            WHEN OTHERS
+            THEN
+               FOR ind IN 1 .. SQL%BULK_EXCEPTIONS.COUNT
+               LOOP
+                  v_idx := SQL%BULK_EXCEPTIONS (IND).ERROR_INDEX;
+                  v_errno := SQL%BULK_EXCEPTIONS (IND).ERROR_CODE;
+                  v_err_msg := SQLERRM (-v_errno);
+                  v_err_msg :=
+                        v_err_msg
+                     || ' '
+                     || 'for INV_SHIPMENT_NO: '
+                     || tt_rec (v_idx).INV_SHIPMENT_NO
+                     || '~INV_INVOICE_NO: '
+                     || tt_rec (v_idx).INV_INVOICE_NO
+                     || '~INV_CARRIER_CODE: '
+                     || tt_rec (v_idx).INV_CARRIER_CODE
+                     || '~INV_FLOW_ID: '
+                     || tt_rec (v_idx).INV_FLOW_ID
+                     || '~INV_WAREHOUSE: '
+                     || tt_rec (v_idx).INV_WAREHOUSE;
+
+                    pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+
+                  UPDATE t_invoice_shipments
+                     SET status = pkg_common_util.v_publish_error,
+                         MODIFICATION_DATE = SYSDATE,
+                         LAST_MODIFIED_BY = cons_job_name
+                   WHERE     status = v_publish_status_UI
+                         AND SHIPMENT_NO = tt_rec (v_idx).INV_SHIPMENT_NO
+                         AND INVOICE_NO = tt_rec (v_idx).INV_INVOICE_NO
+                         AND CARRIER_id= (select carrier_id from t_carrier where carrier_code=tt_rec (v_idx).INV_CARRIER_CODE)
+                         AND FLOW_ID = tt_rec (v_idx).INV_FLOW_ID
+                         AND warehouse_id=(select warehouse_id from t_warehouse where warehouse_code=tt_rec (v_idx).inv_WAREHOUSE);
+                          --carrier id uncommented
+               END LOOP;
+         END;
+
+         COMMIT;
+      END LOOP;
+
+      CLOSE cur_fia_vw;
+
+      pr_update_fia_tables (v_procedure_name, v_publish_status_UI, pkg_common_util.v_publish_comp);
+
+      COMMIT;
+
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_errno := SQLCODE;
+         v_err_msg := SQLERRM;
+
+         IF cur_fia_vw%ISOPEN
+         THEN
+            CLOSE cur_fia_vw;
+         END IF;
+
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END pr_PUBLISH_inv_shipments;
+
+   PROCEDURE pr_publish_inv_orders
+   IS
+      /***************************************************************************************************************************************************
+               NAME:       pr_publish_inv_orders
+               PURPOSE:    This procedure is used to publish invoice orders data
+               REVISIONS:
+               VER            DATE                   AUTHOR             DESCRIPTION
+               ---------  ----------            ---------------     ------------------------------------
+               1.0        10/23/2018                 Sarath               Created this Procedure.
+            ****************************************************************************************************************************************************/
+
+      CURSOR cur_fia_vw
+      IS
+         SELECT *
+           FROM vw_invoice_order
+          WHERE status = v_publish_status_UI;
+
+      TYPE t_rec IS TABLE OF cur_fia_vw%ROWTYPE
+         INDEX BY PLS_INTEGER;
+
+      tt_rec   t_rec;
+   BEGIN
+      v_procedure_name := 'PR_PUBLISH_INV_ORDERS';
+
+      v_exec_time := 0;
+      v_event_id := sq_EVENT_ID.NEXTVAL;
+      v_no_of_rec_proces := 0;
+       pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+
+
+      --pr_update_fia_tables (v_procedure_name, pkg_common_util.v_simulation_compl, v_publish_status_UI);
+
+      --pr_update_fia_tables (v_procedure_name, pkg_common_util.v_invoice_matching_compl, v_publish_status_UI);
+
+
+
+      OPEN cur_fia_vw;
+
+      LOOP
+         FETCH cur_fia_vw BULK COLLECT INTO tt_rec LIMIT v_batch_size;
+
+         v_no_of_rec_proces := v_no_of_rec_proces + tt_rec.COUNT;
+
+         BEGIN
+            EXIT WHEN tt_rec.COUNT = 0;
+
+            FORALL i IN 1 .. tt_rec.COUNT SAVE EXCEPTIONS
+               MERGE INTO FIAR.t_invoice_order
+                    USING DUAL
+                       ON (    INV_SHIPMENT_NO = tt_rec (i).INV_SHIPMENT_NO
+                           AND INV_INVOICE_NO = tt_rec (i).INV_INVOICE_NO
+                           AND INV_DELIVERY_NOTE_NO =
+                                  tt_rec (i).INV_DELIVERY_NOTE_NO
+                           AND INV_FLOW_ID = tt_rec (i).INV_FLOW_ID
+                           AND INV_WAREHOUSE = tt_rec (i).INV_WAREHOUSE)
+               WHEN MATCHED
+               THEN
+                  UPDATE SET
+                     INV_CARRIER_CODE = tt_rec (i).INV_CARRIER_CODE,
+                     INV_BRAND_CODE = tt_rec (i).INV_BRAND_CODE,
+                     INV_PLANT_CODE = tt_rec (i).INV_PLANT_CODE,
+                     INV_INTERNAL_ORDER_NO = tt_rec (i).INV_INTERNAL_ORDER_NO,
+                     INV_CUSTOMER_ID = tt_rec (i).INV_CUSTOMER_ID,
+                     INV_CUSTOMER_NAME = tt_rec (i).INV_CUSTOMER_NAME,
+                     INV_SALES_ORG = tt_rec (i).INV_SALES_ORG,
+                     INV_TOTAL_CHARGES = tt_rec (i).INV_TOTAL_CHARGES,
+                     INV_CURRENCY_CODE = tt_rec (i).INV_CURRENCY_CODE,
+                     INV_MODIFICATION_DATE = SYSDATE,
+                     INV_LAST_MODIFIED_BY = cons_job_name
+               WHEN NOT MATCHED
+               THEN
+                  INSERT     (INV_SHIPMENT_NO,
+                              INV_INVOICE_NO,
+                              INV_CARRIER_CODE,
+                              INV_DELIVERY_NOTE_NO,
+                              INV_FLOW_ID,
+                              INV_WAREHOUSE,
+                              INV_BRAND_CODE,
+                              INV_PLANT_CODE,
+                              INV_INTERNAL_ORDER_NO,
+                              INV_CUSTOMER_ID,
+                              INV_CUSTOMER_NAME,
+                              INV_SALES_ORG,
+                              INV_TOTAL_CHARGES,
+                              INV_CURRENCY_CODE,
+                              INV_CREATION_DATE,
+                              INV_MODIFICATION_DATE,
+                              INV_LAST_MODIFIED_BY)
+                      VALUES (tt_rec (i).INV_SHIPMENT_NO,
+                              tt_rec (i).INV_INVOICE_NO,
+                              tt_rec (i).INV_CARRIER_CODE,
+                              tt_rec (i).INV_DELIVERY_NOTE_NO,
+                              tt_rec (i).INV_FLOW_ID,
+                              tt_rec (i).INV_WAREHOUSE,
+                              tt_rec (i).INV_BRAND_CODE,
+                              tt_rec (i).INV_PLANT_CODE,
+                              tt_rec (i).INV_INTERNAL_ORDER_NO,
+                              tt_rec (i).INV_CUSTOMER_ID,
+                              tt_rec (i).INV_CUSTOMER_NAME,
+                              tt_rec (i).INV_SALES_ORG,
+                              tt_rec (i).INV_TOTAL_CHARGES,
+                              tt_rec (i).INV_CURRENCY_CODE,
+                              SYSDATE,
+                              SYSDATE,
+                              cons_job_name);
+         EXCEPTION
+            WHEN OTHERS
+            THEN
+               FOR ind IN 1 .. SQL%BULK_EXCEPTIONS.COUNT
+               LOOP
+                  v_idx := SQL%BULK_EXCEPTIONS (IND).ERROR_INDEX;
+                  v_errno := SQL%BULK_EXCEPTIONS (IND).ERROR_CODE;
+                  v_err_msg := SQLERRM (-v_errno);
+                  v_err_msg :=
+                        v_err_msg
+                     || ' '
+                     || 'for SHIPMENT_NO: '
+                     || tt_rec (v_idx).INV_SHIPMENT_NO
+                     || '~INVOICE_NO: '
+                     || tt_rec (v_idx).INV_INVOICE_NO
+                     || '~DELIVERY_NOTE_NO: '
+                     || tt_rec (v_idx).INV_DELIVERY_NOTE_NO
+                     || '~FLOW_ID: '
+                     || tt_rec (v_idx).INV_FLOW_ID
+                     || '~WAREHOUSE: '
+                     || tt_rec (v_idx).INV_WAREHOUSE;
+
+                pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+
+                  UPDATE t_invoice_order
+                     SET status = pkg_common_util.v_publish_error,
+                         MODIFICATION_DATE = SYSDATE,
+                         LAST_MODIFIED_BY = cons_job_name
+                   WHERE     status = v_publish_status_UI
+                         AND SHIPMENT_NO = tt_rec (v_idx).INV_SHIPMENT_NO
+                         AND DELIVERY_NOTE_NO =
+                                tt_rec (v_idx).INV_DELIVERY_NOTE_NO
+                         AND INVOICE_NO = tt_rec (v_idx).INV_INVOICE_NO
+                         AND FLOW_ID = tt_rec (v_idx).INV_FLOW_ID
+                         AND WAREHOUSE_id = (select warehouse_id from t_warehouse where warehouse_code=tt_rec (v_idx).INV_WAREHOUSE);
+
+               END LOOP;
+         END;
+
+         COMMIT;
+      END LOOP;
+
+      CLOSE cur_fia_vw;
+
+      pr_update_fia_tables (v_procedure_name, v_publish_status_UI, pkg_common_util.v_publish_comp);
+
+      COMMIT;
+
+
+        pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_errno := SQLCODE;
+         v_err_msg := SQLERRM;
+
+         IF cur_fia_vw%ISOPEN
+         THEN
+            CLOSE cur_fia_vw;
+         END IF;
+
+          pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END pr_PUBLISH_inv_orders;
+
+   PROCEDURE pr_publish_inv_carton
+   IS
+      /***************************************************************************************************************************************************
+             NAME:       pr_publish_inv_packunits
+             PURPOSE:    This procedure is used to publish invoice packunits data
+             REVISIONS:
+             VER            DATE                   AUTHOR             DESCRIPTION
+             ---------  ----------            ---------------     ------------------------------------
+             1.0        10/23/2018                 Sarath               Created this Procedure.
+          ****************************************************************************************************************************************************/
+
+      CURSOR cur_fia_vw
+      IS
+         SELECT *
+           FROM vw_invoice_carton
+          WHERE status = v_publish_status_UI;
+
+      TYPE t_rec IS TABLE OF cur_fia_vw%ROWTYPE
+         INDEX BY PLS_INTEGER;
+
+      tt_rec   t_rec;
+   BEGIN
+      v_procedure_name := 'PR_PUBLISH_INV_PACKUNITS';
+
+      v_exec_time := 0;
+      v_event_id := sq_EVENT_ID.NEXTVAL;
+      v_no_of_rec_proces := 0;
+       pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+
+
+      --pr_update_fia_tables (v_procedure_name, pkg_common_util.v_simulation_compl, v_publish_status_UI);
+
+      --pr_update_fia_tables (v_procedure_name, pkg_common_util.v_invoice_matching_compl, v_publish_status_UI);
+
+      OPEN cur_fia_vw;
+
+      LOOP
+         FETCH cur_fia_vw BULK COLLECT INTO tt_rec LIMIT v_batch_size;
+
+         v_no_of_rec_proces := v_no_of_rec_proces + tt_rec.COUNT;
+
+         BEGIN
+            EXIT WHEN tt_rec.COUNT = 0;
+
+            FORALL i IN 1 .. tt_rec.COUNT SAVE EXCEPTIONS
+               MERGE INTO FIAR.t_invoice_carton
+                    USING DUAL
+                       ON (    INV_INVOICE_NO = tt_rec (i).INV_INVOICE_NO
+                           AND INV_SHIPMENT_NO = tt_rec (i).INV_SHIPMENT_NO
+                           AND INV_FLOW_ID = tt_rec (i).INV_FLOW_ID
+                           AND INV_WAREHOUSE = tt_rec (i).INV_WAREHOUSE
+                           AND INV_PACK_UNIT_NO = tt_rec (i).INV_PACK_UNIT_NO)
+               WHEN MATCHED
+               THEN
+                  UPDATE SET
+                     INV_CARRIER_CODE = tt_rec (i).INV_CARRIER_CODE,
+                     INV_INTERNAL_ORDER_NO = tt_rec (i).INV_INTERNAL_ORDER_NO,
+                     INV_MATCH_STATUS = tt_rec (i).INV_MATCH_STATUS,
+                     INV_APPROVAL_STATUS = tt_rec (i).INV_APPROVAL_STATUS,
+                     INV_ERROR_STATUS = tt_rec (i).INV_ERROR_STATUS,
+                     INV_TO_COUNTRY_CODE = tt_rec (i).INV_TO_COUNTRY_CODE,
+                     INV_TOTAL_CHARGES = tt_rec (i).INV_TOTAL_CHARGES,
+                     INV_CURRENCY_CODE = tt_rec (i).INV_CURRENCY_CODE,
+                    -- INV_PACK_UNIT_TYPE = tt_rec (i).INV_PACK_UNIT_TYPE,
+                     INV_TOTAL_PACK_UNITS = tt_rec (i).INV_TOTAL_PACK_UNITS,
+                     INV_TOTAL_WEIGHT = tt_rec (i).INV_TOTAL_WEIGHT,
+                     INV_TOTAL_VOLUME = tt_rec (i).INV_TOTAL_VOLUME,
+                     INV_TOTAL_FREIGHT = tt_rec (i).INV_TOTAL_FREIGHT,
+                     INV_TOTAL_TOLL = tt_rec (i).INV_TOTAL_TOLL,
+                     INV_TOTAL_SURCHARGES = tt_rec (i).INV_TOTAL_SURCHARGES,
+                     INV_ACCOUNT_NO = tt_rec (i).INV_ACCOUNT_NO,
+                     INV_TRACKING_NO = tt_rec (i).INV_TRACKING_NO,
+                     INV_MASTER_CARTON_NO = tt_rec (i).INV_MASTER_CARTON_NO,
+                     INV_FROM_COUNTRY_CODE = tt_rec (i).INV_FROM_COUNTRY_CODE,
+                     INV_REJECT_STATUS = tt_rec (i).INV_REJECT_STATUS,
+                     --INV_PACK_UNIT_NO = tt_rec (i).INV_PACK_UNIT_NO,
+                     INV_MATCH_DATE = tt_rec (i).INV_MATCH_DATE,
+                     INV_APPROVAL_DATE = tt_rec (i).INV_APPROVAL_DATE,
+                     INV_INV_SENT_TO_AMS_DATE =
+                        tt_rec (i).INV_INV_SENT_TO_AMS_DATE,
+                     INV_MODIFICATION_DATE = SYSDATE,
+                     INV_LAST_MODIFIED_BY = cons_job_name
+               WHEN NOT MATCHED
+               THEN
+                  INSERT     (INV_INVOICE_NO,
+                              INV_SHIPMENT_NO,
+                              INV_CARRIER_CODE,
+                              INV_FLOW_ID,
+                              INV_WAREHOUSE,
+                              INV_INTERNAL_ORDER_NO,
+                              INV_MATCH_STATUS,
+                              INV_APPROVAL_STATUS,
+                              INV_ERROR_STATUS,
+                              INV_TO_COUNTRY_CODE,
+                              INV_TOTAL_CHARGES,
+                              INV_CURRENCY_CODE,
+                            --  INV_PACK_UNIT_TYPE,
+                              INV_TOTAL_PACK_UNITS,
+                              INV_TOTAL_WEIGHT,
+                              INV_TOTAL_VOLUME,
+                              INV_TOTAL_FREIGHT,
+                              INV_TOTAL_TOLL,
+                              INV_TOTAL_SURCHARGES,
+                              INV_ACCOUNT_NO,
+                              INV_TRACKING_NO,
+                              INV_MASTER_CARTON_NO,
+                              INV_FROM_COUNTRY_CODE,
+                              INV_REJECT_STATUS,
+                              INV_PACK_UNIT_NO,
+                              INV_MATCH_DATE,
+                              INV_APPROVAL_DATE,
+                              INV_INV_SENT_TO_AMS_DATE,
+                              INV_CREATION_DATE,
+                              INV_MODIFICATION_DATE,
+                              INV_LAST_MODIFIED_BY)
+                      VALUES (tt_rec (i).INV_INVOICE_NO,
+                              tt_rec (i).INV_SHIPMENT_NO,
+                              tt_rec (i).INV_CARRIER_code,
+                              tt_rec (i).INV_FLOW_ID,
+                              tt_rec (i).INV_WAREHOUSE,
+                              tt_rec (i).INV_INTERNAL_ORDER_NO,
+                              tt_rec (i).INV_MATCH_STATUS,
+                              tt_rec (i).INV_APPROVAL_STATUS,
+                              tt_rec (i).INV_ERROR_STATUS,
+                              tt_rec (i).INV_TO_COUNTRY_CODE,
+                              tt_rec (i).INV_TOTAL_CHARGES,
+                              tt_rec (i).INV_CURRENCY_CODE,
+                            --  tt_rec (i).INV_PACK_UNIT_TYPE,
+                              tt_rec (i).INV_TOTAL_PACK_UNITS,
+                              tt_rec (i).INV_TOTAL_WEIGHT,
+                              tt_rec (i).INV_TOTAL_VOLUME,
+                              tt_rec (i).INV_TOTAL_FREIGHT,
+                              tt_rec (i).INV_TOTAL_TOLL,
+                              tt_rec (i).INV_TOTAL_SURCHARGES,
+                              tt_rec (i).INV_ACCOUNT_NO,
+                              tt_rec (i).INV_TRACKING_NO,
+                              tt_rec (i).INV_MASTER_CARTON_NO,
+                              tt_rec (i).INV_FROM_COUNTRY_CODE,
+                              tt_rec (i).INV_REJECT_STATUS,
+                              tt_rec (i).INV_PACK_UNIT_NO,
+                              tt_rec (i).INV_MATCH_DATE,
+                              tt_rec (i).INV_APPROVAL_DATE,
+                              tt_rec (i).INV_INV_SENT_TO_AMS_DATE,
+                              SYSDATE,
+                              SYSDATE,
+                              cons_job_name);
+         EXCEPTION
+            WHEN OTHERS
+            THEN
+               FOR ind IN 1 .. SQL%BULK_EXCEPTIONS.COUNT
+               LOOP
+                  v_idx := SQL%BULK_EXCEPTIONS (IND).ERROR_INDEX;
+                  v_errno := SQL%BULK_EXCEPTIONS (IND).ERROR_CODE;
+                  v_err_msg := SQLERRM (-v_errno);
+                  v_err_msg :=
+                        v_err_msg
+                     || ' '
+                     || 'for INVOICE_NO: '
+                     || tt_rec (v_idx).INV_INVOICE_NO
+                     || '~SHIPMENT_NO: '
+                     || tt_rec (v_idx).INV_SHIPMENT_NO
+                     || '~FLOW_ID: '
+                     || tt_rec (v_idx).INV_FLOW_ID
+                     || '~WAREHOUSE: '
+                     || tt_rec (v_idx).INV_WAREHOUSE;
+
+
+                  pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+
+                  UPDATE t_invoice_carton
+                     SET status = pkg_common_util.v_publish_error,
+                         MODIFICATION_DATE = SYSDATE,
+                         LAST_MODIFIED_BY = cons_job_name
+                   WHERE     status = v_publish_status_UI
+                         AND SHIPMENT_NO = tt_rec (v_idx).INV_SHIPMENT_NO
+                         AND INVOICE_NO = tt_rec (v_idx).INV_INVOICE_NO
+                         AND FLOW_ID = tt_rec (v_idx).INV_FLOW_ID
+                         AND WAREHOUSE_id = (select warehouse_id from t_warehouse where warehouse_code=tt_rec (v_idx).inv_WAREHOUSE);
+               END LOOP;
+         END;
+
+         COMMIT;
+      END LOOP;
+
+      CLOSE cur_fia_vw;
+
+      pr_update_fia_tables (v_procedure_name, v_publish_status_UI, pkg_common_util.v_publish_comp);
+
+      COMMIT;
+
+
+        pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_errno := SQLCODE;
+         v_err_msg := SQLERRM;
+
+         IF cur_fia_vw%ISOPEN
+         THEN
+            CLOSE cur_fia_vw;
+         END IF;
+
+           pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END pr_publish_inv_carton;
+
+   PROCEDURE pr_publish_inv_summary
+   IS
+      /***************************************************************************************************************************************************
+            NAME:       pr_publish_inv_summary
+            PURPOSE:    This procedure is used to publish invoice summary data
+            REVISIONS:
+            VER            DATE                   AUTHOR             DESCRIPTION
+            ---------  ----------            ---------------     ------------------------------------
+            1.0        10/23/2018                 Sarath               Created this Procedure.
+         ****************************************************************************************************************************************************/
+
+      CURSOR cur_fia_vw
+      IS
+         SELECT *
+           FROM vw_invoice_summary
+          WHERE status = v_publish_status_UI;
+
+      TYPE t_rec IS TABLE OF cur_fia_vw%ROWTYPE
+         INDEX BY PLS_INTEGER;
+
+      tt_rec   t_rec;
+   BEGIN
+      v_procedure_name := 'PR_PUBLISH_INV_SUMMARY';
+
+      v_exec_time := 0;
+      v_event_id := sq_EVENT_ID.NEXTVAL;
+      v_no_of_rec_proces := 0;
+        pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+
+
+      --pr_update_fia_tables (v_procedure_name, pkg_common_util.v_simulation_compl, v_publish_status_UI);
+
+      --pr_update_fia_tables (v_procedure_name, pkg_common_util.v_invoice_matching_compl, v_publish_status_UI);
+
+      OPEN cur_fia_vw;
+
+      LOOP
+         FETCH cur_fia_vw BULK COLLECT INTO tt_rec LIMIT v_batch_size;
+
+         v_no_of_rec_proces := v_no_of_rec_proces + tt_rec.COUNT;
+
+         BEGIN
+            EXIT WHEN tt_rec.COUNT = 0;
+
+            FORALL i IN 1 .. tt_rec.COUNT SAVE EXCEPTIONS
+               MERGE INTO fiar.t_invoice_summary
+                    USING DUAL
+                       ON (    INV_INVOICE_NO = tt_rec (i).INV_INVOICE_NO
+                           AND INV_CARRIER_CODE = tt_rec (i).INV_CARRIER_CODE
+                           AND INV_WAREHOUSE = tt_rec (i).INV_WAREHOUSE)
+               WHEN MATCHED
+               THEN
+                  UPDATE SET
+                     INV_INVOICE_NAME = tt_rec (i).INV_INVOICE_NAME,
+                     INV_INVOICE_DATE = tt_rec (i).INV_INVOICE_DATE,
+                     INV_CURRENCY_CODE = tt_rec (i).INV_CURRENCY_CODE,
+                     INV_REGION_CODE = tt_rec (i).INV_REGION_CODE,
+                     INV_LOAD_STATUS = tt_rec (i).INV_LOAD_STATUS,
+                     INV_MATCH_STATUS = tt_rec (i).INV_MATCH_STATUS,
+                     INV_APPROVAL_STATUS = tt_rec (i).INV_APPROVAL_STATUS,
+                     INV_ERROR_STATUS = tt_rec (i).INV_ERROR_STATUS,
+                     INV_REJECT_STATUS = tt_rec (i).INV_REJECT_STATUS,
+                     INV_INV_SENT_TO_AMS_STATUS =
+                        tt_rec (i).INV_INV_SENT_TO_AMS_STATUS,
+                     INV_LOAD_DATE = tt_rec (i).INV_LOAD_DATE,
+                     INV_MATCH_DATE = tt_rec (i).INV_MATCH_DATE,
+                     INV_APPROVAL_DATE = tt_rec (i).INV_APPROVAL_DATE,
+                     INV_REJECT_DATE = tt_rec (i).INV_REJECT_DATE,
+                     INV_INV_SENT_TO_AMS_DATE =
+                        tt_rec (i).INV_INV_SENT_TO_AMS_DATE,
+                     INV_WEIGHT_UNIT = tt_rec (i).INV_WEIGHT_UNIT,
+                     INV_TOTAL_CHARGES = tt_rec (i).INV_TOTAL_CHARGES,
+                     INV_TOTAL_SHIPMENTS = tt_rec (i).INV_TOTAL_SHIPMENTS,
+                     INV_TOTAL_PACK_UNITS = tt_rec (i).INV_TOTAL_PACK_UNITS,
+                     INV_TOTAL_CARTONS = tt_rec (i).INV_TOTAL_CARTONS,
+                     INV_TOTAL_PALLETS = tt_rec (i).INV_TOTAL_PALLETS,
+                     INV_TOTAL_WEIGHT = tt_rec (i).INV_TOTAL_WEIGHT,
+                     INV_TOTAL_VOLUME = tt_rec (i).INV_TOTAL_VOLUME,
+                     INV_TOTAL_FREIGHT = tt_rec (i).INV_TOTAL_FREIGHT,
+                     INV_TOTAL_TOLL = tt_rec (i).INV_TOTAL_TOLL,
+                     INV_TOTAL_SURCHARGES = tt_rec (i).INV_TOTAL_SURCHARGES,
+                     INV_WMS_TOTAL_CHARGES = tt_rec (i).INV_WMS_TOTAL_CHARGES,
+                     INV_WMS_TOTAL_SHIPMENTS =
+                        tt_rec (i).INV_WMS_TOTAL_SHIPMENTS,
+                     INV_WMS_TOTAL_PACK_UNITS =
+                        tt_rec (i).INV_WMS_TOTAL_PACK_UNITS,
+                     INV_WMS_TOTAL_CARTONS = tt_rec (i).INV_WMS_TOTAL_CARTONS,
+                     INV_WMS_TOTAL_PALLETS = tt_rec (i).INV_WMS_TOTAL_PALLETS,
+                     INV_WMS_TOTAL_WEIGHT = tt_rec (i).INV_WMS_TOTAL_WEIGHT,
+                     INV_WMS_TOTAL_VOLUME = tt_rec (i).INV_WMS_TOTAL_VOLUME,
+                     INV_WMS_TOTAL_FREIGHT = tt_rec (i).INV_WMS_TOTAL_FREIGHT,
+                     INV_WMS_TOTAL_TOLL = tt_rec (i).INV_WMS_TOTAL_TOLL,
+                     INV_WMS_TOTAL_SURCHARGES =
+                        tt_rec (i).INV_WMS_TOTAL_SURCHARGES,
+                     INV_INVOICE_DESC = tt_rec (i).INV_INVOICE_DESC,
+                     INV_NOTES = tt_rec (i).INV_NOTES,
+                     INV_RECALC_STATUS = tt_rec (i).INV_RECALC_STATUS,
+                     INV_MODIFICATION_DATE = SYSDATE,
+                     INV_LAST_MODIFIED_BY = cons_job_name
+               WHEN NOT MATCHED
+               THEN
+                  INSERT     (INV_INVOICE_NO,
+                              INV_CARRIER_CODE,
+                              INV_WAREHOUSE,
+                              INV_INVOICE_NAME,
+                              INV_INVOICE_DATE,
+                              INV_CURRENCY_CODE,
+                              INV_REGION_CODE,
+                              INV_LOAD_STATUS,
+                              INV_MATCH_STATUS,
+                              INV_APPROVAL_STATUS,
+                              INV_ERROR_STATUS,
+                              INV_REJECT_STATUS,
+                              INV_INV_SENT_TO_AMS_STATUS,
+                              INV_LOAD_DATE,
+                              INV_MATCH_DATE,
+                              INV_APPROVAL_DATE,
+                              INV_REJECT_DATE,
+                              INV_INV_SENT_TO_AMS_DATE,
+                              INV_WEIGHT_UNIT,
+                              INV_TOTAL_CHARGES,
+                              INV_TOTAL_SHIPMENTS,
+                              INV_TOTAL_PACK_UNITS,
+                              INV_TOTAL_CARTONS,
+                              INV_TOTAL_PALLETS,
+                              INV_TOTAL_WEIGHT,
+                              INV_TOTAL_VOLUME,
+                              INV_TOTAL_FREIGHT,
+                              INV_TOTAL_TOLL,
+                              INV_TOTAL_SURCHARGES,
+                              INV_WMS_TOTAL_CHARGES,
+                              INV_WMS_TOTAL_SHIPMENTS,
+                              INV_WMS_TOTAL_PACK_UNITS,
+                              INV_WMS_TOTAL_CARTONS,
+                              INV_WMS_TOTAL_PALLETS,
+                              INV_WMS_TOTAL_WEIGHT,
+                              INV_WMS_TOTAL_VOLUME,
+                              INV_WMS_TOTAL_FREIGHT,
+                              INV_WMS_TOTAL_TOLL,
+                              INV_WMS_TOTAL_SURCHARGES,
+                              INV_INVOICE_DESC,
+                              INV_NOTES,
+                              INV_RECALC_STATUS,
+                              INV_CREATION_DATE,
+                              INV_MODIFICATION_DATE,
+                              INV_LAST_MODIFIED_BY)
+                      VALUES (tt_rec (i).INV_INVOICE_NO,
+                              tt_rec (i).INV_CARRIER_CODE,
+                              tt_rec (i).INV_WAREHOUSE,
+                              tt_rec (i).INV_INVOICE_NAME,
+                              tt_rec (i).INV_INVOICE_DATE,
+                              tt_rec (i).INV_CURRENCY_CODE,
+                              tt_rec (i).INV_REGION_CODE,
+                              tt_rec (i).INV_LOAD_STATUS,
+                              tt_rec (i).INV_MATCH_STATUS,
+                              tt_rec (i).INV_APPROVAL_STATUS,
+                              tt_rec (i).INV_ERROR_STATUS,
+                              tt_rec (i).INV_REJECT_STATUS,
+                              tt_rec (i).INV_INV_SENT_TO_AMS_STATUS,
+                              tt_rec (i).INV_LOAD_DATE,
+                              tt_rec (i).INV_MATCH_DATE,
+                              tt_rec (i).INV_APPROVAL_DATE,
+                              tt_rec (i).INV_REJECT_DATE,
+                              tt_rec (i).INV_INV_SENT_TO_AMS_DATE,
+                              tt_rec (i).INV_WEIGHT_UNIT,
+                              tt_rec (i).INV_TOTAL_CHARGES,
+                              tt_rec (i).INV_TOTAL_SHIPMENTS,
+                              tt_rec (i).INV_TOTAL_PACK_UNITS,
+                              tt_rec (i).INV_TOTAL_CARTONS,
+                              tt_rec (i).INV_TOTAL_PALLETS,
+                              tt_rec (i).INV_TOTAL_WEIGHT,
+                              tt_rec (i).INV_TOTAL_VOLUME,
+                              tt_rec (i).INV_TOTAL_FREIGHT,
+                              tt_rec (i).INV_TOTAL_TOLL,
+                              tt_rec (i).INV_TOTAL_SURCHARGES,
+                              tt_rec (i).INV_WMS_TOTAL_CHARGES,
+                              tt_rec (i).INV_WMS_TOTAL_SHIPMENTS,
+                              tt_rec (i).INV_WMS_TOTAL_PACK_UNITS,
+                              tt_rec (i).INV_WMS_TOTAL_CARTONS,
+                              tt_rec (i).INV_WMS_TOTAL_PALLETS,
+                              tt_rec (i).INV_WMS_TOTAL_WEIGHT,
+                              tt_rec (i).INV_WMS_TOTAL_VOLUME,
+                              tt_rec (i).INV_WMS_TOTAL_FREIGHT,
+                              tt_rec (i).INV_WMS_TOTAL_TOLL,
+                              tt_rec (i).INV_WMS_TOTAL_SURCHARGES,
+                              tt_rec (i).INV_INVOICE_DESC,
+                              tt_rec (i).INV_NOTES,
+                              tt_rec (i).INV_RECALC_STATUS,
+                              SYSDATE,
+                              SYSDATE,
+                              cons_job_name);
+         EXCEPTION
+            WHEN OTHERS
+            THEN
+               FOR ind IN 1 .. SQL%BULK_EXCEPTIONS.COUNT
+               LOOP
+                  v_idx := SQL%BULK_EXCEPTIONS (IND).ERROR_INDEX;
+                  v_errno := SQL%BULK_EXCEPTIONS (IND).ERROR_CODE;
+                  v_err_msg := SQLERRM (-v_errno);
+                  v_err_msg :=
+                        v_err_msg
+                     || ' '
+                     || 'for INVOICE_NO '
+                     || tt_rec (v_idx).INV_INVOICE_NO
+                     || '~CARRIER_CODE: '
+                     || tt_rec (v_idx).INV_CARRIER_CODE
+                     || '~WAREHOUSE: '
+                     || tt_rec (v_idx).INV_WAREHOUSE;
+
+                  pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+
+                  UPDATE t_invoice_summary
+                     SET status = pkg_common_util.v_publish_error,
+                         MODIFICATION_DATE = SYSDATE,
+                         LAST_MODIFIED_BY = cons_job_name
+                   WHERE     status = v_publish_status_UI
+                         AND INVOICE_NO = tt_rec (v_idx).INV_INVOICE_NO
+                         AND WAREHOUSE_id = (select warehouse_id from t_warehouse where warehouse_code=tt_rec (v_idx).inv_WAREHOUSE);
+               END LOOP;
+         END;
+
+         COMMIT;
+      END LOOP;
+
+      CLOSE cur_fia_vw;
+
+      pr_update_fia_tables (v_procedure_name, v_publish_status_UI, pkg_common_util.v_publish_comp);
+
+      COMMIT;
+
+
+         pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_errno := SQLCODE;
+         v_err_msg := SQLERRM;
+
+         IF cur_fia_vw%ISOPEN
+         THEN
+            CLOSE cur_fia_vw;
+         END IF;
+
+          pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END pr_PUBLISH_inv_summary;
+
+
+
+
+   PROCEDURE pr_main
+   IS
+      /***************************************************************************************************************************************************
+            NAME:       pr_main
+            PURPOSE:    This procedure call all the procedures
+            REVISIONS:
+            VER            DATE                   AUTHOR             DESCRIPTION
+            ---------  ----------            ---------------     ------------------------------------
+            1.0        10/23/2018                 Sarath               Created this Procedure.
+       ****************************************************************************************************************************************************/
+
+      v_check_job          VARCHAR2 (10);
+
+      v_start_time         NUMBER;
+      v_event_id           NUMBER;
+
+      v_procedure_name          VARCHAR2 (10);
+      v_no_of_rec_proces   NUMBER;
+   BEGIN
+      v_procedure_name := 'PR_MAIN';
+
+      v_exec_time := 0;
+      v_event_id := sq_EVENT_ID.NEXTVAL;
+      v_no_of_rec_proces := 0;
+      v_job_id:=sq_job_id.nextval;
+
+      v_check_job := fn_check_job;
+
+      IF v_check_job = 'N'
+      THEN
+         UPDATE t_job
+            SET current_status = 'Y',
+                  start_time=sysdate,
+                  end_time=null,remarks='from UI'
+          WHERE job_id = 4;
+
+         COMMIT;
+
+        pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+
+         pr_publish_shipments;
+         pr_publish_orders;
+         pr_publish_cartons;
+         --pr_publish_inv_shipments;
+         --pr_publish_inv_carton;
+         --pr_publish_inv_orders;
+         --pr_publish_inv_summary;
+
+
+
+   pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+
+         UPDATE t_job
+            SET current_status = 'N',
+                  end_time=SYSDATE
+          WHERE job_id = 4;
+
+         COMMIT;
+      --Check if any errors are there in the error log table and send email notification for both success and failure
+
+           --Check if any errors are there in the error log table and send email notification for both success and failure
+            pkg_common_util.pr_email_message (
+               p_jobname          => pkg_common_util.v_mail_job_name_pblsh,
+               p_error_process    => pkg_common_util.v_error_process_pblsh,
+               p_process_id       => v_job_id,
+               p_interface_name   => v_interface_name);
+
+            pkg_common_util.pr_email_message_cl_tk (
+               p_jobname          => pkg_common_util.v_mail_job_name_pblsh,
+               p_error_process    => pkg_common_util.v_error_process_pblsh,
+               p_process_id       => v_job_id,
+               p_interface_name   => v_interface_name);
+
+      ELSE
+       pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_running,
+         p_process_name      => v_interface_name);
+
+
+      END IF;
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         RAISE;
+   END pr_main;
+END PKG_FIAR_PUBLISH_UI;

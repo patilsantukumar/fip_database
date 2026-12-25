@@ -1,0 +1,354 @@
+create or replace PACKAGE BODY pkg_ion_user_group
+IS 	
+	PROCEDURE sp_ion_group_mapping_main
+	(
+		pi_job_id						IN VARCHAR2,--I-For Insertion,D--Delete,U--Update
+		pi_ion_usergrp_id				IN t_ion_usergrp_map.ion_usergrp_id%TYPE,
+		pi_market_name					IN t_ion_usergrp_map.user_group%TYPE,
+		pi_role_id						IN t_ion_usergrp_map.role_id%TYPE,
+		pi_ion							IN t_ion_usergrp_map.ion%TYPE,
+		pi_mot_id						IN t_ion_usergrp_map.mot_id%TYPE,
+		pi_sail_type_id					IN t_ion_usergrp_map.sail_type_id%TYPE,
+		pi_user							IN t_ion_usergrp_map.created_by%TYPE,
+		po_response						OUT VARCHAR2
+	)
+	IS 	
+		lv_status						t_ion_usergrp_map.ion_usergrp_id%TYPE;
+		lr_ion_group_rec				t_ion_usergrp_map%ROWTYPE;		
+		le_exception					EXCEPTION;
+		lv_error_message				VARCHAR2(1000);
+		lv_count						NUMBER;
+	BEGIN 	
+		BEGIN 
+			--Job Flag Check
+			IF NVL(pi_job_id,'-') NOT IN ('I','D','U') THEN 
+				po_response:='In-Valid Job Flag';
+				RAISE le_exception;
+			END IF;
+			
+			IF pi_ion_usergrp_id IS NULL AND pi_job_id IN ('D','U') THEN 
+				po_response:='ION Group Mapping Id should be mandatory for Delete and Update';
+				RAISE le_exception; 
+			END IF;
+			
+			IF pi_market_name IS NULL THEN 
+				po_response:='User Group Should not be Empty';
+				RAISE le_exception; 				
+			END IF;
+			
+			IF pi_role_id IS NULL THEN 
+				po_response:='Role id should not be empty';
+				RAISE le_exception; 				
+			END IF;	
+
+			IF pi_ion IS NULL THEN 
+				po_response:='ION should not be empty';
+				RAISE le_exception; 				
+			END IF;		
+
+			IF pi_mot_id IS NULL THEN 
+				po_response:='Mot should not be empty';
+				RAISE le_exception; 				
+			END IF;				
+			
+			SELECT COUNT(1) INTO lv_count FROM t_shipmode WHERE ship_mode_id=pi_mot_id AND active_status='Y';
+			
+			IF lv_count=0 THEN 
+				po_response:='Please Provide Valid Mot';
+				RAISE le_exception; 				
+			END IF;
+			
+			IF pi_mot_id<>1 AND pi_sail_type_id IS NULL THEN 
+				po_response:='Sail type is Mandatory For Non Ocean Mode';
+				RAISE le_exception;				
+			END IF;
+			
+			IF pi_mot_id=1 AND NVL(pi_sail_type_id,0)<>0 THEN 
+				po_response:='Sail type is Not Applicable For Ocean Mode';
+				RAISE le_exception;				
+			END IF;		
+
+			IF 	pi_mot_id<>1 AND pi_sail_type_id IS NOT NULL THEN				
+				SELECT COUNT(1) INTO lv_count FROM t_sailtype WHERE sail_type_id=pi_sail_type_id AND active_status='Y';				
+				IF lv_count=0 THEN 
+					po_response:='Please Provide Valid Sail Type';
+					RAISE le_exception; 				
+				END IF;				
+			END IF;
+			
+			
+			--Ion Group Map id Checking
+			IF pi_job_id IN ('U','D') THEN 
+				lv_status:=fn_check_ion_grp_map_id_exists(pi_ion_usergrp_id);
+				
+				IF lv_status<>gv_return_success THEN 
+					po_response:='Please provide valid ION Group Map id for Edit and Delete';					
+					RAISE le_exception;
+				END IF;
+			END IF;	
+			
+			--Already Combination exists in T_VENDOR_MAP
+			IF pi_job_id IN ('I','U') THEN 		
+				lv_status:=fn_check_ion_group_combination
+					(
+						pi_job_id					=> pi_job_id,
+						pi_ion_usergrp_id			=> pi_ion_usergrp_id,
+						pi_market_name				=> pi_market_name,
+						pi_role_id					=> pi_role_id,
+						pi_ion						=> pi_ion,
+						pi_mot_id					=> pi_mot_id,
+						pi_sail_type_id				=> CASE WHEN pi_mot_id=1 THEN -1 ELSE pi_sail_type_id END,
+						po_error_message			=> lv_error_message
+					);		
+				
+				IF lv_status <>gv_return_success THEN 
+					po_response:='Same combination already presents in ION User Group Map';					
+					RAISE le_exception;
+				END IF;
+			
+				
+				lr_ion_group_rec.ion					:= pi_ion;
+				lr_ion_group_rec.user_group				:= pi_market_name;
+				lr_ion_group_rec.role_id				:= pi_role_id;
+				lr_ion_group_rec.mot_id					:= pi_mot_id;
+				lr_ion_group_rec.sail_type_id			:= CASE WHEN pi_mot_id=1 THEN NULL ELSE pi_sail_type_id END;
+				lr_ion_group_rec.active_status			:= 'Y';
+				lr_ion_group_rec.ion_usergrp_id			:= CASE WHEN pi_job_id='I' THEN seq_ion_usergrp_id.NEXTVAL ELSE pi_ion_usergrp_id END;
+				lr_ion_group_rec.created_date			:= SYSDATE;
+				lr_ion_group_rec.modified_date			:= SYSDATE;
+				lr_ion_group_rec.created_by				:= pi_user;
+				lr_ion_group_rec.modified_by			:= pi_user;
+				
+				IF pi_job_id='I' THEN 
+					lv_status:=fn_insert_ion_group_map(lr_ion_group_rec,lv_error_message);
+					IF lv_status<>gv_return_success THEN 
+						po_response:='Unable to Insert the combination';						
+						RAISE le_exception;				
+					END IF;
+				ELSE
+					lv_status:=fn_update_ion_group_map(pi_ion_usergrp_id,lr_ion_group_rec,lv_error_message);
+					IF lv_status<>gv_return_success THEN 
+						po_response:='Unable to Update the combination';						
+						RAISE le_exception;			
+					END IF;				
+				END IF;
+				
+				--Insert/Update the 
+			ELSIF pi_job_id='D' THEN 
+				lv_status:=fn_delete_ion_group_map(pi_ion_usergrp_id,pi_user,lv_error_message);
+				IF lv_status<>gv_return_success THEN 
+					po_response:='Unable to Delete the combination';
+					RAISE le_exception;			
+				END IF;
+			END IF;	
+		EXCEPTION 
+			WHEN le_exception THEN 
+				ROLLBACK;
+				pkg_common_util.pr_error_log
+				(
+					p_event_id        => NULL,
+					p_error_type      => pkg_common_util.v_technical_error,
+					p_error_process   => pkg_common_util.v_inb_err_process_inld,
+					p_log_level       => pkg_common_util.v_error_5,
+					p_log_message     => po_response||'-----'||lv_error_message,
+					p_created_by      => gv_package_name
+				);				
+				RETURN;
+			WHEN OTHERS THEN 
+				ROLLBACK;
+				pkg_common_util.pr_error_log
+				(
+					p_event_id        => NULL,
+					p_error_type      => pkg_common_util.v_technical_error,
+					p_error_process   => pkg_common_util.v_inb_err_process_inld,
+					p_log_level       => pkg_common_util.v_error_5,
+					p_log_message     => po_response||'-----'||lv_error_message,
+					p_created_by      => gv_package_name
+				);	
+				po_response:='Unable to Process your request currently...';	
+				RETURN;
+		END;		
+			
+		po_response:='Success';
+		COMMIT;
+		
+		--Update all affected invoices for Insertion and Updation
+		IF pi_job_id IN ('I','U') THEN 
+			sp_affected_invoices(lr_ion_group_rec.ion_usergrp_id,pi_role_id);
+		END IF;	
+	
+	EXCEPTION 
+		WHEN OTHERS THEN 
+			NULL;
+	END sp_ion_group_mapping_main;			
+	
+	
+	FUNCTION fn_check_ion_grp_map_id_exists
+	(
+		pi_ion_usergrp_id				IN t_ion_usergrp_map.ion_usergrp_id%TYPE
+	) RETURN NUMBER
+	IS 
+		lv_ion_usergrp_id					t_ion_usergrp_map.ion_usergrp_id%TYPE;
+	BEGIN 
+		SELECT  ion_usergrp_id INTO lv_ion_usergrp_id 
+		FROM 	t_ion_usergrp_map
+		WHERE   active_status='Y'
+				AND ion_usergrp_id = pi_ion_usergrp_id;
+				
+		RETURN gv_return_success;
+		
+	EXCEPTION
+		WHEN NO_DATA_FOUND THEN 
+			RETURN gv_return_no_data_found;
+		WHEN OTHERS THEN 
+			RETURN gv_return_exception;	
+	END fn_check_ion_grp_map_id_exists;	
+	
+	FUNCTION fn_check_ion_group_combination
+	(		
+		pi_job_id						IN VARCHAR2,
+		pi_ion_usergrp_id				IN t_ion_usergrp_map.ion_usergrp_id%TYPE,
+		pi_market_name					IN t_ion_usergrp_map.user_group%TYPE,
+		pi_role_id						IN t_ion_usergrp_map.role_id%TYPE,		
+		pi_ion							IN t_ion_usergrp_map.ion%TYPE,
+		pi_mot_id						IN t_ion_usergrp_map.mot_id%TYPE,
+		pi_sail_type_id					IN t_ion_usergrp_map.sail_type_id%TYPE,
+		po_error_message				OUT VARCHAR2		
+	) RETURN NUMBER
+	IS 
+		lv_count						NUMBER;
+	BEGIN 
+		
+		--Job id is I means fresh combination, U means update the record and same combination should not present in other ION Group map id
+		EXECUTE IMMEDIATE 'SELECT COUNT(1) FROM t_ion_usergrp_map 	
+		WHERE  UPPER(TRIM(user_group))=:1 AND role_id=:2 AND mot_id=:3 AND active_status=''Y'' AND NVL(sail_type_id,-1)=:4
+		AND ion_usergrp_id<>:5 AND ion=:6' 
+		INTO lv_count USING UPPER(TRIM(pi_market_name)),pi_role_id,pi_mot_id,pi_sail_type_id,CASE WHEN pi_job_id='I' THEN -1 ELSE pi_ion_usergrp_id END,pi_ion;
+		
+		--Update case
+		IF lv_count<>0 THEN 
+			RETURN gv_return_failed;
+		END IF;
+		
+		--Insert Case
+		RETURN gv_return_success;
+	
+	EXCEPTION 
+		WHEN OTHERS THEN 
+			po_error_message:='ION Group Combination Checking:'||SUBSTR(SQLERRM,1,500);
+			RETURN gv_return_exception;
+	END fn_check_ion_group_combination;		
+	
+	FUNCTION fn_insert_ion_group_map	
+	(
+		pi_ion_group_rec				IN t_ion_usergrp_map%ROWTYPE,
+		po_error_message				OUT VARCHAR2
+	) RETURN NUMBER
+	IS 	
+	BEGIN 
+		INSERT INTO t_ion_usergrp_map VALUES pi_ion_group_rec;	
+		RETURN gv_return_success;		
+	EXCEPTION 
+		WHEN OTHERS THEN 
+			po_error_message:='ION Group Mapping Data Insertion:'||SUBSTR(SQLERRM,1,500);
+			RETURN gv_return_exception;
+	END fn_insert_ion_group_map;		
+	
+	FUNCTION fn_update_ion_group_map
+	(
+		pi_ion_usergrp_id				IN t_ion_usergrp_map.ion_usergrp_id%TYPE,
+		pi_ion_group_rec				IN t_ion_usergrp_map%ROWTYPE,
+		po_error_message				OUT VARCHAR2
+	) RETURN NUMBER
+	IS 	
+	BEGIN 
+		UPDATE t_ion_usergrp_map 
+		SET    ion	 		= 	pi_ion_group_rec.ion,					   
+			   user_group	=	pi_ion_group_rec.user_group,				   
+			   role_id 		=	pi_ion_group_rec.role_id,			   
+			   mot_id 		=	pi_ion_group_rec.mot_id,				   
+			   sail_type_id	=	pi_ion_group_rec.sail_type_id,					   
+			   modified_date =	pi_ion_group_rec.modified_date,					   				   
+			   modified_by	 = 	pi_ion_group_rec.modified_by				   
+		WHERE  ion_usergrp_id =pi_ion_usergrp_id;
+		
+		RETURN gv_return_success;
+	
+	EXCEPTION 
+		WHEN OTHERS THEN 
+			po_error_message:='ION Group Mapping Data Updation:'||SUBSTR(SQLERRM,1,500);
+			RETURN gv_return_exception;
+	END fn_update_ion_group_map;		
+	
+	FUNCTION fn_delete_ion_group_map
+	(
+		pi_ion_usergrp_id				IN t_ion_usergrp_map.ion_usergrp_id%TYPE,
+		pi_user							IN t_ion_usergrp_map.created_by%TYPE,
+		po_error_message				OUT VARCHAR2
+	) RETURN NUMBER
+	IS 
+	
+	BEGIN 
+		UPDATE t_ion_usergrp_map SET active_status='N',modified_date=SYSDATE,modified_by=pi_user WHERE ion_usergrp_id=pi_ion_usergrp_id;
+		RETURN gv_return_success;
+	
+	EXCEPTION 
+		WHEN OTHERS THEN 
+			po_error_message:='ION Group Map Deletion:'||SUBSTR(SQLERRM,1,500);
+			RETURN gv_return_exception;
+	END fn_delete_ion_group_map;		
+	
+	PROCEDURE sp_affected_invoices
+	(
+		pi_ion_usergrp_id				IN t_ion_usergrp_map.ion_usergrp_id%TYPE,
+		pi_role_id						IN t_ion_usergrp_map.role_id%TYPE
+	)
+	IS 
+	BEGIN
+		UPDATE t_inb_invoice inv
+		SET  market_user_grp_id=pi_role_id,
+			 modification_date=SYSDATE,
+			 last_modified_by = 'PKG_ION_USER_GROUP'		
+		WHERE inv.inv_version = pkg_common_util.v_inb_inv_version_def
+			  AND inv.active_status='Y'
+			  AND inv.market_user_grp_id IS NOT NULL 
+			  AND inv.market_user_grp_id<>pi_role_id
+			  AND inv.status NOT IN 246
+			  AND inv.invoice_status IN (5,7,8,12) -- Only consider Assigned/Disputed/CN Requested/Auto Approved CN Request
+		AND EXISTS (
+			SELECT 1
+			FROM   t_ion_usergrp_map ion,t_inb_inv_po po
+			WHERE  ion.ion_usergrp_id = pi_ion_usergrp_id
+				   AND ion.active_status='Y'
+				   AND po.inv_id=inv.inv_id 
+				   AND po.ion=ion.ion 
+				   AND inv.ship_mode_id = ion.mot_id 
+				   AND NVL(inv.sail_type_id,-1)=NVL(ion.sail_type_id,-1)
+		);
+		COMMIT;			
+		
+				pkg_common_util.pr_error_log
+				(
+					p_event_id        => NULL,
+					p_error_type      => pkg_common_util.v_technical_error,
+					p_error_process   => pkg_common_util.v_inb_err_process_inld,
+					p_log_level       => pkg_common_util.v_error_5,
+					p_log_message     => 'pi_role_id;'||pi_role_id||'-----pi_ion_usergrp_id'||pi_ion_usergrp_id,
+					p_created_by      => gv_package_name
+				);			
+		
+	EXCEPTION 
+		WHEN OTHERS THEN 
+			pkg_common_util.pr_error_log
+				(
+					p_event_id        => NULL,
+					p_error_type      => pkg_common_util.v_technical_error,
+					p_error_process   => pkg_common_util.v_inb_err_process_inld,
+					p_log_level       => pkg_common_util.v_error_5,
+					p_log_message     => 'pi_role_id;'||pi_role_id||'-----pi_ion_usergrp_id'||pi_ion_usergrp_id||'---'||sqlerrm,
+					p_created_by      => gv_package_name
+				);	
+	END sp_affected_invoices;		
+	
+	
+END pkg_ion_user_group;

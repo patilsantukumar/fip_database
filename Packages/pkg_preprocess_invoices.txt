@@ -1,0 +1,97 @@
+create or replace PACKAGE     PKG_PREPROCESS_INVOICES
+AS
+  
+   PROCEDURE preprocess_ups_inv;
+
+   PROCEDURE preprocess_dpd_inv;
+
+   PROCEDURE preprocess_nol_inv;
+
+   PROCEDURE preprocess_dhl_inv;
+
+   PROCEDURE preprocess_dhlr_inv;
+
+   PROCEDURE preprocess_gwe_inv;
+
+   PROCEDURE preprocess_dac_inv;
+
+   PROCEDURE preprocess_ewl_inv;
+
+   -- Added procedures to handle Raben and bulk uploads for FIA 2.2
+   PROCEDURE preprocess_rab_inv;
+
+   PROCEDURE preprocess_upload_inv;
+   -----
+
+   PROCEDURE pr_load_ups_inv;
+
+   PROCEDURE pr_load_dpd_inv;
+
+   PROCEDURE pr_load_nol_inv;
+
+   PROCEDURE pr_load_dhl_inv;
+
+   PROCEDURE pr_load_dhlr_inv;
+
+   PROCEDURE pr_load_gwe_inv;
+
+   PROCEDURE pr_load_dac_inv;
+
+   PROCEDURE pr_load_ewl_inv;
+
+   -- Added procedures to handle Raben and bulk uploads for FIA 2.2
+
+   PROCEDURE pr_load_rab_inv;
+
+   PROCEDURE pr_load_upload_inv;
+
+   ---
+
+   PROCEDURE pr_ups_main;
+
+   PROCEDURE pr_dpd_main;
+
+   PROCEDURE pr_nol_main;
+
+   PROCEDURE pr_dhl_main;
+
+   PROCEDURE pr_dhlr_main;
+
+   PROCEDURE pr_gwe_main;
+
+   PROCEDURE pr_dac_main;
+
+   PROCEDURE pr_ewl_main;
+
+   -- Added procedures to handle Raben and bulk uploads for FIA 2.2
+   PROCEDURE pr_rab_main;
+
+   PROCEDURE pr_upload_main;
+   ---
+
+   FUNCTION fn_return_carrier
+   (
+        pi_acc_no                                IN     VARCHAR2,
+        pi_rel_carrier_acc_no         IN     VARCHAR2,
+        pi_col_carrier_acc_no         IN  VARCHAR2
+   ) RETURN VARCHAR2;
+
+   FUNCTION fn_return_carrier_dpd
+   (
+        pi_acc_no                     IN  VARCHAR2,
+        pi_chr_carrier_acc_no         IN  VARCHAR2,
+        pi_cls_carrier_acc_no         IN  VARCHAR2,
+        pi_seu_carrier_acc_no         IN  VARCHAR2
+   ) RETURN VARCHAR2;
+
+	FUNCTION fn_return_charge_base_costtype
+	(
+		pi_shiptype_id				IN NUMBER,
+		pi_carrier					IN NUMBER,
+		pi_code						IN VARCHAR2,
+		pi_text						IN VARCHAR2,
+		pi_charge_type				IN VARCHAR2,
+		pi_flow_id					IN NUMBER
+	) RETURN NUMBER;
+
+END PKG_PREPROCESS_INVOICES;

@@ -1,0 +1,47 @@
+create or replace PACKAGE PKG_LOAD_INB_INV_VERIFICATION
+AS
+   /******************************************************************************
+      NAME:       PKG_LOAD_INB_INV_VERIFICATION
+      PURPOSE: Invoice Verification includes calculation of cost based on the data in the invoice and the
+      agreed upon rates, and comparing the invoiced cost with the calculated costs.
+
+      REVISIONS:
+      Ver        Date        Author           Description
+      ---------  ----------  ---------------  ------------------------------------
+      1.0        12/7/2015      Venkata Sudheer       1. Created this package.
+   ******************************************************************************/
+
+
+   /*  Procedure to perform Invoice revalidate for the invoice requested by User
+      1) Create Jobid and EventId
+      2) Update the requested invoices list to Job Id created
+      3) Execute Cost Split Procedure for the invoices requested by User
+      4) Perform CostType Validation  for the invoices requested by User
+      5) Perform Cost Calculation for the invoices requested by User
+      6) Match the invoicedCost with CalculatedCost and update Invoice status and Notes accordingly
+      7) Check Legal requirements for the invoices requested by User
+      8) Update the recalculation status post completion of all the invoice steps
+   */
+
+         PROCEDURE pr_revalidate_invoice(p_inv_list VARCHAR2 ,
+                                         p_user_id VARCHAR2) ;
+
+
+   /* Batch procedure to pick all the eligible
+      1) Checks the Job status and Enable Status. Creates new event if job is enabled and not currently running
+      2) Create Jobid and EventId
+      3) Update the eligible invoices to Job Id created
+      4) Execute Cost Split Procedure for the invoices with JobId updated
+      5) Perform CostType Validation  for the invoices with JobId updated
+      6) Perform Cost Calculation for the invoices with JobId updated
+      7) Match the invoicedCost with CalculatedCost and update Invoice status and Notes accordingly
+      8) Check Legal requirements for the invoices with JobId updated
+   */
+          PROCEDURE pr_inv_verification_main ;
+
+	/* CR 61.1 Procedure to update linked invoices status which are in Assigned to CN Auto Requested
+	   when invoices are manually approved
+	*/
+	PROCEDURE pr_process_linked_inv(p_inv_list VARCHAR2);
+
+END PKG_LOAD_INB_INV_VERIFICATION;

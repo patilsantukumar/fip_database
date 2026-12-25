@@ -1,0 +1,25 @@
+create or replace PACKAGE pkg_load_inb_shipments_cm
+IS
+   /*-------------------------------------------------------------------------------------------------
+         NAME        : PKG_LOAD_INB_SHIPMENTS
+         PURPOSE     : This package is used for Pre Processing and Loading of Shipment Inbound Data
+         REVISIONS   :
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------        -----------------------
+         1.0        03/05/2022                Udayasree          CREATED THIS PACKAGE SPEC
+      -------------------------------------------------------------------------------------------------*/
+    /* Procedure to initiate Job for Shipment preprocessing and Loading */
+    PROCEDURE pr_shipment_process_controller;
+
+    /*Procedure to validate the data in Shipment staging tables and fetch the required data for loading */
+    PROCEDURE pr_preprocess_shipments;
+
+    /*Procedure to load the preprocessed data from shipment staging tables to main tables */
+    PROCEDURE pr_load_shipments;
+    /*Procedure to deactivate old shipments as part of RFC-276 */
+    PROCEDURE pr_disable_shipment;
+
+    /*This function fetched the max shp version available*/
+    FUNCTION get_max_shp_version_by_shipment_id (inputShipmentId IN VARCHAR2) RETURN NUMBER;
+
+END pkg_load_inb_shipments_cm;

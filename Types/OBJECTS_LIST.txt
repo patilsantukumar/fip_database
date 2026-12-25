@@ -1,0 +1,1 @@
+create or replace TYPE       "OBJECTS_LIST"                                          IS TABLE OF VARCHAR2(32767)

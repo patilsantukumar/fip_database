@@ -1,0 +1,400 @@
+create or replace PROCEDURE OUTBOUND_ALERTS_SAP
+IS
+	lv_mail_from		varchar2(100) := 'FIP_IT_Support@adidas-group.com';
+	lv_mail_server		varchar2(30);
+	lv_mail_footer		constant varchar2(1000) := '</font></body></html>';
+	lv_recip			VARCHAR2(1000);
+	lv_sys_date			DATE:=SYSDATE;
+	lv_shpmnt_cnt		NUMBER;
+	lv_err_msg			VARCHAR2(1000);
+	
+	v_connection		UTL_SMTP.connection;
+	-- mime blocks (the sections of the email body that can become attachments)
+	-- must be delimited by a string, this particular string is just an example
+	c_mime_boundary		CONSTANT VARCHAR2(256) := '-----AABCDEFBBCCC0123456789DE';
+	
+	TYPE rec_inv_type IS RECORD 
+	(
+		sno				NUMBER,
+		category_name	VARCHAR2(200),
+		start_date		varchar2(50),
+		end_date		varchar2(50),
+		message			VARCHAR2(400)
+	);	
+	
+	TYPE nt_notification_message	IS TABLE OF rec_inv_type;
+	nt_notification_message_val		nt_notification_message:=nt_notification_message();
+	
+	
+	lv_count			NUMBER;
+	lv_dn_count			NUMBER;
+	lv_no_rec			NUMBER;
+	pi_err_ship_file	VARCHAR2(100):='Failed_Shipments_'||TO_CHAR(SYSTIMESTAMP,'DD-MON-YYYY HH24:MI:SS');
+	pi_err_dn_file		VARCHAR2(100):='Empty_Shipments_'||TO_CHAR(SYSTIMESTAMP,'DD-MON-YYYY HH24:MI:SS');
+	pi_file_ext			VARCHAR2(20):='csv';
+	lv_database_type	VARCHAR2(20):= CASE WHEN sys_context('USERENV','DB_NAME')='FIA_P' THEN 'Prod' 
+											WHEN sys_context('USERENV','DB_NAME')='FIA_T' THEN 'Test'
+											WHEN sys_context('USERENV','DB_NAME')='OSDEV' THEN 'Dev' ELSE 'Other' END;
+BEGIN 
+	--Mailing Server
+	SELECT key_value
+	INTO   lv_mail_server
+	FROM   t_fia_config
+	WHERE  key_category = 'EMAIL' AND key_name = 'HOST_NAME';	
+	
+	BEGIN
+		--lv_recip:='sarath.nellore@externals.adidas.com,Nagamounica_N@infosys.com';
+		SELECT key_value
+		INTO   lv_recip
+		FROM   t_fia_config
+		WHERE  key_category = 'OB_SAP_ALERTS_RECIEVER_MAILS' AND key_name = 'RECIEVERS';
+	EXCEPTION 
+		WHEN OTHERS THEN 
+			lv_recip:='sarath.nellore@externals.adidas.com';
+	END;	
+
+		SELECT key_name, REPLACE(key_value,'#DATE',lv_sys_date)
+		INTO   lv_shpmnt_cnt, lv_err_msg 
+		FROM   t_fia_config
+		WHERE  key_category = 'OB_SAP_SHPMNT_COUNT';		 
+
+        SELECT COUNT(DISTINCT STG.DELIVERY_NOTE_NO) INTO lv_count
+                 FROM T_WMS_ORDER_STG STG 
+                 WHERE  STG.WAREHOUSE IN (SELECT W.WAREHOUSE_CODE FROM T_WAREHOUSE W WHERE W.WAREHOUSE_SAP='Y')
+                 AND TRUNC(STG.CREATION_DATE)>=TRUNC(lv_sys_date);
+
+		lv_no_rec:=nt_notification_message_val.COUNT;
+		lv_no_rec:=lv_no_rec+1;
+		nt_notification_message_val.EXTEND;
+		nt_notification_message_val(lv_no_rec).sno:=1;
+		nt_notification_message_val(lv_no_rec).category_name:='No. of DNs loaded today';
+		nt_notification_message_val(lv_no_rec).start_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+		nt_notification_message_val(lv_no_rec).end_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+		nt_notification_message_val(lv_no_rec).message:=CASE WHEN lv_count=0 THEN 'No Data Found' ELSE lv_count||'' END;	
+		
+		
+		
+		IF lv_count < lv_shpmnt_cnt THEN
+				v_connection := UTL_SMTP.open_connection(lv_mail_server);
+			UTL_SMTP.helo(v_connection, lv_mail_server);
+			UTL_SMTP.mail(v_connection, lv_mail_from);
+			
+			For i IN (SELECT ''||(column_value)||'' rec FROM  xmltable(('"'|| REPLACE(lv_recip, ',', '","')|| '"')))
+			LOOP
+				UTL_SMTP.rcpt(v_connection, i.rec);
+			END LOOP;	
+			UTL_SMTP.open_data(v_connection);
+			
+			UTL_SMTP.write_data(v_connection, 'From: ' || lv_mail_from || UTL_TCP.crlf);
+			UTL_SMTP.write_data(v_connection, 'To: ' || lv_recip || UTL_TCP.crlf);
+			
+			
+			UTL_SMTP.write_data(v_connection, 'Subject: FIP Outbound SAP Shipment Checks - '||lv_database_type||' - ' ||TO_CHAR(SYSTIMESTAMP,'DD-MON-YYYY HH24:MI:SS') || UTL_TCP.crlf);			
+			
+			UTL_SMTP.write_data(v_connection, 'MIME-Version: 1.0' || UTL_TCP.crlf);
+			UTL_SMTP.write_data(v_connection, 'Content-Type: multipart/mixed; boundary="' || c_mime_boundary || '"' || UTL_TCP.crlf);
+
+			UTL_SMTP.write_data(v_connection,'This is a multi-part message in MIME format.' || UTL_TCP.crlf);
+			UTL_SMTP.write_data(v_connection, '--' || c_mime_boundary || UTL_TCP.crlf);
+			
+			UTL_SMTP.write_data(v_connection, 'Content-Type: text/html "' || UTL_TCP.crlf||  UTL_TCP.crlf);
+			UTL_SMTP.write_data(v_connection, 'Hi Team,</BR></BR>');
+
+			UTL_SMTP.write_data(v_connection, 'Number of Shipments loaded on '||lv_sys_date||' : '||'<b>'||lv_count||'</b>');
+			UTL_SMTP.write_data(v_connection, '</BR></BR>');	
+			UTL_SMTP.write_data(v_connection, lv_err_msg||'<b>'||lv_shpmnt_cnt||'</b>');
+			UTL_SMTP.write_data(v_connection, '</BR>');	
+			UTL_SMTP.write_data(v_connection, '</BR></BR>Thanks &'||' Regards,');		
+			utl_smtp.write_data(v_connection,'</BR>FIP IT Support Automation Team</BR></BR>');
+			UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);
+			UTL_SMTP.write_data(v_connection, '--' || c_mime_boundary || '--' || UTL_TCP.crlf);	
+			utl_smtp.close_data(v_connection);
+			utl_smtp.quit(v_connection);
+		END IF;
+		
+				
+		SELECT COUNT(DISTINCT STG.DELIVERY_NOTE_NO) INTO lv_dn_count
+			 FROM T_WMS_ORDER_STG STG 
+			 WHERE  STG.WAREHOUSE IN (SELECT W.WAREHOUSE_CODE FROM T_WAREHOUSE W WHERE W.WAREHOUSE_SAP='Y')
+			 AND STG.SHIPMENT_NO IS NULL 
+			 AND TRUNC(STG.CREATION_DATE)>=TRUNC(lv_sys_date);
+			 
+
+
+		lv_no_rec:=nt_notification_message_val.COUNT;
+		lv_no_rec:=lv_no_rec+1;
+		nt_notification_message_val.EXTEND;
+		nt_notification_message_val(lv_no_rec).sno:=2;
+		nt_notification_message_val(lv_no_rec).category_name:='DN loaded with Empty Shipment No';
+		nt_notification_message_val(lv_no_rec).start_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+		nt_notification_message_val(lv_no_rec).end_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+		nt_notification_message_val(lv_no_rec).message:=CASE WHEN lv_dn_count=0 THEN 'No Data Found' ELSE lv_dn_count||'' END;
+		
+	
+		SELECT COUNT(DISTINCT SHIPMENT_NO) INTO lv_count FROM (
+			SELECT STG.SHIPMENT_NO
+			FROM T_WMS_SHIPMENT_STG STG
+			LEFT OUTER JOIN T_WMS_CARTON_STG crt  ON STG.SHIPMENT_NO = crt.SHIPMENT_NO
+			LEFT OUTER JOIN T_WMS_ORDER_STG  ordr ON STG.SHIPMENT_NO = ordr.SHIPMENT_NO
+			WHERE TRUNC(STG.CREATION_DATE)>=TRUNC(lv_sys_date)
+				  AND STG.WAREHOUSE IN (SELECT WAREHOUSE_CODE FROM T_WAREHOUSE WHERE WAREHOUSE_SAP='Y')
+				  AND (crt.SHIPMENT_NO IS NULL OR crt.CARTON_NO IS NULL OR crt.PLT_ID IS NULL 
+				  OR crt.WEIGHT IS NULL OR crt.VOLUME IS NULL OR crt.TRACKING_NO IS NULL 
+				  OR crt.DELIVERY_NOTE_NO IS NULL OR crt.PALLET_CODE IS NULL 
+				  OR crt.CARRIER_CODE IS NULL OR crt.TOTAL_SKUS IS NULL OR crt.APP_SKU IS NULL 
+				  OR crt.FTW_SKU IS NULL OR crt.AG_SKU IS NULL OR crt.OTH_SKU IS NULL 
+				  OR crt.CARTON_TYPE IS NULL OR crt.MASTER_CARTON IS NULL OR crt.PARCEL_SHIPMENT IS NULL 
+				  OR crt.WAREHOUSE IS NULL OR crt.LOAD_NBR IS NULL OR crt.LOAD_DATE IS NULL OR crt.SHIP_VIA IS NULL 
+				  OR crt.CARTON_SIZE IS NULL
+				  OR ordr.SHIPMENT_NO IS NULL OR ordr.CARRIER_CODE IS NULL OR ordr.CARRIER_ID IS NULL OR ordr.CARRIER_ID=99
+				  OR crt.CARRIER_ID IS NULL OR crt.CARRIER_ID=99 OR ordr.WAREHOUSE_ID IS NULL OR ordr.WAREHOUSE_ID=99
+				  OR crt.WAREHOUSE_ID IS NULL OR crt.WAREHOUSE_ID=99)
+			);
+	
+		lv_no_rec:=nt_notification_message_val.COUNT;
+		lv_no_rec:=lv_no_rec+1;
+		nt_notification_message_val.EXTEND;
+		nt_notification_message_val(lv_no_rec).sno:=3;
+		nt_notification_message_val(lv_no_rec).category_name:='Shipments with missing mandatory fields';
+		nt_notification_message_val(lv_no_rec).start_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+		nt_notification_message_val(lv_no_rec).end_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+		nt_notification_message_val(lv_no_rec).message:=CASE WHEN lv_count=0 THEN 'No Data Found' ELSE lv_count||'' END;
+		
+	
+	
+		SELECT COUNT(DISTINCT STG.SHIPMENT_NO) INTO lv_count
+			 FROM T_WMS_SHIPMENT_STG STG 
+			 WHERE  STG.WAREHOUSE IN (SELECT W.WAREHOUSE_CODE FROM T_WAREHOUSE W WHERE W.WAREHOUSE_SAP='Y')
+			 AND (STG.CARRIER_ID IS NULL OR STG.CARRIER_ID =99)
+			 AND TRUNC(STG.CREATION_DATE)>=TRUNC(lv_sys_date);
+			 
+
+
+		lv_no_rec:=nt_notification_message_val.COUNT;
+		lv_no_rec:=lv_no_rec+1;
+		nt_notification_message_val.EXTEND;
+		nt_notification_message_val(lv_no_rec).sno:=4;
+		nt_notification_message_val(lv_no_rec).category_name:='Shipments with new carrier';
+		nt_notification_message_val(lv_no_rec).start_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+		nt_notification_message_val(lv_no_rec).end_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+		nt_notification_message_val(lv_no_rec).message:=CASE WHEN lv_count=0 THEN 'No Data Found' ELSE lv_count||'' END;
+		
+	
+	
+		SELECT COUNT(DISTINCT STG.SHIPMENT_NO) INTO lv_count
+			 FROM T_WMS_SHIPMENT_STG STG 
+			 WHERE  STG.WAREHOUSE IN (SELECT WAREHOUSE_CODE FROM T_WAREHOUSE WHERE WAREHOUSE_SAP='Y')
+			AND (STG.SHIP_VIA IS NULL 
+					OR (STG.SHIP_VIA NOT IN (SELECT DISTINCT S.SHIP_VIA FROM T_SHIPVIA_TO_SERVICE_MAPPING S)
+							AND STG.SHIP_VIA NOT IN (SELECT DISTINCT SH.SHIP_VIA FROM T_SHIPVIA_TO_SERVICE_MGL SH)))
+			 AND TRUNC(STG.CREATION_DATE)>=TRUNC(lv_sys_date);
+			 
+
+
+		lv_no_rec:=nt_notification_message_val.COUNT;
+		lv_no_rec:=lv_no_rec+1;
+		nt_notification_message_val.EXTEND;
+		nt_notification_message_val(lv_no_rec).sno:=5;
+		nt_notification_message_val(lv_no_rec).category_name:='Shipments with new ship_via';
+		nt_notification_message_val(lv_no_rec).start_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+		nt_notification_message_val(lv_no_rec).end_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+		nt_notification_message_val(lv_no_rec).message:=CASE WHEN lv_count=0 THEN 'No Data Found' ELSE lv_count||'' END;	
+	
+	
+	
+    v_connection := UTL_SMTP.open_connection(lv_mail_server);
+    UTL_SMTP.helo(v_connection, lv_mail_server);
+    UTL_SMTP.mail(v_connection, lv_mail_from);
+	
+	For i IN (SELECT ''||(column_value)||'' rec FROM  xmltable(('"'|| REPLACE(lv_recip, ',', '","')|| '"')))
+	LOOP
+		UTL_SMTP.rcpt(v_connection, i.rec);
+	END LOOP;	
+    UTL_SMTP.open_data(v_connection);	
+	
+    UTL_SMTP.write_data(v_connection, 'From: ' || lv_mail_from || UTL_TCP.crlf);
+    UTL_SMTP.write_data(v_connection, 'To: ' || lv_recip || UTL_TCP.crlf);
+	
+	
+		UTL_SMTP.write_data(v_connection, 'Subject: FIP Outbound SAP Shipment Checks - '||lv_database_type||' - ' ||TO_CHAR(SYSTIMESTAMP,'DD-MON-YYYY HH24:MI:SS') || UTL_TCP.crlf);
+	
+	
+    UTL_SMTP.write_data(v_connection, 'MIME-Version: 1.0' || UTL_TCP.crlf);
+    UTL_SMTP.write_data(v_connection, 'Content-Type: multipart/mixed; boundary="' || c_mime_boundary || '"' || UTL_TCP.crlf);
+
+    UTL_SMTP.write_data(v_connection,'This is a multi-part message in MIME format.' || UTL_TCP.crlf);
+    UTL_SMTP.write_data(v_connection, '--' || c_mime_boundary || UTL_TCP.crlf);
+	
+	UTL_SMTP.write_data(v_connection, 'Content-Type: text/html "' || UTL_TCP.crlf||  UTL_TCP.crlf);
+	UTL_SMTP.write_data(v_connection, 'Hi Team,</BR></BR>');
+
+	
+	UTL_SMTP.write_data(v_connection, 'Please find below the Shipment checks.');
+	UTL_SMTP.write_data(v_connection, '</BR>');	
+	UTL_SMTP.write_data(v_connection, '<H3><u>SHIPMENT CHECKS :</u></H3></BR>');
+
+	
+	UTL_SMTP.write_data(v_connection, UTL_TCP.crlf||UTL_TCP.crlf);		
+	UTL_SMTP.write_data(v_connection,'<table cellspacing="0" cellpadding="0" border = 1>');		
+	
+	UTL_SMTP.write_data(v_connection,
+		  '<H3><tr>'||
+		  '<td align="center" width="50" bgcolor="Lavender"><font face="Times New Roman"><b>'||'  S.No     </b>'||
+		  '<td align="center" width="400" bgcolor="Lavender"><font face="Times New Roman"><b>'||' Category </b>'||
+		  '<td align="center" width="200" bgcolor="Lavender"><font face="Times New Roman"><b>'||' Start Date </b>'||
+		  '<td align="center" width="200" bgcolor="Lavender"><font face="Times New Roman"><b>'||' End Date </b>'||
+		  '<td align="center" width="100" bgcolor="Lavender"><font face="Times New Roman"><b>'||' Message  </b>'||
+		  '</tr></H3>'||UTL_TCP.crlf
+	  )	;
+	IF nt_notification_message_val IS NOT NULL THEN 
+		FOR i IN nt_notification_message_val.FIRST..nt_notification_message_val.COUNT 
+		LOOP		
+			UTL_SMTP.write_data(v_connection,
+			  '<tr>'||
+			  '<td width="50"><font face="Times New Roman">'||nt_notification_message_val(i).sno||
+			  '<td width="400"><font face="Times New Roman">'||nt_notification_message_val(i).category_name||
+			  '<td width="200"><font face="Times New Roman">'||nt_notification_message_val(i).start_date||
+			  '<td width="200"><font face="Times New Roman">'||nt_notification_message_val(i).end_date||			  
+			  '<td width="100"><font face="Times New Roman">'||nt_notification_message_val(i).message||
+			  '</tr>'||UTL_TCP.crlf
+			  );				
+		END LOOP;
+
+	END IF;
+	utl_smtp.write_data(v_connection,'</table>');
+		
+	UTL_SMTP.write_data(v_connection, '</BR>For Shipments with error details, Please Refer attached CSV file : '||pi_err_ship_file||'.csv');
+	IF lv_dn_count>0 THEN
+    UTL_SMTP.write_data(v_connection, '</BR>For DNs with Empty Shipment No, Please Refer attached CSV file : '||pi_err_dn_file||'.csv');
+	END IF;
+	
+	UTL_SMTP.write_data(v_connection, '</BR></BR>Thanks &'||' Regards,');		
+	utl_smtp.write_data(v_connection,'</BR>FIP IT Support Automation Team</BR></BR>');
+	UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);	
+	
+	--START Failed Shipments
+		
+			UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);	
+			UTL_SMTP.write_data(v_connection, '--' || c_mime_boundary || UTL_TCP.crlf);	
+			-- Set up attachment header	
+			UTL_SMTP.write_data(v_connection,'Content-Disposition: attachment; filename="'|| pi_err_ship_file||'.'||pi_file_ext|| '"'|| UTL_TCP.crlf);
+			UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);		
+			UTL_SMTP.write_data(v_connection, 'FAILED SHIPMENTS,WAREHOUSE, CARRIER_CODE,SHIP_VIA,SHIPTYPE,SHIPMENT_ERRORS,ORDER_ERRORS,CARTON_ERRORS');	
+			UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);
+			
+			--Get Distinct Shipment No, WAREHOUSE, CARRIER_CODE, SHIP_VIA,SHIPTYPE, SHIPMENT_ERRORS,ORDER_ERRORS,CARTON_ERRORS from T_WMS_SHIPMENT_STG
+			FOR shp IN (
+                    SELECT DISTINCT SHIPMENT_NO, WAREHOUSE, CARRIER_CODE, SHIP_VIA, SHIPTYPE, RTRIM(SHIPMENT_ERRORS,'|') AS SHIPMENT_ERRORS,RTRIM(ORDER_ERRORS,'|') AS ORDER_ERRORS,RTRIM(CARTON_ERRORS,'|') AS CARTON_ERRORS FROM (
+                        
+                        (SELECT STG.SHIPMENT_NO,STG.WAREHOUSE, STG.CARRIER_CODE, STG.SHIP_VIA, STG.SHIPTYPE,
+                            CASE WHEN (STG.SHIPMENT_NO IS NULL) THEN 'Empty Shipment No |' END ||
+							CASE WHEN (STG.CARRIER_CODE IS NULL) THEN 'Empty Carrier |' END ||
+                            CASE WHEN (STG.CARRIER_CODE NOT IN (SELECT DISTINCT C.CARRIER_CODE FROM T_CARRIER C)) THEN ' New Carrier |' END ||
+                            CASE WHEN (STG.SHIP_VIA IS NULL) THEN ' Empty Shipvia |' END ||
+                            CASE WHEN (STG.SHIP_VIA NOT IN (SELECT DISTINCT S.SHIP_VIA FROM T_SHIPVIA_TO_SERVICE_MAPPING S)
+                                        AND STG.SHIP_VIA NOT IN (SELECT DISTINCT SH.SHIP_VIA FROM T_SHIPVIA_TO_SERVICE_MGL SH)) THEN ' New Shipvia |' END
+                            as SHIPMENT_ERRORS,						
+                            CASE WHEN crt.SHIPMENT_NO IS NULL THEN 'Data is not present'
+                                 ELSE CASE WHEN crt.CARTON_NO IS NULL THEN ' Carton No is missing |' END ||
+                                      CASE WHEN crt.WAREHOUSE IS NULL THEN ' Warehouse is missing |' END ||
+                                      CASE WHEN (crt.WAREHOUSE_ID=99) THEN ' New warehouse: '||crt.WAREHOUSE ||' |' END ||
+                                      CASE WHEN crt.CARRIER_CODE IS NULL THEN ' Carrier Code is missing |' END ||
+                                      CASE WHEN (crt.CARRIER_ID=99) THEN ' New carrier: '||crt.carrier_code||' |' END ||
+                                      CASE WHEN crt.PLT_ID IS NULL THEN ' Pallet Id is missing |' END ||
+                                      CASE WHEN crt.WEIGHT IS NULL THEN ' Weight is missing |' END ||
+                                      CASE WHEN crt.VOLUME IS NULL THEN ' Volume is missing |' END ||
+                                      CASE WHEN crt.TRACKING_NO IS NULL THEN ' Tracking No is missing |' END ||
+                                      CASE WHEN crt.DELIVERY_NOTE_NO IS NULL THEN ' Delivery Note No is missing |' END ||
+                                      CASE WHEN crt.PALLET_CODE IS NULL THEN ' Pallet Code is missing |' END ||
+                                      CASE WHEN crt.TOTAL_SKUS IS NULL THEN ' Total SKU is missing |' END ||
+                                      CASE WHEN crt.FTW_SKU IS NULL THEN ' Footwear SKU is missing |' END ||
+                                      CASE WHEN crt.APP_SKU IS NULL THEN ' Apparel SKU is missing |' END ||
+                                      CASE WHEN crt.AG_SKU IS NULL THEN ' Accessories SKU is missing |' END ||
+                                      CASE WHEN crt.OTH_SKU IS NULL THEN ' Other SKU is missing |' END ||
+                                      CASE WHEN crt.CARTON_TYPE IS NULL THEN ' Carton type is missing |' END ||
+                                      CASE WHEN crt.MASTER_CARTON IS NULL THEN ' Master Carton is missing |' END ||
+                                      CASE WHEN crt.PARCEL_SHIPMENT IS NULL THEN ' Parcel Shipment is missing |' END ||
+                                      CASE WHEN crt.LOAD_NBR IS NULL THEN ' Load Number is missing |' END ||
+                                      CASE WHEN crt.LOAD_DATE IS NULL THEN ' Load Date is missing |' END ||
+                                      CASE WHEN crt.SHIP_VIA IS NULL THEN ' Ship Via is missing |' END ||
+                                      CASE WHEN crt.CARTON_SIZE IS NULL THEN ' Carton size is missing |' END
+                                 END as CARTON_ERRORS,
+                            CASE WHEN ordr.SHIPMENT_NO IS NULL THEN ' Data is not present'
+                                 ELSE CASE WHEN ordr.CARRIER_CODE IS NULL THEN ' Carrier Code is missing |' END ||
+                                      CASE WHEN (ordr.CARRIER_ID=99) THEN ' New carrier: '||ordr.carrier_code||' |' END ||
+                                      CASE WHEN ordr.WAREHOUSE IS NULL THEN ' Warehouse is missing |' END ||
+                                      CASE WHEN (ordr.WAREHOUSE_ID=99) THEN ' New warehouse: '||ordr.WAREHOUSE||' |' END
+                                 END  as ORDER_ERRORS
+                            FROM T_WMS_SHIPMENT_STG STG
+                            LEFT OUTER JOIN T_WMS_CARTON_STG crt  ON STG.SHIPMENT_NO = crt.SHIPMENT_NO
+                            LEFT OUTER JOIN T_WMS_ORDER_STG  ordr ON STG.SHIPMENT_NO = ordr.SHIPMENT_NO
+                            WHERE TRUNC(STG.CREATION_DATE)>=TRUNC(sysdate)
+                            AND STG.WAREHOUSE IN (SELECT WAREHOUSE_CODE FROM T_WAREHOUSE WHERE WAREHOUSE_SAP='Y')
+                            AND (crt.SHIPMENT_NO IS NULL OR crt.CARTON_NO IS NULL OR crt.PLT_ID IS NULL 
+                                          OR crt.WEIGHT IS NULL OR crt.VOLUME IS NULL OR crt.TRACKING_NO IS NULL 
+                                          OR crt.DELIVERY_NOTE_NO IS NULL OR crt.PALLET_CODE IS NULL 
+                                          OR crt.CARRIER_CODE IS NULL OR crt.TOTAL_SKUS IS NULL OR crt.APP_SKU IS NULL 
+                                          OR crt.FTW_SKU IS NULL OR crt.AG_SKU IS NULL OR crt.OTH_SKU IS NULL 
+                                          OR crt.CARTON_TYPE IS NULL OR crt.MASTER_CARTON IS NULL OR crt.PARCEL_SHIPMENT IS NULL 
+                                          OR crt.WAREHOUSE IS NULL OR crt.LOAD_NBR IS NULL OR crt.LOAD_DATE IS NULL OR crt.SHIP_VIA IS NULL 
+                                          OR crt.CARTON_SIZE IS NULL
+                                          OR ordr.SHIPMENT_NO IS NULL OR ordr.CARRIER_CODE IS NULL OR ordr.CARRIER_ID=99
+										  OR crt.CARRIER_ID=99 OR ordr.WAREHOUSE_ID=99 OR crt.WAREHOUSE_ID=99))			
+                    )
+					)
+			LOOP 
+				UTL_SMTP.write_data(v_connection,''''||shp.SHIPMENT_NO||','||shp.WAREHOUSE||','||shp.CARRIER_CODE||','||shp.SHIP_VIA||','||shp.SHIPTYPE||','||shp.SHIPMENT_ERRORS||','||shp.ORDER_ERRORS||','||shp.CARTON_ERRORS);
+				UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);
+			END LOOP;
+			-- End attachment
+			UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);
+		
+	--END Failed Shipments
+	
+	--START Empty Shipments
+	IF lv_dn_count>0 THEN
+		
+			UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);	
+			UTL_SMTP.write_data(v_connection, '--' || c_mime_boundary || UTL_TCP.crlf);	
+			-- Set up attachment header	
+			UTL_SMTP.write_data(v_connection,'Content-Disposition: attachment; filename="'|| pi_err_dn_file||'.'||pi_file_ext|| '"'|| UTL_TCP.crlf);
+			UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);		
+			UTL_SMTP.write_data(v_connection, 'WAREHOUSE, CARRIER CODE,DELIVERY NOTE NO');	
+			UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);
+			
+
+			FOR shp IN (
+					SELECT WAREHOUSE, CARRIER_CODE, DELIVERY_NOTE_NO FROM (
+						SELECT DISTINCT WAREHOUSE, CARRIER_CODE, DELIVERY_NOTE_NO FROM T_WMS_ORDER_STG STG
+							WHERE STG.WAREHOUSE IN (SELECT W.WAREHOUSE_CODE FROM T_WAREHOUSE W WHERE W.WAREHOUSE_SAP='Y')
+								AND STG.SHIPMENT_NO IS NULL
+								AND TRUNC(STG.CREATION_DATE)>=TRUNC(lv_sys_date)
+					)
+			
+					)
+			LOOP 
+				UTL_SMTP.write_data(v_connection,shp.WAREHOUSE||','||shp.CARRIER_CODE||','||shp.DELIVERY_NOTE_NO);
+				UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);
+			END LOOP;
+			-- End attachment
+			UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);
+			
+	END IF;
+	--END Empty Shipments
+	
+	UTL_SMTP.write_data(v_connection, '--' || c_mime_boundary || '--' || UTL_TCP.crlf);	
+	utl_smtp.close_data(v_connection);
+	utl_smtp.quit(v_connection);
+		
+EXCEPTION 
+	WHEN OTHERS THEN
+	pkg_common_util.pr_error_log
+	(
+		p_event_id        => NULL,
+		p_error_type      => pkg_common_util.v_technical_error,
+		p_error_process   => 'ALRT_SAP',
+		p_log_level       => pkg_common_util.v_error_5,
+		p_log_message     => DBMS_UTILITY.FORMAT_ERROR_BACKTRACE||'-Error:'||SUBSTR(SQLERRM,1,500),
+		p_created_by      => 'OUTBOUND_ALERTS_SAP'
+	);
+END OUTBOUND_ALERTS_SAP;

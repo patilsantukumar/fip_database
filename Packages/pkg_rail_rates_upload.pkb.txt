@@ -1,0 +1,1482 @@
+create or replace PACKAGE BODY pkg_rail_rates_upload
+IS
+--Master data
+PROCEDURE sp_rates_master_data_setup
+IS
+BEGIN
+	--Location codes
+	FOR loc IN (SELECT location_code,location_id FROM t_location_code)
+	LOOP
+		BEGIN
+			gv_location_codes(loc.location_code):=loc.location_id;
+		EXCEPTION
+			WHEN OTHERS THEN
+				NULL;
+		END;
+	END LOOP;
+
+	--Country
+	FOR country IN (SELECT country_code,country_id,country_name FROM t_country)
+	LOOP
+		BEGIN
+			gv_country_codes(country.country_code):=country.country_id;
+		EXCEPTION
+			WHEN OTHERS THEN
+				NULL;
+		END;
+	END LOOP;
+
+	--Cost type description
+	FOR cost IN (SELECT cost_type_id,cost_type_desc FROM t_costtype WHERE mot_id IN (5))
+	LOOP
+		BEGIN
+			gv_costtype_codes(cost.cost_type_desc):=cost.cost_type_id;
+		EXCEPTION
+			WHEN OTHERS THEN
+				NULL;
+		END;
+	END LOOP;
+
+	--Region
+	FOR region IN (SELECT region_code,region_id FROM t_region)
+	LOOP
+		BEGIN
+			gv_region_codes(region.region_code):=region.region_id;
+		EXCEPTION
+			WHEN OTHERS THEN
+				NULL;
+		END;
+	END LOOP;
+	--Shiptype code
+	FOR shiptype IN (SELECT shiptype_id,shiptype_code FROM t_shiptype WHERE mot_id IN (5))
+	LOOP
+		BEGIN
+			gv_shiptype_codes(shiptype.shiptype_code):=shiptype.shiptype_id;
+		EXCEPTION
+			WHEN OTHERS THEN
+				NULL;
+		END;
+	END LOOP;
+	--gv_shipmode					nt_master_data;
+
+	--Currency
+	FOR currency IN (SELECT currency,currency_id FROM t_currency)
+	LOOP
+		BEGIN
+			gv_currency(currency.currency):=currency.currency_id;
+		EXCEPTION
+			WHEN OTHERS THEN
+				NULL;
+		END;
+	END LOOP;
+
+	--Category
+	FOR category IN (SELECT category_name,category_id FROM t_inb_rate_category s WHERE s.mot_id IN (5))
+	LOOP
+		BEGIN
+			gv_category(category.category_name):=category.category_id;
+		EXCEPTION
+			WHEN OTHERS THEN
+				NULL;
+		END;
+	END LOOP;
+
+	FOR carrier IN (SELECT carrier_code,carrier_id,mot_id FROM t_carrier s WHERE s.mot_id IN (5))
+	LOOP
+		BEGIN
+			gv_carrier(carrier.mot_id||'#'||carrier.carrier_code):=carrier.carrier_id;
+		EXCEPTION
+			WHEN OTHERS THEN
+				NULL;
+		END;
+	END LOOP;
+
+EXCEPTION
+	WHEN OTHERS THEN
+		NULL;
+END sp_rates_master_data_setup;
+
+PROCEDURE sp_rail_rates_main
+IS
+	lr_rate_temp 		t_inb_rail_upload_temp%ROWTYPE;
+	--lv_Business Validation_type 	VARCHAR2(20):='Business Validation';
+	lv_data_type		VARCHAR2(20):='Data';
+	lv_duplicate_type	VARCHAR2(20):='Duplicate';
+	lv_rates_id			NUMBER;
+	lv_cost_type_checking VARCHAR2(2):='N';
+	lv_count			 NUMBER;
+
+    -- TYPE category_57 IS TABLE OF NUMBER;
+	-- category_57_value category_57:=category_57(217,218,219,220,221,222,223,225,226,227,228,229,230,231); --Mainleg
+
+    TYPE category_103 IS TABLE OF NUMBER;
+	category_103_value category_103:=category_103(255,256,257,258,259,260,261,262,263); --Rail Upload
+
+	lv_job_flag				VARCHAR2(5);
+    lv_no_of_records		NUMBER;
+	lv_mot					NUMBER;
+	lv_counter				NUMBER:=0;
+BEGIN
+	EXECUTE IMMEDIATE 'TRUNCATE TABLE t_inb_tmp_air_trk_upld_errlog';
+
+	gv_batch_id:=TO_CHAR(SYSTIMESTAMP,'YYYYMMDDHH24MISSFF6');
+	--Process Starting
+	sp_error_logging
+	(
+		pi_log_message         => 'Batch id:'||gv_batch_id||' Process Start:'
+	);
+
+	--Associate array value deletion
+	gv_rates_id.DELETE;
+	gv_duplicate_check.DELETE;
+	gv_error_status:='N';
+	gv_duplicate_cost_type_check.DELETE;
+	-->>>Master Data Setup<<<<-----
+
+
+	-- SELECT COUNT(1) INTO lv_no_of_records
+	-- FROM t_inb_rates_rails_upload_temp;
+
+	SELECT COUNT(1) INTO lv_no_of_records
+	FROM t_inb_rail_upload_temp;
+
+	IF lv_no_of_records = 0 THEN
+
+		sp_rates_error_login
+		(
+			pi_row_num			=> NULL,
+			pi_error_message	=> 'Upload excel Should not be empty',
+			pi_type_message		=> 'Business Validation'
+		);
+
+		EXECUTE IMMEDIATE 'TRUNCATE TABLE t_inb_rail_upload_temp';
+
+		sp_error_logging
+		(
+			pi_log_message         => 'Batch id:'||gv_batch_id||' Process Completed:'
+		);
+		RETURN;
+	END IF;
+
+	sp_rates_master_data_setup;
+
+	--Looping Start for each Row
+	FOR rate_upload IN (SELECT * FROM t_inb_rail_upload_temp order by row_num)
+	LOOP
+		BEGIN
+
+			lr_rate_temp:=NULL;
+			lv_rates_id	:=NULL;
+			lv_mot:=5; --Rail by default
+			IF NVL(rate_upload.operation,'-') NOT IN ('I','U','D') THEN
+				sp_rates_error_login
+				(
+					pi_row_num			=> rate_upload.row_num,
+					pi_error_message	=> 'Operation should be I,U,D',
+					pi_type_message		=> 'Business Validation'
+				);
+			END IF;
+
+			lr_rate_temp.rate_category_id:=103;
+
+			--Start date and End DATE
+			IF rate_upload.start_date IS NULL OR rate_upload.end_date IS NULL THEN
+				sp_rates_error_login
+				(
+					pi_row_num			=> rate_upload.row_num,
+					pi_error_message	=> 'Start date and End date should not be empty',
+					pi_type_message		=> 'Business Validation'
+				);
+			END IF;
+
+			IF rate_upload.start_date >= rate_upload.end_date THEN
+				sp_rates_error_login
+				(
+					pi_row_num			=> rate_upload.row_num,
+					pi_error_message	=> 'Start date should not be greater than End date or Both dates should not match',
+					pi_type_message		=> 'Business Validation'
+				);
+			END IF;
+
+			-->>>>Service Provider<<<---------
+			BEGIN
+				lr_rate_temp.carrier_id:=gv_carrier(lv_mot||'#'||rate_upload.carrier_code);
+			EXCEPTION
+				WHEN OTHERS THEN
+					sp_rates_error_login
+					(
+						pi_row_num			=> rate_upload.row_num,
+						pi_error_message	=> 'Carrier Code ('||rate_upload.carrier_code||') does not exist in DB',
+						pi_type_message		=> 'Business Validation'
+					);
+					sp_error_logging
+					(
+						pi_log_message         => 'Batch id:'||gv_batch_id||' Wrong Carrier Code:'||rate_upload.carrier_code||' For Row num:'||rate_upload.row_num
+					);
+			END;
+
+			-->>>>>>Currency <<<<<-----
+			--Rail Currency rail_freight_cur
+			IF rate_upload.rail_freight IS NOT NULL THEN
+				BEGIN
+					lr_rate_temp.rail_freight_cur_id:=gv_currency(rate_upload.rail_freight_cur);
+				EXCEPTION
+					WHEN OTHERS THEN
+						sp_rates_error_login
+						(
+							pi_row_num			=> rate_upload.row_num,
+							pi_error_message	=> 'RailFreight_5001 Currency ('||rate_upload.rail_freight_cur||') does not exist in DB',
+							pi_type_message		=> 'Business Validation'
+						);
+						sp_error_logging
+						(
+							pi_log_message         => 'Batch id:'||gv_batch_id||' Wrong RailFreight_5001 Currency:'||rate_upload.rail_freight_cur||' For Row num:'||rate_upload.row_num
+						);
+				END;
+			END IF;
+
+			--Terminal handling
+			IF rate_upload.terminal_handling IS NOT NULL THEN
+				BEGIN
+					lr_rate_temp.terminal_handling_cur_id:=gv_currency(rate_upload.terminal_handling_cur);
+				EXCEPTION
+					WHEN OTHERS THEN
+						sp_rates_error_login
+						(
+							pi_row_num			=> rate_upload.row_num,
+							pi_error_message	=> 'RTHC_5002 Currency ('||rate_upload.terminal_handling_cur||') does not exist in DB',
+							pi_type_message		=> 'Business Validation'
+						);
+						sp_error_logging
+						(
+							pi_log_message         => 'Batch id:'||gv_batch_id||' Wrong RTHC_5002 Currency:'||rate_upload.terminal_handling_cur||' For Row num:'||rate_upload.row_num
+						);
+				END;
+			END IF;
+			--Export customer clearance
+			IF rate_upload.export_customs_clearance IS NOT NULL THEN
+				BEGIN
+					lr_rate_temp.export_cc_cur_id:=gv_currency(rate_upload.export_customs_clearance_cur);
+				EXCEPTION
+					WHEN OTHERS THEN
+						sp_rates_error_login
+						(
+							pi_row_num			=> rate_upload.row_num,
+							pi_error_message	=> 'ExportCustomsClearance_5003 Currency ('||rate_upload.export_customs_clearance_cur||') does not exist in DB',
+							pi_type_message		=> 'Business Validation'
+						);
+						sp_error_logging
+						(
+							pi_log_message         => 'Batch id:'||gv_batch_id||' Wrong ExportCustomsClearance_5003 Currency:'||rate_upload.export_customs_clearance_cur||' For Row num:'||rate_upload.row_num
+						);
+				END;
+			END IF;
+
+			IF rate_upload.fcr IS NOT NULL THEN
+				--FCR
+				BEGIN
+					lr_rate_temp.fcr_per_cur_id:=gv_currency(rate_upload.fcr_per_cur);
+				EXCEPTION
+					WHEN OTHERS THEN
+						sp_rates_error_login
+						(
+							pi_row_num			=> rate_upload.row_num,
+							pi_error_message	=> 'FCRFee_5004 Currency ('||rate_upload.fcr_per_cur||') does not exist in DB',
+							pi_type_message		=> 'Business Validation'
+						);
+						sp_error_logging
+						(
+							pi_log_message         => 'Batch id:'||gv_batch_id||' Wrong FCRFee_5004 Currency:'||rate_upload.fcr_per_cur||' For Row num:'||rate_upload.row_num
+						);
+				END;
+			END IF;
+			--Handling
+			IF rate_upload.handling IS NOT NULL THEN
+				BEGIN
+					lr_rate_temp.handling_cur_id:=gv_currency(rate_upload.handling_cur);
+				EXCEPTION
+					WHEN OTHERS THEN
+						sp_rates_error_login
+						(
+							pi_row_num			=> rate_upload.row_num,
+							pi_error_message	=> 'HandingCharges_5005 Currency ('||rate_upload.handling_cur||') does not exist in DB',
+							pi_type_message		=> 'Business Validation'
+						);
+						sp_error_logging
+						(
+							pi_log_message         => 'Batch id:'||gv_batch_id||' Wrong HandingCharges_5005 Currency:'||rate_upload.handling_cur||' For Row num:'||rate_upload.row_num
+						);
+				END;
+			END IF;
+
+			--Customer clearance
+			IF rate_upload.customs_clearance IS NOT NULL THEN
+				BEGIN
+					lr_rate_temp.cc_cur_id:=gv_currency(rate_upload.customs_clearance_cur);
+				EXCEPTION
+					WHEN OTHERS THEN
+						sp_rates_error_login
+						(
+							pi_row_num			=> rate_upload.row_num,
+							pi_error_message	=> 'CustomsClearance_5006 Currency ('||rate_upload.customs_clearance_cur||') does not exist in DB',
+							pi_type_message		=> 'Business Validation'
+						);
+						sp_error_logging
+						(
+							pi_log_message         => 'Batch id:'||gv_batch_id||' Wrong CustomsClearance_5006 Currency:'||rate_upload.customs_clearance_cur||' For Row num:'||rate_upload.row_num
+						);
+				END;
+			END IF;
+
+			--customs_hs_codes_cur
+			IF rate_upload.customs_hs_codes IS NOT NULL THEN
+				BEGIN
+					lr_rate_temp.customs_hs_codes_cur_id:=gv_currency(rate_upload.customs_hs_codes_cur);
+				EXCEPTION
+					WHEN OTHERS THEN
+						sp_rates_error_login
+						(
+							pi_row_num			=> rate_upload.row_num,
+							pi_error_message	=> 'CustomsClearanceAddnlHSCode_5007 Currency ('||rate_upload.customs_hs_codes_cur||') does not exist in DB',
+							pi_type_message		=> 'Business Validation'
+						);
+						sp_error_logging
+						(
+							pi_log_message         => 'Batch id:'||gv_batch_id||' Wrong CustomsClearanceAddnlHSCode_5007 Currency:'||rate_upload.customs_hs_codes_cur||' For Row num:'||rate_upload.row_num
+						);
+				END;
+			END IF;
+			--demurrage_cur
+			IF rate_upload.demurrage IS NOT NULL AND rate_upload.demmurage_free_days IS NOT NULL THEN
+				BEGIN
+					lr_rate_temp.demurrage_cur_id:=gv_currency(rate_upload.demurrage_cur);
+				EXCEPTION
+					WHEN OTHERS THEN
+						sp_rates_error_login
+						(
+							pi_row_num			=> rate_upload.row_num,
+							pi_error_message	=> 'DemurrageCharges_5008 Currency ('||rate_upload.demurrage_cur||') does not exist in DB',
+							pi_type_message		=> 'Business Validation'
+						);
+						sp_error_logging
+						(
+							pi_log_message         => 'Batch id:'||gv_batch_id||' Wrong DemurrageCharges_5008 Currency:'||rate_upload.demurrage_cur||' For Row num:'||rate_upload.row_num
+						);
+				END;
+			END IF;
+			--detention_cur
+			IF rate_upload.detention IS NOT NULL AND rate_upload.detention_free_days IS NOT NULL THEN
+				BEGIN
+					lr_rate_temp.detention_cur_id:=gv_currency(rate_upload.detention_cur);
+				EXCEPTION
+					WHEN OTHERS THEN
+						sp_rates_error_login
+						(
+							pi_row_num			=> rate_upload.row_num,
+							pi_error_message	=> 'DetentionCharges_5009 Currency ('||rate_upload.detention_cur||') does not exist in DB',
+							pi_type_message		=> 'Business Validation'
+						);
+						sp_error_logging
+						(
+							pi_log_message         => 'Batch id:'||gv_batch_id||' Wrong DetentionCharges_5009 Currency:'||rate_upload.detention_cur||' For Row num:'||rate_upload.row_num
+						);
+				END;
+			END IF;
+
+			-->>>Cost type id generation <<<<<----
+			--This is one time generation
+			IF lv_cost_type_checking='N' THEN
+				NULL;
+			END IF;
+
+			--Update all records with cost type ids
+			IF lv_cost_type_checking ='N' THEN
+				UPDATE 	t_inb_rail_upload_temp
+				SET rail_freight_cost_type_id 			=255,
+					terminal_handling_cost_type_id 		=256,
+					export_cc_cost_type_id	 			=257,
+					fcr_cost_type_id		 			=258,
+					handling_cost_type_id	 			=259,
+					cc_cost_type_id			 			=260,
+					customs_hs_codes_cost_type_id  		=261,
+					demurrage_cost_type_id		 		=262,
+					detention_cost_type_id		 		=263,
+					rate_category_id		 			=103;
+
+					lv_cost_type_checking:='Y';
+					COMMIT;
+			END IF;
+			--Need to given cost type desc
+			--Non Mandatory Fields check for given Category
+			/*
+				Rail Freight 103
+			*/
+			-->>>>>>>Rail Freight Non Mandatory Fields should not contains any value checking <<<<<<_----------
+			IF  lr_rate_temp.rate_category_id = 103 THEN
+
+				IF rate_upload.rail_freight IS NOT NULL THEN
+					sp_cost_type_length_check
+					(
+						pi_row_num							=> rate_upload.row_num,
+						pi_type								=> 'FLAT', --MIN, FLAT
+						pi_cost_type_unit_rate				=> rate_upload.rail_freight,        --10021.236
+						pi_total_digits						=> lv_flat_digits,  --9
+						pi_precision_position				=> lv_flat_precision_digits,  --6
+						pi_without_precision_digits			=> lv_flat_without_precision,  --5
+						pi_cost_type_desc					=> 'Rail Freight 40 DV / 40 HC'
+					);
+				END IF;
+				IF rate_upload.terminal_handling IS NOT NULL THEN
+					sp_cost_type_length_check
+					(
+						pi_row_num							=> rate_upload.row_num,
+						pi_type								=> 'FLAT', --MIN, FLAT
+						pi_cost_type_unit_rate				=> rate_upload.terminal_handling,        --10021.236
+						pi_total_digits						=> lv_flat_digits,  --9
+						pi_precision_position				=> lv_flat_precision_digits,  --6
+						pi_without_precision_digits			=> lv_flat_without_precision,  --5
+						pi_cost_type_desc					=> 'Terminal Handling Charge'
+					);
+				END IF;
+				IF rate_upload.export_customs_clearance IS NOT NULL THEN
+					sp_cost_type_length_check
+					(
+						pi_row_num							=> rate_upload.row_num,
+						pi_type								=> 'FLAT', --MIN, FLAT
+						pi_cost_type_unit_rate				=> rate_upload.export_customs_clearance,        --10021.236
+						pi_total_digits						=> lv_flat_digits,  --9
+						pi_precision_position				=> lv_flat_precision_digits,  --6
+						pi_without_precision_digits			=> lv_flat_without_precision,  --5
+						pi_cost_type_desc					=> 'Export Customs Clearance per Container'
+					);
+				END IF;
+				IF rate_upload.fcr IS NOT NULL THEN
+					sp_cost_type_length_check
+					(
+						pi_row_num							=> rate_upload.row_num,
+						pi_type								=> 'FLAT', --MIN, FLAT
+						pi_cost_type_unit_rate				=> rate_upload.fcr,        --10021.236
+						pi_total_digits						=> lv_flat_digits,  --9
+						pi_precision_position				=> lv_flat_precision_digits,  --6
+						pi_without_precision_digits			=> lv_flat_without_precision,  --5
+						pi_cost_type_desc					=> 'FCR Fee per Declaration'
+					);
+				END IF;
+				IF rate_upload.handling IS NOT NULL THEN
+					sp_cost_type_length_check
+					(
+						pi_row_num							=> rate_upload.row_num,
+						pi_type								=> 'FLAT', --MIN, FLAT
+						pi_cost_type_unit_rate				=> rate_upload.handling,        --10021.236
+						pi_total_digits						=> lv_flat_digits,  --9
+						pi_precision_position				=> lv_flat_precision_digits,  --6
+						pi_without_precision_digits			=> lv_flat_without_precision,  --5
+						pi_cost_type_desc					=> 'Handling per Shipment'
+					);
+				END IF;
+				IF rate_upload.customs_clearance IS NOT NULL THEN
+					sp_cost_type_length_check
+					(
+						pi_row_num							=> rate_upload.row_num,
+						pi_type								=> 'FLAT', --MIN, FLAT
+						pi_cost_type_unit_rate				=> rate_upload.customs_clearance,        --10021.236
+						pi_total_digits						=> lv_flat_digits,  --9
+						pi_precision_position				=> lv_flat_precision_digits,  --6
+						pi_without_precision_digits			=> lv_flat_without_precision,  --5
+						pi_cost_type_desc					=> 'Customs Clearance - Entry'
+					);
+				END IF;
+				IF rate_upload.customs_hs_codes IS NOT NULL THEN
+					sp_cost_type_length_check
+					(
+						pi_row_num							=> rate_upload.row_num,
+						pi_type								=> 'FLAT', --MIN, FLAT
+						pi_cost_type_unit_rate				=> rate_upload.customs_hs_codes,        --10021.236
+						pi_total_digits						=> lv_flat_digits,  --9
+						pi_precision_position				=> lv_flat_precision_digits,  --6
+						pi_without_precision_digits			=> lv_flat_without_precision,  --5
+						pi_cost_type_desc					=> 'Customs Clearance - per add. HS Code'
+					);
+				END IF;
+				IF rate_upload.demurrage IS NOT NULL THEN
+					sp_cost_type_length_check
+					(
+						pi_row_num							=> rate_upload.row_num,
+						pi_type								=> 'FLAT', --MIN, FLAT
+						pi_cost_type_unit_rate				=> rate_upload.demurrage,        --10021.236
+						pi_total_digits						=> lv_flat_digits,  --9
+						pi_precision_position				=> lv_flat_precision_digits,  --6
+						pi_without_precision_digits			=> lv_flat_without_precision,  --5
+						pi_cost_type_desc					=> 'Demurrage Charge'
+					);
+				END IF;
+
+				IF rate_upload.detention IS NOT NULL THEN
+					sp_cost_type_length_check
+					(
+						pi_row_num							=> rate_upload.row_num,
+						pi_type								=> 'FLAT', --MIN, FLAT
+						pi_cost_type_unit_rate				=> rate_upload.detention,        --10021.236
+						pi_total_digits						=> lv_flat_digits,  --9
+						pi_precision_position				=> lv_flat_precision_digits,  --6
+						pi_without_precision_digits			=> lv_flat_without_precision,  --5
+						pi_cost_type_desc					=> 'Detention Charge'
+					);
+				END IF;
+
+             	--Factory Origin Unlocode
+				--IF rate_upload.origin_factory_unlocode IS NOT NULL THEN
+
+					BEGIN
+						lr_rate_temp.origin_factory_port_id:=gv_location_codes(rate_upload.origin_factory_unlocode);
+					EXCEPTION
+						WHEN OTHERS THEN
+							sp_rates_error_login
+							(
+								pi_row_num			=> rate_upload.row_num,
+								pi_error_message	=> 'Origin City UNLOCODE ('||rate_upload.origin_factory_unlocode||')  does not exist in DB',
+								pi_type_message		=> 'Business Validation'
+							);
+							sp_error_logging
+							(
+								pi_log_message         => 'Batch id:'||gv_batch_id||' Origin City UNLOCODE ('||rate_upload.origin_factory_unlocode||')  does not exist in DB For Row num:'||rate_upload.row_num
+							);
+					END;
+				--END IF;
+
+				--Origin factory Country
+				IF rate_upload.origin_factory_country IS NOT NULL THEN
+					BEGIN
+						lr_rate_temp.origin_factory_country_id:=gv_country_codes(rate_upload.origin_factory_country);
+					EXCEPTION
+						WHEN OTHERS THEN
+							sp_rates_error_login
+							(
+								pi_row_num			=> rate_upload.row_num,
+								pi_error_message	=> 'Country Code ('||rate_upload.origin_factory_country||')  does not exist in DB',
+								pi_type_message		=> 'Business Validation'
+							);
+							sp_error_logging
+							(
+								pi_log_message         => 'Batch id:'||gv_batch_id||' Country Code ('||rate_upload.origin_factory_country||')  does not exist in DB For Row num:'||rate_upload.row_num
+							);
+					END;
+				END IF;
+				--Destination country
+				IF rate_upload.dest_country IS NOT NULL THEN
+					BEGIN
+						lr_rate_temp.dest_country_id:=gv_country_codes(rate_upload.dest_country);
+					EXCEPTION
+						WHEN OTHERS THEN
+							sp_rates_error_login
+							(
+								pi_row_num			=> rate_upload.row_num,
+								pi_error_message	=> 'Destination Country ('||rate_upload.dest_country||')  does not exist in DB',
+								pi_type_message		=> 'Business Validation'
+							);
+							sp_error_logging
+							(
+								pi_log_message         => 'Batch id:'||gv_batch_id||' Destination Country ('||rate_upload.dest_country||')  does not exist in DB For Row num:'||rate_upload.row_num
+							);
+					END;
+				END IF;
+
+				--Destination Port
+				--IF rate_upload.dest_unlocode IS NOT NULL THEN
+					BEGIN
+						lr_rate_temp.dest_port_id:=gv_location_codes(rate_upload.dest_unlocode);
+					EXCEPTION
+						WHEN OTHERS THEN
+							sp_rates_error_login
+							(
+								pi_row_num			=> rate_upload.row_num,
+								pi_error_message	=> 'Destination UNLOCODE ('||rate_upload.dest_unlocode||')  does not exist in DB',
+								pi_type_message		=> 'Business Validation'
+							);
+							sp_error_logging
+							(
+								pi_log_message         => 'Batch id:'||gv_batch_id||' Destination UNLOCODE ('||rate_upload.dest_unlocode||')  does not exist in DB For Row num:'||rate_upload.row_num
+							);
+					END;
+				--END IF;
+
+
+				--Origin country
+				IF rate_upload.origin_country IS NOT NULL THEN
+					BEGIN
+						lr_rate_temp.origin_country_id:=gv_country_codes(rate_upload.origin_country);
+					EXCEPTION
+						WHEN OTHERS THEN
+							sp_rates_error_login
+							(
+								pi_row_num			=> rate_upload.row_num,
+								pi_error_message	=> 'Origin Country ('||rate_upload.origin_country||')  does not exist in DB',
+								pi_type_message		=> 'Business Validation'
+							);
+							sp_error_logging
+							(
+								pi_log_message         => 'Batch id:'||gv_batch_id||' Origin Country ('||rate_upload.origin_country||')  does not exist in DB For Row num:'||rate_upload.row_num
+							);
+					END;
+				END IF;
+
+				--Origin Port
+				--IF rate_upload.origin_unlocode IS NOT NULL THEN
+					BEGIN
+						lr_rate_temp.origin_port_id:=gv_location_codes(rate_upload.origin_unlocode);
+					EXCEPTION
+						WHEN OTHERS THEN
+							sp_rates_error_login
+							(
+								pi_row_num			=> rate_upload.row_num,
+								pi_error_message	=> 'Port of Loading UNLOCODE ('||rate_upload.origin_unlocode||')  does not exist in DB',
+								pi_type_message		=> 'Business Validation'
+							);
+							sp_error_logging
+							(
+								pi_log_message         => 'Batch id:'||gv_batch_id||' Port of Loading UNLOCODE ('||rate_upload.origin_unlocode||')  does not exist in DB For Row num:'||rate_upload.row_num
+							);
+					END;
+				--END IF;
+
+				--Final dest country
+				IF rate_upload.final_dest_country IS NOT NULL THEN
+					BEGIN
+						lr_rate_temp.final_dest_country_id:=gv_country_codes(rate_upload.final_dest_country);
+					EXCEPTION
+						WHEN OTHERS THEN
+							sp_rates_error_login
+							(
+								pi_row_num			=> rate_upload.row_num,
+								pi_error_message	=> 'Final Destination Country ('||rate_upload.final_dest_country||')  does not exist in DB',
+								pi_type_message		=> 'Business Validation'
+							);
+							sp_error_logging
+							(
+								pi_log_message         => 'Batch id:'||gv_batch_id||' Final Destination Country ('||rate_upload.final_dest_country||')  does not exist in DB For Row num:'||rate_upload.row_num
+							);
+					END;
+				END IF;
+
+				--Final Destination Port
+				--IF rate_upload.final_dest_unlocode IS NOT NULL THEN
+					BEGIN
+						lr_rate_temp.final_dest_port_id:=gv_location_codes(rate_upload.final_dest_unlocode);
+					EXCEPTION
+						WHEN OTHERS THEN
+							sp_rates_error_login
+							(
+								pi_row_num			=> rate_upload.row_num,
+								pi_error_message	=> 'Destination Terminal UNLOCODE ('||rate_upload.final_dest_unlocode||')  does not exist in DB',
+								pi_type_message		=> 'Business Validation'
+							);
+							sp_error_logging
+							(
+								pi_log_message         => 'Batch id:'||gv_batch_id||' Destination Terminal UNLOCODE ('||rate_upload.final_dest_unlocode||')  does not exist in DB For Row num:'||rate_upload.row_num
+							);
+					END;
+				--END IF;
+			END IF;
+			-->>>>>>>End Rail freight Non Mandatory Fields should not contains any value checking <<<<<<_----------
+
+			--Updating ids for particular row
+			UPDATE 	t_inb_rail_upload_temp
+			SET carrier_id				 		=lr_rate_temp.carrier_id				 		,
+				origin_factory_country_id  		=lr_rate_temp.origin_factory_country_id  		,
+				origin_factory_port_id	 		=lr_rate_temp.origin_factory_port_id	 		,
+				dest_country_id			 		=lr_rate_temp.dest_country_id			 		,
+				dest_port_id			 		=lr_rate_temp.dest_port_id			 			,
+				rail_freight_cur_id		 		=lr_rate_temp.rail_freight_cur_id		 		,
+				origin_port_id		 	 		=lr_rate_temp.origin_port_id		 	 		,
+				origin_country_id		  		=lr_rate_temp.origin_country_id		  			,
+				final_dest_port_id		 		=lr_rate_temp.final_dest_port_id		 		,
+				final_dest_country_id	 		=lr_rate_temp.final_dest_country_id	 			,
+				handling_cur_id		 			=lr_rate_temp.handling_cur_id		 			,
+				cc_cur_id				 		=lr_rate_temp.cc_cur_id				 			,
+				customs_hs_codes_cur_id	 		=lr_rate_temp.customs_hs_codes_cur_id	 		,
+				demurrage_cur_id			 	=lr_rate_temp.demurrage_cur_id			 		,
+				terminal_handling_cur_id		=lr_rate_temp.terminal_handling_cur_id			,
+				export_cc_cur_id				=lr_rate_temp.export_cc_cur_id					,
+				fcr_per_cur_id					=lr_rate_temp.fcr_per_cur_id					,
+				detention_cur_id			 	=lr_rate_temp.detention_cur_id
+			WHERE row_num = rate_upload.row_num;
+
+			-->>>>>>Category Based Mandatory Check<<<<<<<<<<<<<<<<<---------------
+			--Mandatory Fields Checking
+			sp_mandatory_category_check
+			(
+				pi_row_num					=> rate_upload.row_num,
+				pi_category_id				=> lr_rate_temp.rate_category_id
+			);
+
+			-->>>>>>Category Based Non Mandatory Check for other cost types<<<<<<<<<<<<<<<<<---------------
+			/*
+			sp_category_check
+			(
+				pi_row_num					=> rate_upload.row_num,
+				pi_category_id				=> lr_rate_temp.rate_category_id
+			);
+			*/
+
+			--Looping all cost type under same category
+			IF lr_rate_temp.rate_category_id = 103 THEN
+					IF rate_upload.operation ='I' THEN
+						sp_cost_type_based_checks
+						(
+							pi_row_num			=> rate_upload.row_num,
+							pi_category_id		=> lr_rate_temp.rate_category_id,
+							pi_cost_type_id 	=> NULL,--category_53_value(i),
+							pi_type				=> 'BI'
+						);
+					END IF;
+			END IF;
+
+		EXCEPTION
+			WHEN OTHERS THEN
+				NULL;
+		END;
+
+		lv_counter:=lv_counter+1;
+		IF MOD(lv_counter,1000) = 0 THEN
+			sp_error_logging
+			(
+				pi_log_message         => 'Batch id:'||gv_batch_id||' Process Validations Start: No of Records:'||lv_counter
+			);
+		END IF;
+
+	END LOOP;
+	COMMIT;
+
+	--Rates insertion
+	IF gv_error_status = 'N' THEN
+		sp_error_logging
+		(
+			pi_log_message         => 'Batch id:'||gv_batch_id||' Rates insert in DB Starts:'
+		);
+
+		FOR rate_upload1 IN (SELECT * FROM t_inb_rail_upload_temp order by row_num)
+		LOOP
+			IF rate_upload1.operation ='D' THEN
+				IF rate_upload1.rates_id IS NULL THEN
+					ROLLBACK;
+					sp_rates_error_login
+					(
+						pi_row_num			=> rate_upload1.row_num,
+						pi_error_message	=> 'Delete should have valid rate id',
+						pi_type_message		=> 'Business Validation'
+					);
+					COMMIT;
+				END IF;
+				IF gv_error_status = 'N' THEN
+					UPDATE t_inb_rates s SET s.active_status='N',last_modified_by=rate_upload1.last_modified where s.rates_id = rate_upload1.rates_id AND active_status='Y';
+					UPDATE t_inb_rates_details s SET s.active_status='N',last_modified_by=rate_upload1.last_modified where s.rates_id = rate_upload1.rates_id AND active_status='Y';
+
+					IF SQL%ROWCOUNT = 0 THEN
+						ROLLBACK;
+						sp_rates_error_login
+						(
+							pi_row_num			=> rate_upload1.row_num,
+							pi_error_message	=> 'Provide Valid active rate id for delete',
+							pi_type_message		=> 'Business Validation'
+						);
+						COMMIT;
+					END IF;
+				END IF;
+
+
+			ELSIF rate_upload1.operation IN ('U','I') THEN
+				lv_job_flag:='AC';
+				IF rate_upload1.operation = 'I' AND rate_upload1.rates_id IS NOT NULL THEN
+					ROLLBACK;
+					sp_rates_error_login
+					(
+						pi_row_num			=> rate_upload1.row_num,
+						pi_error_message	=> 'Insertion should not contain rate id value',
+						pi_type_message		=> 'Business Validation'
+					);
+					COMMIT;
+				END IF;
+				IF rate_upload1.operation = 'U'  THEN
+					IF rate_upload1.rates_id IS NOT NULL THEN
+						IF gv_error_status = 'N' THEN
+							UPDATE t_inb_rates s SET s.active_status='N',last_modified_by=rate_upload1.last_modified where s.rates_id = rate_upload1.rates_id AND active_status='Y';
+							-- sp_error_logging
+							-- (
+								-- pi_log_message         => 'Batch id:'||gv_batch_id||' Rates:'||rate_upload1.rates_id||' count:'||SQL%ROWCOUNT
+							-- );
+							UPDATE t_inb_rates_details s SET s.active_status='N',last_modified_by=rate_upload1.last_modified where s.rates_id = rate_upload1.rates_id AND active_status='Y';
+							IF SQL%ROWCOUNT = 0 THEN
+								ROLLBACK;
+								sp_rates_error_login
+								(
+									pi_row_num			=> rate_upload1.row_num,
+									pi_error_message	=> 'Provide Valid active rate id for Update',
+									pi_type_message		=> 'Business Validation'
+								);
+								COMMIT;
+							ELSE
+								lv_job_flag:='UP';--Update request
+							END IF;
+						END IF;
+					ELSE
+						ROLLBACK;
+						sp_rates_error_login
+						(
+							pi_row_num			=> rate_upload1.row_num,
+							pi_error_message	=> 'Rate id is mandatory for Update',
+							pi_type_message		=> 'Business Validation'
+						);
+						COMMIT;
+					END IF;
+				END IF;
+				IF rate_upload1.rate_category_id = 103 THEN
+					FOR i IN category_103_value.FIRST..category_103_value.COUNT
+					LOOP
+						sp_cost_type_based_checks
+						(
+							pi_row_num			=> rate_upload1.row_num,
+							pi_category_id		=> rate_upload1.rate_category_id,
+							pi_cost_type_id 	=> category_103_value(i),
+							pi_type				=> lv_job_flag
+						);
+
+					END LOOP;
+				END IF;
+
+				gv_rates_id.DELETE;
+
+				--Need to check rates and details check here.
+
+			END IF;
+		END LOOP;
+		COMMIT;
+	END IF;
+
+	EXECUTE IMMEDIATE 'TRUNCATE TABLE t_inb_rail_upload_temp';
+
+	sp_error_logging
+	(
+		pi_log_message         => 'Batch id:'||gv_batch_id||' Process Completed:'
+	);
+
+	UPDATE t_inb_rates s SET s.origin_country_id = (SELECT country_id FROM t_location_code WHERE location_id=port_loading_id) WHERE port_loading_id IS NOT NULL AND origin_country_id IS NULL;
+	UPDATE t_inb_rates s SET s.discharge_country_id = (SELECT country_id FROM t_location_code WHERE location_id=discharge_port_id) WHERE discharge_port_id IS NOT NULL AND discharge_country_id IS NULL;
+	UPDATE t_inb_rates s SET s.final_dest_country_id = (SELECT country_id FROM t_location_code WHERE location_id=final_dest_id) WHERE final_dest_id IS NOT NULL AND final_dest_country_id IS NULL;
+	COMMIT;
+
+EXCEPTION
+	WHEN OTHERS THEN
+		NULL;
+END sp_rail_rates_main;
+
+PROCEDURE sp_rates_error_login
+(
+	pi_row_num					IN NUMBER,
+	pi_error_message			IN VARCHAR2,
+	pi_type_message				IN VARCHAR2
+)
+IS
+
+BEGIN
+	INSERT INTO t_inb_tmp_air_trk_upld_errlog(seq_num, row_num,error_desc,valildate_check)
+	VALUES (row_seq.NEXTVAL,pi_row_num,SUBSTR(pi_error_message,1,500),pi_type_message);
+	gv_error_status:='Y';
+	--ROLLBACK;
+EXCEPTION
+	WHEN OTHERS THEN
+		NULL;
+END sp_rates_error_login;
+
+PROCEDURE sp_mandatory_category_check
+(
+	pi_row_num					IN NUMBER,
+	pi_category_id				IN NUMBER
+)
+IS
+	lv_count					NUMBER;
+BEGIN
+	FOR i IN (SELECT /*+CACHE_RESULT*/* FROM t_inb_rail_rates_config WHERE category_id=pi_category_id AND checking_type='MANDATORY')
+	LOOP
+		BEGIN
+			EXECUTE IMMEDIATE 'SELECT COUNT(1) FROM t_inb_rail_upload_temp WHERE row_num=:1 AND rate_category_id=:2 AND '||i.mandatory_check INTO lv_count USING pi_row_num,pi_category_id ;
+
+			IF lv_count > 0 THEN
+				sp_error_logging
+				(
+					pi_log_message         => 'Batch id:'||gv_batch_id||' Non Mandatory Check for:'||i.error_message||' For Row num:'||pi_row_num
+				);
+				sp_rates_error_login
+				(
+					pi_row_num			=> pi_row_num,
+					pi_error_message	=> i.error_message,
+					pi_type_message		=> 'Business Validation'
+				);
+			END IF;
+		EXCEPTION
+			WHEN OTHERS THEN
+				sp_rates_error_login
+				(
+					pi_row_num			=> pi_row_num,
+					pi_error_message	=> 'Issue in Database rates process',
+					pi_type_message		=> 'Data Validation'
+				);
+				sp_error_logging
+				(
+					pi_log_message         => 'Batch id:'||gv_batch_id||' Problem at Mandatory Category check: Error:'||SUBSTR(SQLERRM,1,200)||' For Row num:'||pi_row_num||' Category id:'||pi_category_id
+				);
+		END;
+	END LOOP;
+EXCEPTION
+	WHEN OTHERS THEN
+		NULL;
+END sp_mandatory_category_check;
+
+--DEVXXXX Start Category Fields Checking
+PROCEDURE sp_category_check
+(
+	pi_row_num					IN NUMBER,
+	pi_category_id				IN NUMBER
+)
+IS
+	lv_count					NUMBER;
+	lv_value_check              varchar(4000);
+	lv_error_msg                varchar(500);
+BEGIN
+	SELECT value_should_not_exist_check into lv_value_check
+	FROM  t_inb_rail_rates_config
+	WHERE category_id=pi_category_id AND checking_type='CATEGORY';
+
+	BEGIN
+
+		EXECUTE IMMEDIATE lv_value_check INTO lv_error_msg  USING pi_row_num,pi_category_id ;
+
+		IF lv_error_msg is not null then
+			sp_rates_error_login
+			(
+				pi_row_num			=> pi_row_num,
+				pi_error_message	=> 'Values should not be present for cost type(s) ('||LTRIM(RTRIM(lv_error_msg,'/'),'/')||')',
+				pi_type_message		=> 'Business Validation'
+			);
+			sp_error_logging
+			(
+				pi_log_message         => 'Batch id:'||gv_batch_id||' Values should not be present for cost type(s) ('||LTRIM(RTRIM(lv_error_msg,'/'),'/')||')'||' For Row num:'||pi_row_num||' Category id:'||pi_category_id
+			);
+		END IF;
+	EXCEPTION
+		WHEN NO_DATA_FOUND THEN
+		 NULL;
+		WHEN OTHERS THEN
+			sp_rates_error_login
+			(
+				pi_row_num			=> pi_row_num,
+				pi_error_message	=> 'Issue in Database rates process',
+				pi_type_message		=> 'Data Validation'
+			);
+			sp_error_logging
+			(
+				pi_log_message         => 'Batch id:'||gv_batch_id||' Problem at Category check: Error:'||SUBSTR(SQLERRM,1,200)||' For Row num:'||pi_row_num||' Category id:'||pi_category_id
+			);
+	END;
+EXCEPTION
+	WHEN OTHERS THEN
+		NULL;
+END sp_category_check;
+
+PROCEDURE sp_rates_check
+(
+	pi_row_num					IN NUMBER,
+	pi_category_id				IN NUMBER,
+	pi_cost_type_id				IN NUMBER,
+	po_seq                      OUT NUMBER
+)
+IS
+	lv_seq					    NUMBER;
+	lv_value_insert             varchar(4000);
+	lv_error_msg                varchar(500);
+	lv_count					NUMBER;
+	lv_id						NUMBER;
+BEGIN
+
+	BEGIN
+		lv_id:=gv_rates_id(pi_row_num);
+		po_seq:=lv_id;
+	EXCEPTION
+		WHEN OTHERS THEN
+			SELECT mandatory_check into lv_value_insert
+			FROM  t_inb_rail_rates_config
+			WHERE category_id=pi_category_id AND checking_type='RATES';
+
+			BEGIN
+				lv_seq:=inb_rates_seq.NEXTVAL;
+				EXECUTE IMMEDIATE lv_value_insert USING lv_seq,pi_row_num ;
+				lv_count:=sql%rowcount;
+
+				IF lv_count = 1 THEN
+					po_seq:=lv_seq;
+					gv_rates_id(pi_row_num):=lv_seq;
+				END IF;
+			EXCEPTION
+				WHEN OTHERS THEN
+					ROLLBACK;
+					lv_error_msg:=substr(sqlerrm,1,500);
+					sp_rates_error_login
+					(
+						pi_row_num			=> pi_row_num,
+						pi_error_message	=> 'Issue in Database rates process',
+						pi_type_message		=> 'Data Validation'
+					);
+					COMMIT;
+					sp_error_logging
+					(
+						pi_log_message         => 'Batch id:'||gv_batch_id||' Problem at Rates insertion Error:'||lv_error_msg||' For Row num:'||pi_row_num||' Category id:'||pi_category_id
+					);
+			END;
+	END;
+
+EXCEPTION
+	WHEN OTHERS THEN
+		sp_error_logging
+		(
+			pi_log_message         => 'Batch id:'||gv_batch_id||' For Row num:'||pi_row_num||' Cost type id:'||pi_cost_type_id||' category:'||pi_category_id||' error:'||substr(sqlerrm,1,200)
+		);
+END sp_rates_check;
+
+
+
+PROCEDURE sp_rates_details_check
+(
+	pi_row_num					IN NUMBER,
+	pi_category_id				IN NUMBER,
+	pi_cost_type_id				IN NUMBER,
+	pi_seq                      IN NUMBER
+)
+IS
+
+	lv_value_insert             varchar(4000);
+	lv_unit_type                varchar(40);
+    lv_error_msg                varchar(500);
+BEGIN
+
+	SELECT mandatory_check,unit_type into lv_value_insert,lv_unit_type
+	FROM  t_inb_rail_rates_config
+	WHERE category_id=pi_category_id AND cost_type_Id=pi_cost_type_id AND checking_type='RATES_DETAILS' ;
+
+	BEGIN
+		IF pi_cost_type_id IN (180,264) THEN
+			EXECUTE IMMEDIATE lv_value_insert USING pi_seq,lv_unit_type,pi_row_num,pi_cost_type_id,
+													pi_seq,lv_unit_type,pi_row_num,pi_cost_type_id,
+													pi_seq,lv_unit_type,pi_row_num,pi_cost_type_id,
+													pi_seq,lv_unit_type,pi_row_num,pi_cost_type_id,
+													pi_seq,lv_unit_type,pi_row_num,pi_cost_type_id,
+													pi_seq,lv_unit_type,pi_row_num,pi_cost_type_id,
+													pi_seq,lv_unit_type,pi_row_num,pi_cost_type_id;
+													--pi_seq,lv_unit_type,pi_row_num,pi_cost_type_id;
+		ELSIF pi_cost_type_id = 220	THEN
+			EXECUTE IMMEDIATE lv_value_insert USING pi_seq,lv_unit_type,pi_row_num,pi_cost_type_id,
+													pi_seq,lv_unit_type,pi_row_num,pi_cost_type_id,
+													pi_seq,lv_unit_type,pi_row_num,pi_cost_type_id,
+													pi_seq,lv_unit_type,pi_row_num,pi_cost_type_id,
+													pi_seq,lv_unit_type,pi_row_num,pi_cost_type_id,
+													pi_seq,lv_unit_type,pi_row_num,pi_cost_type_id,
+													pi_seq,lv_unit_type,pi_row_num,pi_cost_type_id,
+													pi_seq,lv_unit_type,pi_row_num,pi_cost_type_id,
+													pi_seq,lv_unit_type,pi_row_num,pi_cost_type_id;
+		ELSE
+			EXECUTE IMMEDIATE lv_value_insert USING pi_seq,lv_unit_type,pi_row_num,pi_cost_type_id ;
+		END IF;
+
+		--Need to develop
+		IF gv_rates_cnt_id = 0 THEN
+			gv_rates_cnt_id:=SQL%ROWCOUNT;
+		END IF;
+
+		--IF SQL%ROWCOUNT = 0 THEN
+		--	ROLLBACK;
+		--END IF;
+
+	EXCEPTION
+		WHEN OTHERS THEN
+			ROLLBACK;
+			lv_error_msg:=substr(sqlerrm,1,500);
+			--dbms_output.put_line(lv_value_insert);
+			sp_rates_error_login
+			(
+				pi_row_num			=> pi_row_num,
+				pi_error_message	=> 'Issue in Database rates process at rate details',
+				pi_type_message		=> 'DB Validation'
+			);
+			COMMIT;
+			sp_error_logging
+			(
+				pi_log_message         => 'Batch id:'||gv_batch_id||' Problem at Rates Details insertion Error:'||lv_error_msg||' For Row num:'||pi_row_num||' Cost type id:'||pi_cost_type_id
+			);
+
+	END;
+EXCEPTION
+	WHEN OTHERS THEN
+		lv_error_msg:=substr(sqlerrm,1,500);
+END sp_rates_details_check;
+
+PROCEDURE sp_rates_duplicate_temp_check
+(
+	pi_row_num					IN NUMBER,
+	pi_category_id				IN NUMBER,
+	pi_cost_type_id				IN NUMBER
+)
+IS
+	lv_value_insert             varchar(4000);
+	lv_error_msg                varchar(500);
+	lv_sql_statement			Varchar2(2000);
+	Type nt_error_message IS TABLE OF VARCHAR2(2000);
+	nt_error_message_type nt_error_message;
+	lv_temp_costtype_id_column VARCHAR2(30);
+	lv_duplicate_where_clause  VARCHAR2(500);
+	lv_values					VARCHAR2(20);
+	lv_duplicate_cost_type_exist VARCHAR2(20);
+	lv_costtype_desc			VARCHAR2(200);
+BEGIN
+	BEGIN
+		lv_duplicate_cost_type_exist:=gv_duplicate_cost_type_check(pi_category_id);
+	EXCEPTION
+		WHEN OTHERS THEN
+			gv_duplicate_cost_type_check(pi_category_id):=pi_category_id;
+
+			SELECT mandatory_check,temp_cost_type_name,duplicate_check_where into lv_value_insert,lv_temp_costtype_id_column,lv_duplicate_where_clause
+			FROM  t_inb_rail_rates_config
+			WHERE category_id=pi_category_id --AND cost_type_Id=pi_cost_type_id
+			      AND checking_type='DUPLICATE_TEMP'
+				  AND ROWNUM=1;
+			--BULK COLLECT INTO nt_error_message_type
+			-- lv_sql_statement:='SELECT SUBSTR(TO_CHAR(duplicate),1,2000)  FROM (SELECT listagg(TO_CHAR(row_num), '','') WITHIN group (order by row_num) duplicate FROM t_inb_temp_air_truck_upload
+								-- where '||lv_temp_costtype_id_column||'=:1 '||lv_duplicate_where_clause||'
+								-- group by '||lv_value_insert||' having count(1)>1 ) ';
+
+			lv_sql_statement:='SELECT SUBSTR(TO_CHAR(duplicate),1,2000)  FROM (SELECT listagg(TO_CHAR(row_num), '','') WITHIN group (order by row_num) duplicate FROM t_inb_rail_upload_temp
+								where rate_category_id=:1
+								group by '||lv_value_insert||' having count(1)>1 ) ';
+
+				BEGIN
+					EXECUTE IMMEDIATE lv_sql_statement BULK COLLECT INTO nt_error_message_type  USING pi_category_id ;
+
+					-- sp_error_logging
+					-- (
+						-- pi_log_message         => 'Batch id:'||gv_batch_id||' Row at Duplicate records exist Record count:'||nt_error_message_type.COUNT||' lv_value_insert:'||lv_value_insert
+					-- );
+
+					IF 	nt_error_message_type.COUNT>0 THEN
+						for i in nt_error_message_type.first..nt_error_message_type.count
+						loop
+							sp_error_logging
+							(
+								pi_log_message         => 'Batch id:'||gv_batch_id||' Row :'||nt_error_message_type(i)||' at Duplicate records exist '
+							);
+
+							sp_rates_error_login
+							(
+								pi_row_num			=> NULL,
+								pi_error_message	=> 'Row :'||SUBSTR(nt_error_message_type(i),1,240)||' at Duplicate records exist',
+								pi_type_message		=> 'Duplicate Validation'
+							);
+
+						end loop;
+					end if;
+
+				EXCEPTION
+					WHEN NO_DATA_FOUND THEN
+						NULL;
+					WHEN OTHERS THEN
+						lv_error_msg:=substr(sqlerrm,1,500);
+						sp_rates_error_login
+						(
+							pi_row_num			=> pi_row_num,
+							pi_error_message	=> 'Issue at Duplicate details check',
+							pi_type_message		=> 'Data Validation'
+						);
+						sp_error_logging
+						(
+							pi_log_message         => 'Batch id:'||gv_batch_id||'Problem at Duplicate records Error:'||lv_error_msg
+						);
+				END;
+		END;
+EXCEPTION
+		WHEN OTHERS THEN
+			sp_error_logging
+			(
+				pi_log_message         => 'Batch id:'||gv_batch_id||' Cost type id:'||pi_cost_type_id||' Temp duplicate Error :'||SUBSTR(SQLERRM,1,200)
+			);
+END sp_rates_duplicate_temp_check;
+
+
+PROCEDURE sp_rates_duplicate_rates_check
+(
+	pi_row_num					IN NUMBER,
+	pi_category_id				IN NUMBER,
+	pi_cost_type_id				IN NUMBER,
+	pi_type						IN VARCHAR2	DEFAULT NULL
+)
+IS
+	lv_value_insert             varchar(4000);
+	lv_error_msg                varchar(500);
+	lv_input                    NUMBER;
+	lv_costtype_desc			VARCHAR2(200);
+	lv_duplicate_check			NUMBER;
+BEGIN
+	BEGIN
+		lv_duplicate_check:=gv_duplicate_check(pi_row_num);
+	EXCEPTION
+		WHEN OTHERS THEN
+			gv_duplicate_check.DELETE;
+			gv_duplicate_check(pi_row_num):=pi_row_num;
+
+			EXECUTE IMMEDIATE 'SELECT mandatory_check
+							   FROM  t_inb_rail_rates_config
+							   WHERE category_id =:1 AND checking_type=''DUPLICATE_RATES''' INTO lv_value_insert  USING pi_category_id ;
+
+			BEGIN
+				EXECUTE IMMEDIATE lv_value_insert INTO lv_input  USING pi_row_num,pi_category_id,pi_category_id ;
+
+				IF 	lv_input > 0  THEN
+						IF pi_type ='UP' THEN
+							ROLLBACK;
+						END IF;
+						sp_rates_error_login
+						(
+							pi_row_num			=> pi_row_num,
+							pi_error_message	=> 'Rates Record found with the same rate criteria',
+							pi_type_message		=> 'Data validation'
+						);
+
+						sp_error_logging
+						(
+							pi_log_message         => 'Batch id:'||gv_batch_id||' Record already exists in DB for rate category ('||pi_category_id||') pi_row_num:'||pi_row_num||' Cost type id:'||pi_cost_type_id
+						);
+				END IF;
+
+			EXCEPTION
+				WHEN OTHERS THEN
+					lv_error_msg:=substr(sqlerrm,1,500);
+					--dbms_output.put_line(lv_value_insert);
+					sp_rates_error_login
+					(
+						pi_row_num			=> pi_row_num,
+						pi_error_message	=> 'Issue at Duplicate rates check in DB',
+						pi_type_message		=> 'Data Validation'
+					);
+					sp_error_logging
+					(
+						pi_log_message         => 'Batch id:'||gv_batch_id||' Issue at Duplicate rates check in DB Error:'||lv_error_msg||'  Rate category:'||pi_category_id||' For Rownum:'||pi_row_num
+					);
+			END;
+	END;
+EXCEPTION
+	WHEN OTHERS THEN
+		lv_error_msg:=substr(sqlerrm,1,500);
+		sp_error_logging
+		(
+			pi_log_message         => 'Batch id:'||gv_batch_id||' Issue at 1 Duplicate rates check in DB Error:'||lv_error_msg||' For Row num:'||pi_row_num||' Cost type id:'||pi_cost_type_id
+		);
+END sp_rates_duplicate_rates_check;
+
+
+PROCEDURE sp_cost_type_based_checks
+(
+	pi_row_num				IN NUMBER,
+	pi_category_id			IN NUMBER,
+	pi_cost_type_id 		IN NUMBER,
+	pi_type					IN VARCHAR2 --BI Before insertion in DB Tables, AC --After checking
+)
+IS
+	lv_rates_id				NUMBER;
+BEGIN
+	--dbms_output.put_line('Temp row number:'||pi_row_num||' gv_error_status:'||gv_error_status);
+	--Duplicate Check in Temp table
+	IF pi_type IN ( 'BI') THEN
+		sp_rates_duplicate_temp_check
+		(
+			pi_row_num			=> pi_row_num,
+			pi_category_id		=> pi_category_id,
+			pi_cost_type_id		=> pi_cost_type_id
+		);
+	END IF;
+	IF pi_type IN ( 'BI','UP') THEN
+		--Duplicate Check in DB
+		sp_rates_duplicate_rates_check
+		(
+			pi_row_num		=> pi_row_num,
+			pi_category_id	=> pi_category_id,
+			pi_cost_type_id	=> pi_cost_type_id,
+			pi_type			=> pi_type
+		);
+	END IF;
+
+	IF pi_type IN ('AC','UP') THEN
+		-- sp_error_logging
+		-- (
+			-- pi_log_message         => 'Batch id:'||gv_batch_id||' pi_type:'||pi_type||' gv_error_status:'||gv_error_status
+		-- );
+		IF gv_error_status = 'N' THEN
+			--Rates insertion for given cost type
+			sp_rates_check
+			(
+				pi_row_num					=> pi_row_num,
+				pi_category_id				=> pi_category_id,
+				pi_cost_type_id				=> pi_cost_type_id,
+				po_seq						=> lv_rates_id
+			);
+			IF lv_rates_id IS NOT NULL THEN
+				--Insertion in Rate details
+				sp_rates_details_check
+				(
+					pi_row_num					=> pi_row_num,
+					pi_category_id				=> pi_category_id,
+					pi_cost_type_id				=> pi_cost_type_id,
+					pi_seq						=> lv_rates_id
+				);
+			END IF;
+		END IF;
+	END IF;
+
+EXCEPTION
+	WHEN OTHERS THEN
+		NULL;
+END sp_cost_type_based_checks;
+
+PROCEDURE sp_error_logging
+(
+	pi_log_message         IN VARCHAR2
+)
+IS
+	PRAGMA AUTONOMOUS_TRANSACTION;
+BEGIN
+	pkg_common_util.pr_error_log
+	(
+		p_event_id            => NULL,
+		p_fia_error_code      => NULL,
+		p_error_type          => pkg_common_util.v_technical_error,
+		p_error_process       => pkg_common_util.v_inb_err_process_inld,
+		p_log_level           => pkg_common_util.v_error_5,
+		p_log_message         => pi_log_message,
+		p_created_by          =>'pkg_rail_rates_upload'
+	);
+	COMMIT;
+
+EXCEPTION
+	WHEN OTHERS THEN
+		dbms_output.put_line('welcome error logging exception');
+END sp_error_logging;
+
+PROCEDURE sp_cost_type_length_check
+(
+	pi_row_num							IN NUMBER,
+	pi_type								IN VARCHAR2, --MIN, FLAT
+	pi_cost_type_unit_rate				IN NUMBER,        --10021.236 15.1875
+	pi_total_digits						IN NUMBER,  --9
+	pi_precision_position				IN NUMBER,  --6
+	pi_without_precision_digits			IN NUMBER,  --5
+	pi_cost_type_desc					IN VARCHAR2
+)
+IS
+	lv_len								NUMBER;
+	lv_precision_position				NUMBER;
+BEGIN
+	lv_len:=LENGTH(ABS(pi_cost_type_unit_rate));--9 7
+	lv_precision_position:=INSTR(ABS(pi_cost_type_unit_rate),'.');--6 3
+
+	IF pi_cost_type_unit_rate <=0 THEN
+		sp_rates_error_login
+		(
+			pi_row_num			=> pi_row_num,
+			pi_error_message	=> pi_cost_type_desc||' value should be greater than Zero',
+			pi_type_message		=> 'Data validation'
+		);
+		sp_error_logging
+		(
+			pi_log_message         => 'Batch id:'||gv_batch_id||' '||pi_cost_type_desc||' value('||pi_cost_type_unit_rate||') should be greater than Zero for Row num:'||pi_row_num
+		);
+	END IF;
+
+	IF pi_precision_position = 0 THEN
+		IF lv_precision_position > 0 THEN
+			sp_rates_error_login
+			(
+				pi_row_num			=> pi_row_num,
+				pi_error_message	=> pi_cost_type_desc||' value should not contain decimals',
+				pi_type_message		=> 'Data validation'
+			);
+			sp_error_logging
+			(
+				pi_log_message         => 'Batch id:'||gv_batch_id||' '||pi_cost_type_desc||' value('||pi_cost_type_unit_rate||') value should not contain decimals for Row num:'||pi_row_num
+			);
+		END IF;
+	END IF;
+
+	--Total no of digits
+	IF lv_len > pi_total_digits THEN
+		sp_rates_error_login
+		(
+			pi_row_num			=> pi_row_num,
+			pi_error_message	=> pi_cost_type_desc||' value length should not be more than '||pi_total_digits||' digits ',
+			pi_type_message		=> 'Data validation'
+		);
+		sp_error_logging
+		(
+			pi_log_message         => 'Batch id:'||gv_batch_id||' '||pi_cost_type_desc||' value('||pi_cost_type_unit_rate||') length should not be more than '||pi_total_digits||' digits for Row num:'||pi_row_num
+		);
+	END IF;
+
+	IF lv_precision_position > pi_precision_position AND pi_precision_position<>0 THEN
+		sp_rates_error_login
+		(
+			pi_row_num			=> pi_row_num,
+			pi_error_message	=> pi_cost_type_desc||' numeric part should be of length <='||CASE WHEN pi_type='MIN' or pi_precision_position=0 THEN '3' ELSE '5' END||CASE WHEN pi_precision_position<>0 THEN ' and decimal part should be of length <=3' END,
+			pi_type_message		=> 'Data validation'
+		);
+		sp_error_logging
+		(
+			pi_log_message         => 'Batch id:'||gv_batch_id||' '||pi_cost_type_desc||' numeric part should be of length <='||CASE WHEN pi_type='MIN' THEN '3' ELSE '5' END||' and decimal part should be of length <=3 of ('||pi_cost_type_unit_rate||') for Row num:'||pi_row_num
+		);
+
+	END IF;
+
+	--Only Numeric value
+	IF lv_precision_position = 0 AND lv_len > pi_without_precision_digits AND pi_without_precision_digits<>0 THEN
+		sp_rates_error_login
+		(
+			pi_row_num			=> pi_row_num,
+			pi_error_message	=> pi_cost_type_desc||' should be of length <='||pi_without_precision_digits||' digits',
+			pi_type_message		=> 'Data validation'
+		);
+		sp_error_logging
+		(
+			pi_log_message         => 'Batch id:'||gv_batch_id||' '||pi_cost_type_desc||' should be of length <='||pi_without_precision_digits||' digits of ('||pi_cost_type_unit_rate||') for Row num:'||pi_row_num
+		);
+	END IF;
+
+	--After decimal positions 12.56369 8 -3= 5 1.1548=> 6 -2=4
+	IF (lv_len-lv_precision_position) > 3 AND lv_precision_position>0 THEN
+		sp_rates_error_login
+		(
+			pi_row_num			=> pi_row_num,
+			pi_error_message	=> pi_cost_type_desc||' decimal part should be of length <=3',
+			pi_type_message		=> 'Data validation'
+		);
+		sp_error_logging
+		(
+			pi_log_message         => 'Batch id:'||gv_batch_id||' '||pi_cost_type_desc||' decimal part should be of length <=3 of ('||pi_cost_type_unit_rate||') for Row num:'||pi_row_num
+		);
+	END IF;
+
+		-- sp_error_logging
+		-- (
+			-- pi_log_message         => 'Batch id:'||gv_batch_id||' '||pi_cost_type_desc||' of ('||pi_cost_type_unit_rate||') for Row num:'||pi_row_num
+		-- );
+
+EXCEPTION
+	WHEN OTHERS THEN
+		NULL;
+END sp_cost_type_length_check;
+
+
+
+
+END pkg_rail_rates_upload;

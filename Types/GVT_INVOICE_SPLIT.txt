@@ -1,0 +1,1 @@
+create or replace TYPE  "GVT_INVOICE_SPLIT" IS TABLE OF gv_invoice_split;

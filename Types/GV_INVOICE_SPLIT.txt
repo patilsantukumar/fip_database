@@ -1,0 +1,26 @@
+create or replace TYPE  "GV_INVOICE_SPLIT"  AS OBJECT
+(
+	gv_invoice_no			varchar2(40),
+	gv_carrier_id			number,
+	gv_inv_id				number,
+	gv_gl_acct_no			varchar2(40),
+	gv_cost_type_id			number,
+	gv_container_no			varchar2(40),
+	gv_bl_no				varchar2(40),
+	gv_po_no				varchar2(50),
+	gv_ion					varchar2(40),
+	gv_process_type			varchar2(20),
+	gv_cost                 number,
+	gv_shiptype_id			number,
+	gv_notify_party_name	varchar2(100),
+	gv_notify_city			varchar2(100),
+	gv_final_dest_ctry_id	varchar2(40),
+    gv_role_id				varchar2(40),
+	gv_inv_po_id			integer,
+	gv_material_tax_code	VARCHAR2(20),
+	gv_ship_mode_id			NUMBER,
+	gv_truck_invoice_identifier VARCHAR2(10),
+	gv_so_no				VARCHAR2(100),
+	gv_sail_type_id			NUMBER,
+    legal_entity            number
+);

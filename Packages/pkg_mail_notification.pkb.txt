@@ -1,0 +1,401 @@
+create or replace PACKAGE BODY pkg_mail_notification
+IS
+/*-----------------------------------------------------------------------------
+	NAME:       sp_sending_mail_attachment
+	PURPOSE:    This Procedure is used to sending Mail attachment
+	REVISIONS:
+	VER            DATE                   AUTHOR             DESCRIPTION
+------------------------------------------------------------------------------
+	1.0        24/DEC/2015               Naresh          Procedure is Created.
+------------------------------------------------------------------------------*/
+PROCEDURE sp_sending_mail_attachment
+(
+	pi_sender_mail_id					IN 	VARCHAR2,
+	pi_rec_mail_id						IN 	VARCHAR2,
+	pi_smtp_server_ip					IN 	VARCHAR2,
+	pi_smtp_port_no						IN 	NUMBER,
+	pi_subject							IN 	VARCHAR2,
+	pi_file_name						IN 	VARCHAR2,
+	pi_file_ext							IN 	VARCHAR2,
+	pi_data_clob						IN 	CLOB,
+	po_response							OUT	NUMBER
+)
+IS
+    lv_connection             UTL_SMTP.connection;
+    lv_mime_boundary CONSTANT VARCHAR2(256) := 'the boundary can be almost anything';
+    lv_clob                   CLOB;
+    lv_len                    INTEGER;
+    lv_index                  INTEGER;
+BEGIN
+
+    lv_connection := UTL_SMTP.open_connection(pi_smtp_server_ip);
+    UTL_SMTP.helo(lv_connection, pi_smtp_port_no);
+    UTL_SMTP.mail(lv_connection, pi_sender_mail_id);
+
+	--For Multiple Receiver Mail id
+	for i IN (select regexp_substr(pi_rec_mail_id,'[^,]+', 1, level) reciever_mail_id from dual
+			  connect by regexp_substr(pi_rec_mail_id, '[^,]+', 1, level) is not null )
+	loop
+		UTL_SMTP.rcpt(lv_connection, i.reciever_mail_id);
+	end loop;
+
+    UTL_SMTP.open_data(lv_connection);
+
+    UTL_SMTP.write_data(lv_connection, 'From: ' || pi_sender_mail_id|| UTL_TCP.crlf);
+    UTL_SMTP.write_data(lv_connection, 'To: ' || pi_rec_mail_id || UTL_TCP.crlf);
+    UTL_SMTP.write_data(lv_connection, 'Subject:'||pi_subject || UTL_TCP.crlf);
+    UTL_SMTP.write_data(lv_connection, 'MIME-Version: 1.0' || UTL_TCP.crlf);
+
+    UTL_SMTP.write_data(lv_connection, 'Content-Type: multipart/mixed; boundary="' || lv_mime_boundary || '"' || UTL_TCP.crlf
+    );
+    UTL_SMTP.write_data(lv_connection, UTL_TCP.crlf);
+    UTL_SMTP.write_data(lv_connection,  'This is a multi-part message in MIME format.' || UTL_TCP.crlf );
+
+    UTL_SMTP.write_data(lv_connection, '--' || lv_mime_boundary || UTL_TCP.crlf);
+   -- UTL_SMTP.write_data(lv_connection, 'Content-Type: text/plain' || UTL_TCP.crlf);
+   UTL_SMTP.write_data(lv_connection, 'Content-Type: application/vnd.ms-excel' || UTL_TCP.crlf);
+
+    UTL_SMTP.write_data(lv_connection, 'Content-Disposition: attachment; filename="' || pi_file_name||'.'||pi_file_ext || '"' || UTL_TCP.crlf
+    );
+    UTL_SMTP.write_data(lv_connection, UTL_TCP.crlf);
+
+	lv_clob:=pi_data_clob;
+    lv_len := DBMS_LOB.getlength(lv_clob);
+    lv_index := 1;
+
+    WHILE lv_index <= lv_len
+    LOOP
+        UTL_SMTP.write_data(lv_connection, DBMS_LOB.SUBSTR(lv_clob, 32000, lv_index));
+        lv_index := lv_index + 32000;
+    END LOOP;
+
+    UTL_SMTP.write_data(lv_connection, UTL_TCP.crlf);
+    UTL_SMTP.write_data(lv_connection, '--' || lv_mime_boundary || '--' || UTL_TCP.crlf);
+
+    UTL_SMTP.close_data(lv_connection);
+    UTL_SMTP.quit(lv_connection);
+
+	po_response:=0;
+
+EXCEPTION
+	WHEN OTHERS THEN
+		po_response:=1;
+		pkg_common_util.pr_error_log
+		(
+			p_event_id        => gv_notification_event_id,
+			p_error_type      => pkg_common_util.v_technical_error,
+			p_error_process   => pkg_common_util.v_err_process_cstsp,
+			p_log_level       => pkg_common_util.v_error_5,
+			p_log_message     => SQLCODE||' '||SUBSTR(SQLERRM,1,1500),
+			p_created_by      => 'PKG_MAIL_NOTIFICATION'
+		);
+END sp_sending_mail_attachment;
+
+/*-----------------------------------------------------------------------------
+	NAME:       sp_mail_notifiaction_main
+	PURPOSE:    This Mail sending Main Procedure
+	REVISIONS:
+	VER            DATE                   AUTHOR             DESCRIPTION
+------------------------------------------------------------------------------
+	1.0        24/DEC/2015               Naresh          Procedure is Created.
+------------------------------------------------------------------------------*/
+PROCEDURE sp_mail_notifiaction_main
+IS
+	lv_clob						CLOB;
+	lv_response					NUMBER;
+	lv_header					VARCHAR2(2000);
+	lv_date						DATE:=TRUNC(SYSDATE-1);
+	lv_subject					VARCHAR2(200);
+	lv_file_name				VARCHAR2(200);
+	lv_data						VARCHAR2(4000);
+	lv_receiver_mail_id			VARCHAR2(2550);
+	lv_space					VARCHAR2(6):=', ';
+	lv_proc_name				VARCHAR2(100):='PKG_MAIL_NOTIFICATION.SP_MAIL_NOTIFIACTION_MAIN';
+	lv_no_of_rec_proces     	NUMBER:= 0;
+	lv_event_id             	NUMBER:= sq_event_id.NEXTVAL;
+	lv_last_modified_by 		VARCHAR2(100):= pkg_common_util.v_inb_modified_by;
+	lv_process_id 				NUMBER:= sq_job_id.NEXTVAL;
+	lv_err_msg					VARCHAR2(2000);
+
+BEGIN
+
+	gv_notification_event_id:=NULL;
+
+	pkg_common_util.pr_event_log
+	(
+		p_event_id           => lv_event_id,
+		p_process_id         => lv_process_id,
+		p_proc_name          => lv_proc_name,
+		p_no_of_rec_proce    => lv_no_of_rec_proces,
+		p_status             => pkg_common_util.v_status_start,
+		p_process_name       => 'PKG_MAIL_NOTIFICATION',
+		p_last_modified_by   => lv_last_modified_by
+	);
+
+	gv_notification_event_id:=lv_event_id;
+
+	lv_clob:=NULL;
+	gv_notification_mail_det.DELETE;
+	gv_notification_category_det.DELETE;
+
+   --Assign Notification Category against Receiver User Groups
+   gv_notification_category_det(pkg_common_util.v_inb_customer_added)		:= gv_controlling_amsterdam;
+   gv_notification_category_det(pkg_common_util.v_inb_customer_missing) 	:= gv_controlling_amsterdam;
+   gv_notification_category_det(pkg_common_util.v_inb_ion_missing)			:= gv_controlling_amsterdam;
+   gv_notification_category_det(pkg_common_util.v_inb_shpt_ion_missing)		:= gv_controlling_amsterdam;
+
+   gv_notification_category_det(pkg_common_util.v_inb_gl_acct_missing)		:= gv_fip_inbound;
+
+   gv_notification_category_det(pkg_common_util.v_inb_inv_pdf_not_received) := gv_fss_amsterdamFSS;
+   gv_notification_category_det(pkg_common_util.v_inb_inv_fss_threshold)	:= gv_fss_amsterdamFSS;
+
+   gv_notification_category_det(pkg_common_util.v_inb_inv_matching_failed)  := gv_market_user;
+
+
+   EXECUTE IMMEDIATE 'TRUNCATE TABLE gt_temp_notification_det';
+
+	--Getting Configured Mail ids against given Recipient User Group
+    FOR i IN (
+				SELECT role_code,role_id
+				FROM t_groups s
+				WHERE s.role_code IN (gv_controlling_amsterdam, gv_fip_inbound, gv_fss_amsterdamFSS, gv_market_user)
+					  AND active_status ='Y'
+			  )
+	LOOP
+		gv_notification_mail_det(i.role_code):= i.role_id;
+	END LOOP;
+
+	--lv_header:='S.No,Notification Reason,Customer Name,Customer Number,Shipment No,Invoice No,Cost Type,Carrier Code,Container No,BL No,PO No,Created Date';
+
+	--Combined all notification into temporary table
+	INSERT INTO gt_temp_notification_det
+	(
+			notification_reason, customer_name, customer_code, shipment_no, invoice_no,
+			cost_type, carrier_code, container_no, bl_no, po_no, rowids, created_date, notification_category,
+			invoiced_cost,fss_threshold,user_group_category
+    )
+    SELECT  replace(notification_reason,',',' '), customer_name, customer_no,shipment_id,invoice_no,cost_type,
+	       carrier,	container_no,bl_no,po_no,rowids,created_date,
+		   notification_category,invoiced_cost,fss_threshold,user_group_category
+    FROM
+    (
+		--Customer Missing, ION Missing,GL Account Missing,FSS threshold Notification
+		SELECT
+			   DISTINCT notification_reason, null customer_name,	   customer_no, 		   shipment_id,
+			   invoice_no, 		   		   cost_type,			   	   carrier, 	   		   container_no,
+			   bl_no, 		   			   po_no,    	   			   rowid rowids,			   created_date,
+			   notification_category,	   invoiced_cost,			   fss_threshold,			fn_category_user_group(notification_category) user_group_category
+		FROM   t_inb_notifications
+		WHERE  ((TRUNC(created_date)=lv_date AND email_flag ='N') OR email_flag ='N')
+		UNION ALL
+		--New Customer Creation Notification
+		SELECT
+				pkg_common_util.v_inb_customer_added notification_reason,customer_name,customer_code, 			NULL shipment_no,
+				NULL invoice_no			,NULL cost_type,			fn_get_common_description(carrier_id,'CARRIER') carrier,
+				NULL container_no,		NULL bl_no,				    NULL po_no,						NULL rowids,
+				s.creation_date,		pkg_common_util.v_inb_customer_added notification_category, 0 ,0,
+				fn_category_user_group(pkg_common_util.v_inb_customer_added)
+		FROM   t_customer  s
+		WHERE TRUNC(creation_date)=lv_date
+		UNION ALL
+		SELECT
+				pkg_common_util.v_inb_inv_pdf_not_received notification_reason,
+				NULL customer_name,
+				NULL customer_code,             NULL shipment_no,
+				s.invoice_no            ,		NULL cost_type,            fn_get_common_description(carrier_id,'CARRIER') carrier,
+				NULL container_no,        		NULL bl_no,                NULL po_no,                        NULL rowids,
+				s.CREATION_DATE,            pkg_common_util.v_inb_inv_pdf_not_received notification_category,0,0,
+				fn_category_user_group(pkg_common_util.v_inb_inv_pdf_not_received)
+		FROM    t_inb_invoice s
+		WHERE   TRUNC(S.CREATION_DATE) = lv_date
+				AND s.status = gv_pdf_not_recieved_status
+    );
+	COMMIT;
+
+	FOR i IN 1..gv_ntt_notification_category1.COUNT
+	LOOP
+		lv_clob				:=NULL;
+		lv_subject			:=NULL;
+		lv_file_name		:=NULL;
+		lv_receiver_mail_id	:=NULL;
+
+		--Looping based on notification category.
+		FOR j IN (
+			SELECT	notification_reason, customer_name, customer_code, shipment_no, invoice_no,
+					cost_type, carrier_code, container_no, bl_no, po_no, rowids, created_date, notification_category,
+					rownum rnow,invoiced_cost,fss_threshold
+			FROM 	gt_temp_notification_det
+			WHERE 	user_group_category = gv_ntt_notification_category1(i)
+		)
+		LOOP
+			lv_data:=NULL;
+
+			IF j.rnow = 1 THEN
+				BEGIN
+					--Getting Receiver mail id based on notification category
+					SELECT TO_CHAR(LISTAGG(us.email_id,',') WITHIN GROUP(ORDER BY NULL)) INTO lv_receiver_mail_id
+					FROM  t_user us
+					WHERE role_id =gv_notification_mail_det(gv_ntt_notification_category1(i))
+						  AND active_status ='Y';
+				EXCEPTION
+					WHEN OTHERS THEN
+						lv_receiver_mail_id:=NULL;
+				END ;
+
+				--If Receiver Mail id is Empty then no need to send Mail
+				IF lv_receiver_mail_id IS NULL THEN
+					EXIT;
+				END IF;
+
+				lv_subject		:= gv_ntt_notification_category1(i);
+				lv_file_name	:= gv_ntt_notification_category1(i)||' As On '||TO_CHAR(lv_date,'DD-MON-YYYY');
+
+	/* 			IF gv_notification_category_det(j.notification_category) = pkg_common_util.v_inb_customer_added THEN
+					lv_header:='S.No'||lv_space||'Customer Name'||lv_space||'Customer Number'||lv_space||'Created Date';
+
+				ELSIF  gv_notification_category_det(j.notification_category) =pkg_common_util.v_inb_customer_missing THEN
+					lv_header:='S.No'||lv_space||'Notification Reason'||lv_space||'Customer Number'||lv_space||'Shipment No'||lv_space||'Container No'||lv_space||'BL No'||lv_space||'PO No'||lv_space||'Created Date';
+
+				ELSIF  gv_notification_category_det(j.notification_category) =pkg_common_util.v_inb_shpt_ion_missing  THEN
+
+					lv_header:='S.No'||lv_space||'Notification Reason'||lv_space||'Customer Number'||lv_space||'Invoice NO'||lv_space||'Container No'||lv_space||'BL No'||lv_space||'PO No'||lv_space||'Created Date';
+
+				ELSIF  gv_notification_category_det(j.notification_category) =pkg_common_util.v_inb_ion_missing AND j.shipment_no IS NOT NULL THEN
+					lv_header:='S.No'||lv_space||'Notification Reason'||lv_space||'Customer Number'||lv_space||'Shipment No'||lv_space||'Container No'||lv_space||'BL No'||lv_space||'PO No'||lv_space||'Created Date';
+
+				ELSIF gv_notification_category_det(j.notification_category) = pkg_common_util.v_inb_gl_acct_missing THEN
+					lv_header:='S.No'||lv_space||'Notification Reason'||lv_space||'Customer Name'||lv_space||'Customer Number'||lv_space||'Shipment No'||lv_space||'Invoice No'||lv_space||'Cost Type'||lv_space||'Carrier Code'||lv_space||'Container No'||lv_space||'BL No'||lv_space||'PO No'||lv_space||'Created Date';
+
+				ELSIF gv_notification_category_det(j.notification_category) IN (pkg_common_util.v_inb_inv_pdf_not_received,pkg_common_util.v_inb_inv_matching_failed) THEN
+					lv_header:='S.No'||lv_space||'Notification Reason'||lv_space||'Invoice No'||lv_space||'Carrier'||lv_space||'Created Date';
+
+				ELSIF gv_notification_category_det(j.notification_category) = pkg_common_util.v_inb_inv_fss_threshold THEN
+					lv_header:='S.No'||lv_space||'Notification Reason'||lv_space||'Invoice No'||lv_space||'Carrier'||lv_space||'Invoice Cost'||lv_space||'FSS Threshold'||lv_space||'Created Date';
+
+				END IF;			 */
+
+					lv_header:='S.No,Notification Reason,Customer Name,Customer Number,Shipment No,Invoice No,Cost Type,
+					Carrier ,Container No,BL No,PO No,Invoice Cost,FSS Threshold,Created Date';
+
+				lv_clob	 :=lv_header||CHR(13);
+
+			END IF;
+
+			--Data Fields for particular notification category
+			lv_data:=j.rnow||lv_space||j.notification_reason||lv_space||j.customer_name||lv_space||j.customer_code||lv_space||j.shipment_no
+					||lv_space||j.invoice_no||lv_space||j.cost_type||lv_space||j.carrier_code
+					||lv_space||j.container_no||lv_space||j.bl_no||lv_space||TO_CHAR(j.po_no)||lv_space||j.invoiced_cost
+					||lv_space||j.fss_threshold||TO_CHAR(j.created_date,'DD-MON-YYYY HH24:MI:SS')||CHR(13);
+
+			/*
+			IF gv_notification_category_det(j.notification_category) = pkg_common_util.v_inb_customer_added THEN
+				lv_data:=j.rnow||lv_space||j.customer_name||lv_space||j.customer_code||lv_space||TO_CHAR(j.created_date,'DD-MON-YYYY HH24:MI:SS')||CHR(13);
+
+			ELSIF  gv_notification_category_det(j.notification_category) =pkg_common_util.v_inb_customer_missing THEN
+				lv_data:=j.rnow||lv_space||j.notification_reason||lv_space||j.customer_code||lv_space||
+						 j.shipment_no||lv_space||j.container_no||lv_space||j.bl_no||lv_space||TO_CHAR(j.po_no)||lv_space||TO_CHAR(j.created_date,'DD-MON-YYYY HH24:MI:SS')||CHR(13);
+
+			ELSIF  gv_notification_category_det(j.notification_category) =pkg_common_util.v_inb_shpt_ion_missing THEN
+				lv_data:=j.rnow||lv_space||j.notification_reason||lv_space||j.customer_code||lv_space||j.invoice_no||lv_space||j.container_no||lv_space||j.bl_no||lv_space||TO_CHAR(j.po_no)||lv_space||TO_CHAR(j.created_date,'DD-MON-YYYY HH24:MI:SS')||CHR(13);
+
+			ELSIF  gv_notification_category_det(j.notification_category) =pkg_common_util.v_inb_ion_missing AND j.shipment_no IS NOT NULL THEN
+				lv_data:=j.rnow||lv_space||j.notification_reason||lv_space||j.customer_code||lv_space||
+						 j.shipment_no||lv_space||j.container_no||lv_space||j.bl_no||lv_space||TO_CHAR(j.po_no)||lv_space||TO_CHAR(j.created_date,'DD-MON-YYYY HH24:MI:SS')||CHR(13);
+
+			ELSIF gv_notification_category_det(j.notification_category) = pkg_common_util.v_inb_gl_acct_missing THEN
+				lv_data:=j.rnow||lv_space||j.notification_reason||lv_space||j.invoice_no||lv_space||j.cost_type||lv_space||TO_CHAR(j.created_date,'DD-MON-YYYY HH24:MI:SS')||CHR(13);
+
+			ELSIF gv_notification_category_det(j.notification_category) IN (pkg_common_util.v_inb_inv_pdf_not_received,pkg_common_util.v_inb_inv_matching_failed) THEN
+				lv_data  :=j.rnow||lv_space||j.notification_reason||lv_space||j.invoice_no||lv_space||j.carrier_code||lv_space||TO_CHAR(j.created_date,'DD-MON-YYYY HH24:MI:SS')||CHR(13);
+
+			ELSIF gv_notification_category_det(j.notification_category) = pkg_common_util.v_inb_inv_fss_threshold THEN
+				lv_data  :=j.rnow||lv_space||j.notification_reason||lv_space||j.invoice_no||lv_space||j.carrier_code||lv_space||j.invoiced_cost||lv_space||j.fss_threshold||lv_space||TO_CHAR(j.created_date,'DD-MON-YYYY HH24:MI:SS')||CHR(13);
+			END IF;	 */
+
+			lv_clob:=lv_clob||lv_data;
+
+		END LOOP;
+
+			IF lv_file_name IS NOT NULL THEN
+				sp_sending_mail_attachment
+				(
+					pi_sender_mail_id		=> gv_sender_mail_id,
+					pi_rec_mail_id			=> lv_receiver_mail_id,
+					pi_smtp_server_ip		=> gv_smtp_server_ip,
+					pi_smtp_port_no			=> gv_smtp_port_no,
+					pi_subject				=> lv_subject,
+					pi_file_name			=> lv_file_name,
+					pi_file_ext				=> 'csv',
+					pi_data_clob			=> lv_clob,
+					po_response				=> lv_response
+				);
+
+				IF lv_response = 0 THEN
+				--New to update notification table if successfully notification has delivered
+
+					UPDATE	t_inb_notifications
+					SET 	email_flag  = 'Y',
+							mail_sent_date =SYSDATE
+					WHERE ROWID IN
+					(
+						SELECT rowids FROM gt_temp_notification_det
+						WHERE 	user_group_category = gv_ntt_notification_category1(i)
+					);
+					COMMIT;
+
+				END IF;
+			END IF;
+
+	END LOOP;
+
+	pkg_common_util.pr_event_log
+	(
+		p_event_id           => lv_event_id,
+		p_process_id         => lv_process_id,
+		p_proc_name          => lv_proc_name,
+		p_no_of_rec_proce    => lv_no_of_rec_proces,
+		p_status             => pkg_common_util.v_status_end,
+		p_process_name       => 'PKG_MAIL_NOTIFICATION',
+		p_last_modified_by   => lv_last_modified_by
+	);
+
+EXCEPTION
+	WHEN OTHERS THEN
+			lv_err_msg:=SQLCODE||' '||SUBSTR(SQLERRM,1,1500);
+			pkg_common_util.pr_error_log
+			(
+				p_event_id        => lv_event_id,
+				p_error_type      => pkg_common_util.v_technical_error,
+				p_error_process   => pkg_common_util.v_err_process_cstsp,
+				p_log_level       => pkg_common_util.v_error_5,
+				p_log_message     => lv_err_msg,
+				p_created_by      => 'PKG_MAIL_NOTIFICATION'
+			);
+END sp_mail_notifiaction_main;
+
+/*-----------------------------------------------------------------------------
+	NAME:       fn_category_user_group
+	PURPOSE:    This Function is used to get the receiver user groups details
+	REVISIONS:
+	VER            DATE                   AUTHOR             DESCRIPTION
+------------------------------------------------------------------------------
+	1.0        24/DEC/2015               Naresh          Function is Created.
+------------------------------------------------------------------------------*/
+FUNCTION fn_category_user_group
+(
+	pi_category							IN VARCHAR2
+) RETURN NUMBER
+IS
+	lv_count					NUMBER;
+BEGIN
+
+	RETURN gv_notification_category_det(pi_category);
+
+EXCEPTION
+		WHEN OTHERS THEN
+			RETURN NULL;
+END fn_category_user_group;
+
+
+
+END pkg_mail_notification;

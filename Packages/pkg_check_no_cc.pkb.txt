@@ -1,0 +1,423 @@
+create or replace PACKAGE BODY pkg_check_no_cc
+IS
+
+FUNCTION pr_ocean (p_inv_id NUMBER, P_shiptype NUMBER) RETURN VARCHAR2
+IS
+v_msg  VARCHAR2(1000) ;
+v_msg_end VARCHAR2(100);
+v_msg_cur VARCHAR2(100);
+v_msg_rate_inactive VARCHAR2(100);
+v_cost_type VARCHAR2(100);
+v_calc_units VARCHAR2(100);
+v_volume NUMBER;
+v_weight NUMBER;
+v_currency NUMBER;
+v_currency_code VARCHAR2(10);
+v_currency_rates NUMBER;
+v_currency_rate_code VARCHAR2(10);
+v_active_status_ratdet VARCHAR2(1);
+v_range_flag VARCHAR2(2);
+v_shipTYPE NUMBER;
+v_cost_desc VARCHAR2(50);
+v_event_id NUMBER;
+v_interface_name VARCHAR2(20);
+v_shipment_date  DATE;
+
+CURSOR c_value
+IS
+SELECT cost_type_id , rates_id, split_ratio, qty, chargeable_days, NULL inv_cont_id, NULL container_no, carrier_id
+FROM t_inb_inv_bl_line_item
+WHERE inv_id=p_inv_id
+AND  rates_id IS not NULL AND calculated_cost IS NULL
+UNION
+SELECT cost_type_id , rates_id, split_ratio, qty, chargeable_days, inv_cont_id, container_no, carrier_id
+FROM t_inb_inv_cont_line_item
+WHERE inv_id=p_inv_id
+AND  rates_id IS NOT NULL AND calculated_cost IS NULL
+UNION
+SELECT cost_type_id, rates_id, split_ratio, qty, chargeable_days, NULL inv_cont_id, NULL container_no, carrier_id
+FROM t_inb_inv_so_line_item
+WHERE inv_id=p_inv_id
+AND  rates_id IS NOT NULL AND calculated_cost IS NULL;
+
+TYPE cost_details IS table of c_value%ROWTYPE;
+v_cost_details  cost_details;
+
+BEGIN
+
+v_event_id 				:= sq_event_id.NEXTVAL;
+v_interface_name        := 'PKG_CHECK_NO_CC';
+v_msg                   :='value is required for';
+
+OPEN c_value;
+LOOP
+FETCH c_value BULK COLLECT INTO v_cost_details;
+EXIT WHEN v_cost_details.COUNT=0;
+
+BEGIN
+
+SELECT nvl(shipTYPE_id,11), shipment_date INTO v_shipTYPE, v_shipment_date FROM t_inb_invoice
+WHERE inv_id=p_inv_id
+AND inv_version=1
+AND active_status='Y';
+
+IF v_shipTYPE in (6,7,8)  THEN
+
+SELECT currency_id INTO v_currency FROM t_inb_invoice WHERE inv_id =p_inv_id;
+
+FOR I IN   v_cost_details.FIRST .. v_cost_details.LAST
+LOOP
+SELECT cost_type_desc INTO v_cost_desc FROM t_costtype where cost_type_id = v_cost_details(i).cost_TYPE_id;
+v_msg_end := 'for Cost Type '||v_cost_desc ;
+
+v_calc_units := fn_derive_unitTYPE(v_cost_details(i).cost_TYPE_id,P_shipTYPE, v_cost_details(i).rates_id, v_shipment_date);
+
+SELECT distinct currency_id, active_status INTO v_currency_rates, v_active_status_ratdet FROM t_inb_rates_details WHERE rates_id = v_cost_details(i).rates_id;
+
+IF v_currency <> v_currency_rates
+ THEN
+    select currency INTO v_currency_code from t_currency where currency_id = v_currency;
+    select currency INTO v_currency_rate_code from t_currency where currency_id = v_currency_rates;
+    v_msg_cur := ' Currency ' ||v_currency_rate_code||' in Rates is not matching with currency '||v_currency_code|| ' in Invoice';
+  -- DBMS_OUTPUT.PUT_LINE('Currency ID ' ||'(select currency_code from t_currency where currency_id = v_currency_rates)'||' in Rates is not matching with currency ID ' ||v_currency|| ' in Invoice');
+END IF;
+
+IF v_active_status_ratdet = 'N'
+  THEN
+  v_msg_rate_inactive :='Rate '||v_cost_details(i).rates_id||' is not active in T_INB_RATES_DETAILS table';
+  DBMS_OUTPUT.PUT_LINE('rate Det inactive :'||v_msg_rate_inactive);
+END IF;
+
+   IF v_calc_units='PerContainer'
+   THEN
+        IF v_cost_details(i).split_ratio IS NULL
+        THEN
+             v_msg := v_msg||'Split Ratio for Inv_id '||v_msg_end;
+             DBMS_OUTPUT.PUT_LINE(v_msg);
+        END IF;
+
+    ELSIF v_calc_units in ('Demurrage','Detention','Local Port Storage')
+    THEN
+        IF v_cost_details(i).split_ratio IS NULL OR v_cost_details(i).chargeable_days IS NULL
+        THEN
+        v_msg := CASE when v_cost_details(i).split_ratio IS NULL THEN v_msg || ' Split Ratio ' ELSE v_msg END||v_msg_END;
+        v_msg := CASE when v_cost_details(i).chargeable_days IS NULL THEN replace(replace(v_msg,v_msg_END),'AND',',')|| ' Chargeable Days ' ||v_msg_END ELSE v_msg END ;
+        DBMS_OUTPUT.PUT_LINE(v_msg);
+        END IF;
+
+   ELSIF v_calc_units in ('PerCBM','PerCBMrange')
+   THEN
+      SELECT 	cont_shpmt_volume, cont_shpmt_weight INTO v_volume, v_weight
+					FROM 	t_inb_inv_container
+					WHERE   inv_id = p_inv_id
+							AND inv_cont_id = v_cost_details(i).inv_cont_id
+							AND container_no = v_cost_details(i).container_no;
+DBMS_OUTPUT.PUT_LINE('weight --'||v_weight|| ' Volume--'|| v_volume ||'v_currency'||v_currency||'v_calc_units'||v_calc_units) ;
+      IF v_cost_details(i).split_ratio IS NULL OR v_volume IS NULL OR v_weight IS NULL
+      THEN
+      v_msg := CASE when v_cost_details(i).split_ratio IS NULL THEN v_msg || ' Split Ratio ' ||v_msg_END ELSE v_msg END;
+      v_msg := CASE WHEN v_volume IS NULL THEN replace(replace(v_msg,v_msg_END),'AND',',')||' AND' || ' Volume ' ||v_msg_END ELSE v_msg END ;
+      v_msg := CASE WHEN v_weight IS NULL THEN replace(replace(v_msg,v_msg_END),'AND',',')||' AND' || ' Weight ' ||v_msg_END ELSE v_msg END ;
+      DBMS_OUTPUT.PUT_LINE(v_msg);
+      END IF;
+
+        SELECT COUNT(1) INTO v_range_flag
+			FROM t_inb_rates_details
+			WHERE     rates_id = v_cost_details(i).rates_id
+			AND currency_id = v_currency
+			AND unit_type = v_calc_units
+			AND active_status = 'Y'
+			AND GREATEST (v_volume, v_weight / 1000,1) > range_from -- RangeFrom - Exclusive
+			AND GREATEST (v_volume, v_weight / 1000,1) <= range_to;
+
+         IF v_range_flag <> 1
+         THEN
+           v_msg:= replace(replace(v_msg,v_msg_END),'AND',',')||' AND'||'The weight and volume received in the invoice are out of the specified range in rate';
+         END IF;
+
+
+    ELSIF v_calc_units in ('PerCBMday')
+	 THEN
+	    SELECT 	cont_shpmt_volume, cont_shpmt_weight INTO v_volume, v_weight
+					FROM 	t_inb_inv_container
+					WHERE   inv_id = p_inv_id
+							AND inv_cont_id = v_cost_details(i).inv_cont_id
+							AND container_no = v_cost_details(i).container_no;
+
+		IF (v_cost_details(i).split_ratio IS NULL
+           OR v_volume IS NULL
+           OR v_weight IS NULL
+           OR v_cost_details(i).chargeable_days IS NULL)
+        THEN
+        v_msg := CASE when v_cost_details(i).split_ratio IS NULL THEN replace(replace(v_msg,v_msg_END),'AND',',')||' AND'  || ' Split Ratio ' ||v_msg_END ELSE v_msg END;
+        v_msg := CASE WHEN v_volume IS NULL THEN replace(replace(v_msg,v_msg_END),'AND',',')||' AND' || ' Volume ' ||v_msg_END ELSE v_msg END ;
+        v_msg := CASE WHEN v_weight IS NULL THEN replace(replace(v_msg,v_msg_END),'AND',',')||' AND' || ' Weight ' ||v_msg_END ELSE v_msg END ;
+        v_msg := CASE WHEN v_cost_details(i).chargeable_days IS NULL THEN replace(replace(v_msg,v_msg_END),'AND',',')||' AND' || ' Chargeable Days ' ||v_msg_END ELSE v_msg END ;
+        DBMS_OUTPUT.PUT_LINE(v_msg);
+   END IF;
+
+   ELSIF v_calc_units in ('PerUnit','PerBL')
+   THEN
+        IF v_cost_details(i).split_ratio IS NULL OR v_cost_details(i).qty IS NULL
+        THEN
+        v_msg := CASE when v_cost_details(i).split_ratio IS NULL THEN v_msg || ' Split Ratio ' ||v_msg_END ELSE v_msg END;
+        v_msg := CASE WHEN v_cost_details(i).qty IS NULL THEN replace(replace(v_msg,v_msg_END),'AND',',')||' AND' || ' Quantity - Qty ' ||v_msg_END ELSE v_msg END ;
+        DBMS_OUTPUT.PUT_LINE(v_msg);
+        END IF  ;
+END IF;
+RETURN CASE WHEN v_msg_cur IS NOT NULL AND v_msg_rate_inactive IS NOT NULL THEN v_msg||' AND '||v_msg_cur ||' AND '||v_msg_rate_inactive
+            WHEN v_msg_cur IS NOT NULL THEN v_msg||' AND '||v_msg_cur
+            WHEN v_msg_rate_inactive IS NOT NULL  THEN v_msg||' AND '||v_msg_rate_inactive
+            ELSE v_msg END;
+
+END LOOP;
+
+END IF;
+EXCEPTION WHEN OTHERS
+THEN
+RETURN 'Error';
+END;
+END LOOP;
+
+
+EXCEPTION WHEN OTHERS
+THEN
+RETURN 'Error';
+END pr_ocean;
+
+FUNCTION pr_air_truck (p_inv_id NUMBER, P_shipTYPE NUMBER) RETURN VARCHAR2
+IS
+
+v_msg VARCHAR2(1000);
+v_msg_END VARCHAR2(100);
+v_free_days  NUMBER;
+v_flat_rate NUMBER;
+v_ata_flag NUMBER;
+v_shipTYPE NUMBER;
+
+cursOR c_value
+IS
+SELECT cost_TYPE_id , rates_id, chargeable_weight, chargeable_days, actual_weight, qty, volume, split_ratio,
+       CASE WHEN ata_flag='ZZ' THEN 1
+            WHEN ata_flag='G2' THEN 0 END ata_flag
+FROM t_inb_inv_bl_line_item
+WHERE inv_id=p_inv_id
+AND  rates_id IS NOT NULL AND calculated_cost IS NULL
+union
+SELECT cost_TYPE_id , rates_id, NULL chargeable_weight, chargeable_days, NULL actual_weight, qty , NULL volume, split_ratio, NULL ata_flag
+FROM t_inb_inv_cont_line_item
+WHERE inv_id=p_inv_id
+AND  rates_id IS NOT NULL AND calculated_cost IS NULL
+union
+SELECT cost_TYPE_id , rates_id, chargeable_weight, chargeable_days, actual_weight, qty, volume, split_ratio,
+       CASE WHEN ata_flag='ZZ' THEN 1
+            WHEN ata_flag='G2' THEN 0 END ata_flag
+FROM t_inb_inv_so_line_item
+WHERE inv_id=p_inv_id
+AND  rates_id IS NOT NULL AND calculated_cost IS NULL;
+
+TYPE cost_details IS table of c_value%ROWTYPE;
+v_cost_details  cost_details;
+
+BEGIN
+
+v_msg  :='Value required fOR ';
+
+OPEN c_value;
+LOOP
+FETCH c_value BULK COLLECT INTO v_cost_details;
+EXIT WHEN v_cost_details.COUNT=0;
+
+BEGIN
+
+SELECT nvl(shipTYPE_id,11) INTO v_shipTYPE FROM t_inb_invoice
+WHERE inv_id=p_inv_id
+AND inv_version=1
+AND active_status='Y';
+
+IF v_shipTYPE in (9,10,11) THEN
+
+FOR I IN   v_cost_details.FIRST .. v_cost_details.LAST
+LOOP
+DBMS_OUTPUT.PUT_LINE('Cost TYPE :'||v_cost_details(i).cost_TYPE_id||'Chargeable Weight '||v_cost_details(i).chargeable_weight);
+
+v_msg_END := ' fOR Inv_id '||p_inv_id ||' - Cost TYPE id '||v_cost_details(i).cost_TYPE_id ;
+IF v_cost_details(i).cost_TYPE_id IN (172, 170, 173, 181, 182)
+  THEN
+  SELECT flat_rate INTO v_flat_rate FROM t_inb_rates_details WHERE rates_id = v_cost_details(i).rates_id;
+
+    IF v_cost_details(i).chargeable_weight IS NULL
+      THEN v_msg := CASE WHEN v_cost_details(i).chargeable_weight IS NULL THEN v_msg || ' Chargeable Weight' ||v_msg_END  ELSE v_msg END;
+           v_msg := CASE WHEN v_flat_rate IS NULL  THEN replace(replace(v_msg, v_msg_END),'AND',',')||' AND'||' Flat rate ' ||v_msg_END ELSE v_msg END ;
+      DBMS_OUTPUT.PUT_LINE(v_msg);
+    END IF;
+
+ELSIF v_cost_details(i).cost_TYPE_id=171
+    THEN
+        SELECT flat_rate INTO v_flat_rate FROM t_inb_rates_details WHERE rates_id = v_cost_details(i).rates_id;
+
+        IF v_cost_details(i).chargeable_weight IS NULL OR v_cost_details(i).chargeable_days IS NULL OR v_flat_rate IS NULL
+           THEN
+           v_msg := CASE WHEN v_cost_details(i).chargeable_weight IS NULL THEN v_msg || ' Chargeable Weight' ||v_msg_END  ELSE v_msg END;
+           v_msg := CASE WHEN v_cost_details(i).chargeable_days IS NULL  THEN replace(replace(v_msg, v_msg_END),'AND',',')||' AND'||' Chargeable Days ' ||v_msg_END ELSE v_msg END ;
+           v_msg := CASE WHEN v_flat_rate IS NULL  THEN replace(replace(v_msg, v_msg_END),'AND',',')||' AND'||' Flat rate ' ||v_msg_END ELSE v_msg END ;
+           DBMS_OUTPUT.PUT_LINE(v_msg);
+        END IF;
+
+ELSIF v_cost_details(i).cost_TYPE_id=180
+    THEN
+        SELECT rates.ata_flag, rates_details.flat_rate INTO v_ata_flag, v_flat_rate
+        FROM t_inb_rates rates, t_inb_rates_details rates_details
+        WHERE rates.rates_id = rates_details.rates_id
+        AND rates.rates_id = v_cost_details(i).rates_id;
+
+        IF v_cost_details(i).ata_flag <> v_ata_flag
+        THEN
+          DBMS_OUTPUT.PUT_LINE('ATA Flag in invoice is different from ATA Flag in rates');
+        END IF;
+
+         IF v_cost_details(i).chargeable_weight IS NULL OR v_ata_flag IS NULL OR v_flat_rate IS NULL
+           THEN
+           v_msg := CASE WHEN v_cost_details(i).chargeable_weight IS NULL THEN v_msg || ' Chargeable Weight' ||v_msg_END  ELSE v_msg END;
+           v_msg := CASE WHEN v_ata_flag IS NULL  THEN replace(replace(v_msg, v_msg_END), 'AND',',')||' AND'||' ATA Flag ' ||v_msg_END ELSE v_msg END ;
+           v_msg := CASE WHEN v_flat_rate IS NULL  THEN replace(replace(v_msg, v_msg_END), 'AND',',')||' AND'||' Flat rate ' ||v_msg_END ELSE v_msg END ;
+           DBMS_OUTPUT.PUT_LINE(v_msg);
+        END IF;
+
+ELSIF v_cost_details(i).cost_TYPE_id=176
+    THEN
+         IF v_cost_details(i).actual_weight IS NULL
+           THEN
+           v_msg := v_msg || ' Actual Weight ' ||v_msg_END;
+           DBMS_OUTPUT.PUT_LINE(v_msg);
+        END IF;
+
+ELSIF v_cost_details(i).cost_TYPE_id=179
+    THEN
+       SELECT flat_rate INTO v_flat_rate FROM t_inb_rates_details WHERE rates_id = v_cost_details(i).rates_id;
+
+         IF v_cost_details(i).chargeable_weight IS NULL OR v_flat_rate IS NULL
+           THEN
+           v_msg := CASE WHEN v_cost_details(i).chargeable_weight IS NULL THEN v_msg || ' Chargeable Weight' ||v_msg_END  ELSE v_msg END;
+           v_msg := CASE WHEN v_flat_rate IS NULL  THEN replace(replace(v_msg, v_msg_END), 'AND',',')||' AND'||' Flat rate ' ||v_msg_END ELSE v_msg END ;
+           DBMS_OUTPUT.PUT_LINE(v_msg);
+        END IF;
+
+ELSIF v_cost_details(i).cost_TYPE_id=178
+    THEN
+         IF v_cost_details(i).actual_weight IS NULL OR v_cost_details(i).chargeable_days IS NULL
+           THEN
+           v_msg := CASE WHEN v_cost_details(i).actual_weight IS NULL THEN v_msg || ' Actual Weight' ||v_msg_END  ELSE v_msg END;
+           v_msg := CASE WHEN v_cost_details(i).chargeable_days IS NULL  THEN replace(replace(v_msg, v_msg_END),'AND',',')||' AND'||' Chargeable Days ' ||v_msg_END ELSE v_msg END ;
+           DBMS_OUTPUT.PUT_LINE(v_msg);
+        END IF;
+
+ELSIF v_cost_details(i).cost_TYPE_id=177
+    THEN
+         IF v_cost_details(i).qty IS NULL
+          THEN
+           v_msg := v_msg || ' Quantity - qty ' ||v_msg_END;
+           DBMS_OUTPUT.PUT_LINE(v_msg);
+        END IF;
+
+ELSIF v_cost_details(i).cost_TYPE_id IN (209,210,212,213,214,215,220)
+    THEN
+         IF v_cost_details(i).volume IS NULL
+          THEN
+           v_msg := v_msg || ' Volume ' ||v_msg_END;
+           DBMS_OUTPUT.PUT_LINE(v_msg);
+        END IF;
+
+ELSIF v_cost_details(i).cost_TYPE_id=211
+    THEN
+         IF v_cost_details(i).volume IS NULL OR v_cost_details(i).chargeable_days IS NULL
+           THEN
+           v_msg := CASE WHEN v_cost_details(i).volume IS NULL THEN v_msg || ' Volume' ||v_msg_END  ELSE v_msg END;
+           v_msg := CASE WHEN v_cost_details(i).chargeable_days IS NULL  THEN replace(replace(v_msg, v_msg_END),'AND',',')||' AND'||' Chargeable Days ' ||v_msg_END ELSE v_msg END ;
+           DBMS_OUTPUT.PUT_LINE(v_msg);
+        END IF;
+
+ELSIF v_cost_details(i).cost_TYPE_id IN (217,229,230,231,232)
+    THEN
+         IF v_cost_details(i).split_ratio IS NULL
+          THEN
+           v_msg := v_msg || ' Split Ratio ' ||v_msg_END;
+           DBMS_OUTPUT.PUT_LINE(v_msg);
+        END IF;
+
+END IF;
+RETURN v_msg;
+END LOOP;
+
+END IF;
+EXCEPTION WHEN OTHERS
+THEN
+RETURN 'Error';
+END;
+END LOOP;
+
+
+EXCEPTION WHEN OTHERS
+THEN
+RETURN 'Error';
+END pr_air_truck;
+
+
+FUNCTION fn_derive_unittype
+(
+	p_cost_TYPE_id       INTEGER,
+	p_shipTYPE_id        INTEGER,
+	p_rates_id           VARCHAR2,
+	p_shipment_date		 DATE
+)
+RETURN VARCHAR2
+IS
+	p_calc_units  VARCHAR2(100);
+    v_dem_det_comb VARCHAR2(5);
+    v_dem_det_storg_comb VARCHAR2(5);
+BEGIN
+	 /* Derive UnitTYPE FROM ShipTYPE CostTYPE Mapping */
+	 SELECT DISTINCT calc_units INTO p_calc_units
+	 FROM 	t_shipTYPE_costTYPE_mapping
+	 WHERE cost_TYPE_code = (SELECT cost_TYPE_code FROM t_costTYPE WHERE cost_TYPE_id=p_cost_TYPE_id)
+		   AND shipTYPE_code = (SELECT shipTYPE_code FROM t_shipTYPE WHERE shipTYPE_id = p_shipTYPE_id)
+		   AND p_shipment_date BETWEEN shpt_date_valid_from and shpt_date_valid_to ;
+
+	 /* FETCH Demurrage_Detention Flag        AND Demurrage_Detention_StORage Flag FROM T_Inb_Rates table */
+	 SELECT NVL (demurrage_detention, 'No') --, NVL (demurrage_detention_stORage,'No')
+			INTO v_dem_det_comb --, v_dem_det_stORg_comb
+	  FROM 	t_inb_rates
+	  WHERE rates_id = p_rates_id
+			AND   active_status = 'Y';
+
+	IF  p_calc_units = 'DemurrageDetentionCombined'	THEN
+		/* IF Demurrage_Detention Flag IS Set to Y , transfORm unitTYPE to Demurrage */
+		p_calc_units := CASE v_dem_det_comb WHEN 'Yes' THEN  'Demurrage'
+                        ELSE p_calc_units END;
+
+	ELSIF p_calc_units = 'DemurrageDetentionPortStorageCombined'	THEN
+		/* IF Demurrage_Detention-StORage Flag IS Set to Y , transfORm unitTYPE to Demurrage */
+		p_calc_units := CASE v_dem_det_stORg_comb WHEN 'Yes' THEN 'Demurrage'
+                        ELSE p_calc_units END;
+	END IF;
+
+    IF p_calc_units = 'DemurrageDetentionCombined' AND  v_dem_det_comb = 'No'
+       THEN DBMS_OUTPUT.PUT_LINE('DEMURRAGE_DETENTION flag in t_inb_rates table should be YES for rate '||p_rates_id );
+
+    ELSIF p_calc_units = 'DemurrageDetentionPortStorageCombined'  AND  v_dem_det_stORg_comb= 'No'
+       THEN DBMS_OUTPUT.PUT_LINE('DEMURRAGE_DETENTION_STORAGE flag in t_inb_rates table should be YES for rate '||p_rates_id );
+    END IF;
+
+	RETURN p_calc_units;
+
+	EXCEPTION
+        WHEN NO_DATA_FOUND
+        THEN
+        Return 'Calc Unit NOT found';
+
+		WHEN OTHERS THEN
+			RETURN p_calc_units;
+END fn_derive_unittype ;
+
+
+END    pkg_check_no_cc;

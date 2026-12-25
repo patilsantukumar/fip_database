@@ -1,0 +1,20 @@
+create or replace PACKAGE pkg_load_inb_shipments
+IS
+   /*-------------------------------------------------------------------------------------------------
+         NAME        : PKG_LOAD_INB_SHIPMENTS
+         PURPOSE     : This package is used for Pre Processing and Loading of Shipment Inbound Data
+         REVISIONS   :
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------        -----------------------
+         1.0        26/10/2015            Venkata Sudheer        CREATED THIS PACKAGE SPEC
+      -------------------------------------------------------------------------------------------------*/
+    /* Procedure to initiate Job for Shipment preprocessing and Loading */
+    PROCEDURE pr_shipment_process_controller;
+
+    /*Procedure to validate the data in Shipment staging tables and fetch the required data for loading */
+    PROCEDURE pr_preprocess_shipments;
+
+    /*Procedure to load the preprocessed data from shipment staging tables to main tables */
+    PROCEDURE pr_load_shipments;
+
+END pkg_load_inb_shipments;

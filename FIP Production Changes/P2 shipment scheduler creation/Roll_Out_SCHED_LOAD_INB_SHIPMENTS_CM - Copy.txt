@@ -1,0 +1,15 @@
+ALTER SESSION SET CURRENT_SCHEMA=FIA;
+
+BEGIN
+  DBMS_SCHEDULER.CREATE_JOB
+    (
+      job_name          => 'FIA.SCHED_LOAD_INB_SHIPMENTS_CM',
+      start_date        => SYSDATE,
+      repeat_interval   => 'freq=daily;byhour=3;byminute=0; bysecond=0',
+      enabled           => TRUE,
+      job_type          => 'STORED_PROCEDURE',
+      job_action        => 'FIA.pkg_load_inb_shipments_cm.pr_shipment_process_controller',
+      comments          => 'Load the Shipmentd from STG to MAIN Table'    
+    );
+END;
+/

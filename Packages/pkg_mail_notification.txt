@@ -1,0 +1,82 @@
+create or replace PACKAGE pkg_mail_notification
+IS
+/*-----------------------------------------------------------------------------
+	NAME:       pkg_mail_notification
+	PURPOSE:    This Package is used to send a notification to corresponding
+				user groups
+	REVISIONS:
+	VER            DATE                   AUTHOR             DESCRIPTION
+------------------------------------------------------------------------------
+	1.0        24/DEC/2015               Naresh          Package is Created.
+------------------------------------------------------------------------------*/
+	gv_smtp_server_ip			VARCHAR2(50):='10.127.20.120';
+	gv_smtp_port_no				NUMBER:=25;
+	gv_sender_mail_id			VARCHAR2(100):='FIA.Support@adidas-group.com';
+
+	gv_controlling_amsterdam    VARCHAR2(100):='ControllingAmsterdam';
+	gv_fip_inbound				VARCHAR2(100):='FIPInbound';
+	gv_fss_amsterdamFSS			VARCHAR2(100):='FSSAmsterdam';
+	gv_market_user				VARCHAR2(100):='MarketUsers';
+
+	gv_fia_notification_key		VARCHAR2(100):='INBOUND_NOTIFICATIONS';
+
+	gv_pdf_not_recieved_status  NUMBER:=222;
+
+	--Associative Array to get receiver mail id and notification category based mail ids
+	TYPE gv_notification_category IS TABLE OF VARCHAR2(2000) INDEX BY VARCHAR2(200);
+	gv_notification_mail_det 			gv_notification_category;
+	gv_notification_category_det 		gv_notification_category;
+
+	--Assign Notification Category Messages
+	TYPE gv_ntt_notification_category IS TABLE OF VARCHAR2(200);
+
+   gv_ntt_notification_category1 gv_ntt_notification_category:=gv_ntt_notification_category(
+										gv_controlling_amsterdam,gv_fip_inbound,gv_fss_amsterdamFSS,gv_market_user
+										);
+
+	gv_notification_event_id 	NUMBER;
+/*-----------------------------------------------------------------------------
+	NAME:       sp_sending_mail_attachment
+	PURPOSE:    This Procedure is used to sending Mail attachment
+	REVISIONS:
+	VER            DATE                   AUTHOR             DESCRIPTION
+------------------------------------------------------------------------------
+	1.0        24/DEC/2015               Naresh          Procedure is Created.
+------------------------------------------------------------------------------*/
+PROCEDURE sp_sending_mail_attachment
+(
+	pi_sender_mail_id					IN 	VARCHAR2,
+	pi_rec_mail_id						IN 	VARCHAR2,
+	pi_smtp_server_ip					IN 	VARCHAR2,
+	pi_smtp_port_no						IN 	NUMBER,
+	pi_subject							IN 	VARCHAR2,
+	pi_file_name						IN 	VARCHAR2,
+	pi_file_ext							IN 	VARCHAR2,
+	pi_data_clob						IN 	CLOB,
+	po_response							OUT	NUMBER
+);
+
+/*-----------------------------------------------------------------------------
+	NAME:       sp_mail_notifiaction_main
+	PURPOSE:    This Mail sending Main Procedure
+	REVISIONS:
+	VER            DATE                   AUTHOR             DESCRIPTION
+------------------------------------------------------------------------------
+	1.0        24/DEC/2015               Naresh          Procedure is Created.
+------------------------------------------------------------------------------*/
+PROCEDURE sp_mail_notifiaction_main;
+
+/*-----------------------------------------------------------------------------
+	NAME:       fn_category_user_group
+	PURPOSE:    This Function is used to get the receiver user groups details
+	REVISIONS:
+	VER            DATE                   AUTHOR             DESCRIPTION
+------------------------------------------------------------------------------
+	1.0        24/DEC/2015               Naresh          Function is Created.
+------------------------------------------------------------------------------*/
+FUNCTION fn_category_user_group
+(
+	pi_category							IN VARCHAR2
+) RETURN NUMBER;
+
+END pkg_mail_notification;

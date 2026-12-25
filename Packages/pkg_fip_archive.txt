@@ -1,0 +1,315 @@
+create or replace PACKAGE pkg_fip_archive
+IS
+/*
+-------------------------------------------------------------------------------------------------
+	NAME:       pkg_fip_archive
+	PURPOSE:    This Procedure is used for archiving shipment main tables and stagging tables
+	REVISIONS:
+	VER            DATE                   AUTHOR             DESCRIPTION
+	---------  ----------            ---------------     ---------------------
+	1.0        10/DEC/2015                 Naresh           Created this Package.
+-------------------------------------------------------------------------------------------------*/
+	gv_proc_name					VARCHAR2(30):='PKG_FIP_ARCHIVE';
+	gv_fip_main_archive_key			t_fia_config.key_category%TYPE:='FIP_MAIN_TABLES';
+	gv_fip_main_archive_name		t_fia_config.key_name%TYPE:='ARCHIVE';
+	gv_fip_stg_archive_key			t_fia_config.key_category%TYPE:='FIP_STG_TABLES';
+	gv_fip_stg_archive_name			t_fia_config.key_name%TYPE:='ARCHIVE';
+	gv_archive_logging				t_fia_config.key_name%TYPE:='ARCHIVE';
+	gv_archive_rate_key				t_fia_config.key_category%TYPE:='FIP_RATES';
+	gv_archive_rate_name			t_fia_config.key_name%TYPE:='ARCHIVE';
+	gv_archive_interface_key		t_fia_config.key_category%TYPE:='FIP_INTERFACE';
+	gv_archive_interface_name		t_fia_config.key_name%TYPE:='ARCHIVE';
+	gv_archive_te_rates_key			t_fia_config.key_category%TYPE:='TE_RATES_ARCHIVE';
+	gv_archive_te_rates_name		t_fia_config.key_name%TYPE:='ARCHIVE';
+	gv_archive_article_key			t_fia_config.key_category%TYPE:='ARTICLE_TABLES';
+	gv_archive_article_name			t_fia_config.key_name%TYPE:='ARCHIVE';
+	gv_archive_sspt_key				t_fia_config.key_category%TYPE:='SSPT_TABLES';
+	gv_archive_sspt_name			t_fia_config.key_name%TYPE:='ARCHIVE';
+
+	gv_event_id						NUMBER;
+	gv_job_id						NUMBER;
+
+	--Shipment Purpose
+
+ 	TYPE lrt_shipment_det IS RECORD
+	(
+		lrtv_shpt_id		t_inb_shipment.shpt_id%TYPE,
+		lrtv_shipment_id	t_inb_shipment.shipment_id%TYPE
+	);
+	TYPE lntt_shipment_det IS TABLE OF lrt_shipment_det;
+
+	--Invoice Purpose
+	TYPE lrt_invoice_det IS RECORD
+	(
+		lrtv_invoice_id	 t_inb_invoice.inv_id%TYPE,
+		lrtv_invoice_no  t_inb_invoice.invoice_no%TYPE
+	);
+	TYPE lntt_invoice_det IS TABLE OF lrt_invoice_det;
+
+	--Shipment Stagging Tables
+	TYPE lrt_shipment_stage_det IS RECORD
+	(
+			lrtv_shipment_id	t_inb_shipment.shipment_id%TYPE,
+			lrtv_shp_version    t_inb_shipment.shp_version%TYPE
+	);
+	TYPE lntt_shipment_stage_det IS TABLE OF lrt_shipment_stage_det;
+
+	--Invoice Stagging TABLESPACE
+	TYPE lrt_invoice_stage_det IS RECORD
+	(
+		lrtv_carrier_forwarder_code		t_inb_inv_stg.carrier_forwarder_code%TYPE,
+		lrtv_invoice_no					t_inb_inv_stg.invoice_no%TYPE,
+		lrtv_inv_version				t_inb_inv_stg.inv_version%TYPE
+	);
+
+	TYPE lntt_invoice_stage_det IS TABLE OF lrt_invoice_stage_det;
+
+	--Associate Array Creation
+	TYPE laa_cnt IS TABLE OF NUMBER  INDEX BY VARCHAR2(30);
+
+	laa_cnt_det	laa_cnt;
+
+	--Publish Tables Table Type collection
+	TYPE lrt_ilti_rec IS RECORD
+	(
+		shipment_id						t_inb_publish_ilti.shipment_id%TYPE,
+		container_no					t_inb_publish_ilti.container_no%TYPE,
+		po_no							t_inb_publish_ilti.po_no%TYPE,
+		cost_type_code					t_inb_publish_ilti.cost_type_code%TYPE
+	);
+
+	TYPE lntt_ilti_rec IS TABLE OF lrt_ilti_rec;
+
+	TYPE lrt_interface_rec IS RECORD
+	(
+		shipment_id  VARCHAR2(60),
+		container_no VARCHAR2(60),
+		po_no		 VARCHAR2(60),
+		ion			 VARCHAR2(60),
+		invoice_no	 VARCHAR2(60),
+		cost_type_code VARCHAR2(60),
+		carrier_forwarder_code VARCHAR2(20),
+		rowids		   VARCHAR2(60)
+	);
+	TYPE lntt_interface_rec IS TABLE OF lrt_interface_rec;
+
+	gv_processing_date number:=to_number(to_char(sysdate,'YYYYMMDD'));
+
+/*-----------------------------------------------------------------------------
+	NAME:       sp_fia_archive_main
+	PURPOSE:    This Procedure is the invoking points for archiving tables
+	REVISIONS:
+	VER            DATE                   AUTHOR             DESCRIPTION
+------------------------------------------------------------------------------
+	1.0        10/DEC/2015               Naresh           Created this Package.
+-----------------------------------------------------------------------------*/
+PROCEDURE sp_fia_archive_main;
+/*-----------------------------------------------------------------------------
+	NAME:       sp_shipment_tables_archive
+	PURPOSE:    This Procedure we are going to archiving shipment related tables
+	REVISIONS:
+	VER            DATE                   AUTHOR             DESCRIPTION
+------------------------------------------------------------------------------
+	1.0        10/DEC/2015               Naresh           Created this Package.
+-----------------------------------------------------------------------------*/
+PROCEDURE sp_shipment_tables_archive
+(
+	pi_no_months					IN 		NUMBER
+);
+
+/*-----------------------------------------------------------------------------
+	NAME:       sp_invoice_tables_archive
+	PURPOSE:    This Procedure we are going to archiving invoice related tables
+	REVISIONS:
+	VER            DATE                   AUTHOR             DESCRIPTION
+------------------------------------------------------------------------------
+	1.0        10/DEC/2015               Naresh           Created this Package.
+-----------------------------------------------------------------------------*/
+PROCEDURE sp_invoice_tables_archive
+(
+	pi_no_months					IN 		NUMBER
+);
+
+/*-----------------------------------------------------------------------------
+	NAME:       sp_shipment_stg_tables_archive
+	PURPOSE:    This Procedure we are going to archiving staging shipment
+				related tables
+	REVISIONS:
+	VER            DATE                   AUTHOR             DESCRIPTION
+------------------------------------------------------------------------------
+	1.0        10/DEC/2015               Naresh           Created this Package.
+-----------------------------------------------------------------------------*/
+PROCEDURE sp_shipment_stg_tables_archive
+(
+	pi_no_months					IN 		NUMBER
+);
+
+/*-----------------------------------------------------------------------------
+	NAME:       sp_invoice_stg_tables_archive
+	PURPOSE:    This Procedure we are going to archiving staging invoice
+				related tables
+	REVISIONS:
+	VER            DATE                   AUTHOR             DESCRIPTION
+------------------------------------------------------------------------------
+	1.0        10/DEC/2015               Naresh           Created this Package.
+-----------------------------------------------------------------------------*/
+PROCEDURE sp_invoice_stg_tables_archive
+(
+	pi_no_months					IN 		NUMBER
+);
+
+/*-----------------------------------------------------------------------------
+	NAME:       fn_get_no_of_records
+	PURPOSE:    This function is used to get the no of records effected during
+				archiving process
+	REVISIONS:
+	VER            DATE                   AUTHOR             DESCRIPTION
+------------------------------------------------------------------------------
+	1.0        10/DEC/2015               Naresh           Created this Package.
+-----------------------------------------------------------------------------*/
+FUNCTION fn_get_no_of_records
+(
+	pi_lntt_shipment_det			IN		lntt_shipment_det,
+	pi_lntt_invoice_det				IN		lntt_invoice_det,
+	pi_lntt_shipment_stage_det		IN		lntt_shipment_stage_det,
+	pi_lntt_invoice_stage_det		IN		lntt_invoice_stage_det
+) RETURN NUMBER;
+
+/*-----------------------------------------------------------------------------
+	NAME:       fn_check_container_bl_del
+	PURPOSE:    This function is used to find all bl and container details are
+				archived or not. If archived then we will delete the record from
+				console container table
+	REVISIONS:
+	VER            DATE                   AUTHOR             DESCRIPTION
+------------------------------------------------------------------------------
+	1.0        10/DEC/2015               Naresh           Created this Package.
+-----------------------------------------------------------------------------*/
+FUNCTION fn_check_container_bl_del
+(
+	pi_bl_container_no				IN 	VARCHAR2,
+	pi_type							IN	VARCHAR2
+) RETURN NUMBER;
+
+/*-----------------------------------------------------------------------------
+	NAME:       sp_del_bl_container_console
+	PURPOSE:    This Procedure is used archive console container details
+	REVISIONS:
+	VER            DATE                   AUTHOR             DESCRIPTION
+------------------------------------------------------------------------------
+	1.0        10/DEC/2015               Naresh           Created this Package.
+-----------------------------------------------------------------------------*/
+PROCEDURE sp_del_bl_container_console;
+
+/*-----------------------------------------------------------------------------
+	NAME:       sp_audit_mst_archive
+	PURPOSE:    This Procedure is used archive audit master details
+	REVISIONS:
+	VER            DATE                   AUTHOR             DESCRIPTION
+------------------------------------------------------------------------------
+	1.0        10/DEC/2015               Naresh           Created this Package.
+-----------------------------------------------------------------------------*/
+PROCEDURE sp_audit_mst_archive
+(
+	pi_no_months					IN 		NUMBER
+);
+
+/*-----------------------------------------------------------------------------
+	NAME:       sp_rate_archiving
+	PURPOSE:    This Procedure is used archive rate and related entries
+	REVISIONS:
+	VER            DATE                   AUTHOR             DESCRIPTION
+------------------------------------------------------------------------------
+	1.0        10/DEC/2015               Naresh           Created this Package.
+-----------------------------------------------------------------------------*/
+PROCEDURE sp_rate_archiving
+(
+	pi_no_months					IN 		NUMBER
+);
+
+/*-----------------------------------------------------------------------------
+	NAME:       sp_publish_archiving
+	PURPOSE:    This Procedure is used archive rate and related entries
+	REVISIONS:
+	VER            DATE                   AUTHOR             DESCRIPTION
+------------------------------------------------------------------------------
+	1.0        19/JAN/2016               Naresh           Created this Package.
+-----------------------------------------------------------------------------*/
+PROCEDURE sp_publish_archiving
+(
+	pi_no_months					IN 		NUMBER
+);
+
+/*-----------------------------------------------------------------------------
+	NAME:       sp_interface_archiving
+	PURPOSE:    This Procedure is used archive Interface Table
+	REVISIONS:
+	VER            DATE                   AUTHOR             DESCRIPTION
+------------------------------------------------------------------------------
+	1.0        03/FEB/2016               Naresh           Created this Package.
+-----------------------------------------------------------------------------*/
+PROCEDURE sp_interface_archiving
+(
+	pi_no_months					IN 		NUMBER
+);
+
+
+/*-----------------------------------------------------------------------------
+	NAME:       sp_te_rates_archiving
+	PURPOSE:    This Procedure is used archive Tender Easy Table
+	REVISIONS:
+	VER            DATE                   AUTHOR             DESCRIPTION
+------------------------------------------------------------------------------
+	1.0        19/FEB/2018               Naresh           Created this Package.
+-----------------------------------------------------------------------------*/
+PROCEDURE sp_te_rates_archiving
+(
+	pi_no_months					IN 		NUMBER
+);
+/*-----------------------------------------------------------------------------
+	NAME:       sp_keelvar_rates_archiving
+	PURPOSE:    This Procedure is used archive keelvar Table
+	REVISIONS:
+	VER            DATE                   AUTHOR             DESCRIPTION
+------------------------------------------------------------------------------
+	1.0        19/FEB/2018               Naresh           Created this Package.
+-----------------------------------------------------------------------------*/
+PROCEDURE sp_keelvar_rates_archiving
+(
+	pi_no_months					IN 		NUMBER
+);
+/*-----------------------------------------------------------------------------
+	NAME:       sp_articles_archiving
+	PURPOSE:    This Procedure is used archive Article Stage and Main table data
+	REVISIONS:
+	VER            DATE                   AUTHOR             DESCRIPTION
+------------------------------------------------------------------------------
+	1.0        10/Dec/2018               Naresh           Created this Package.
+-----------------------------------------------------------------------------*/
+PROCEDURE sp_articles_archiving
+
+(
+	pi_no_months					IN 		NUMBER
+);
+
+/*-----------------------------------------------------------------------------
+	NAME:       sp_articles_archiving
+	PURPOSE:    This Procedure is used archive Article Stage and Main table data
+	REVISIONS:
+	VER            DATE                   AUTHOR             DESCRIPTION
+------------------------------------------------------------------------------
+	1.0        10/Dec/2018               Naresh           Created this Package.
+-----------------------------------------------------------------------------*/
+PROCEDURE sp_sspt_archiving
+
+(
+	pi_no_months					IN 		NUMBER
+);
+
+
+--PRB0056476 : Section 2 - Created for Archiving Invoice Linking Data
+PROCEDURE sp_inv_linking_archive
+(
+	pi_no_months					IN 		NUMBER
+);
+END pkg_fip_archive;

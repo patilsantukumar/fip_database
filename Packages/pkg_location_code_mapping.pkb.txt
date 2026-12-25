@@ -1,0 +1,477 @@
+create or replace PACKAGE BODY pkg_location_code_mapping
+IS
+	PROCEDURE sp_location_code_mapping_main
+	(
+		pi_job_id						IN VARCHAR2,--I-For Insertion,D--Delete,U--Update
+		pi_loc_map_id					IN t_location_code_map.loc_map_id%TYPE,
+		pi_carrier_forwarder_code		IN t_location_code_map.carrier_forwarder_code%TYPE,
+		pi_source_city_code				IN t_location_code_map.source_city_code%TYPE,
+		pi_fip_city_code				IN t_location_code_map.fip_city_code%TYPE,
+		pi_mot_id						IN t_location_code_map.mot_id%TYPE,
+		pi_user							IN t_location_code_map.last_modified_by%TYPE,
+		po_response						OUT VARCHAR2
+	)
+	IS
+		lv_status						t_location_code_map.loc_map_id%TYPE;
+		lr_loc_code_map					t_location_code_map%ROWTYPE;
+		le_exception					EXCEPTION;
+		lv_error_message				VARCHAR2(1000);
+		lv_carrier_cnt					NUMBER;
+	BEGIN
+		BEGIN
+			--Job Flag Check
+			IF NVL(pi_job_id,'-') NOT IN ('I','D','U') THEN
+				po_response:='In-Valid Job Flag';
+				RAISE le_exception;
+			END IF;
+
+			IF pi_loc_map_id IS NULL AND pi_job_id IN ('D','U') THEN
+				po_response:='Location Code Mapping Id should be mandatory for Delete and Update';
+				RAISE le_exception;
+			END IF;
+
+			IF pi_carrier_forwarder_code IS NULL THEN
+				po_response:='Carrier should not empty';
+				RAISE le_exception;
+			END IF;
+
+			IF pi_source_city_code IS NULL THEN
+				po_response:='Source City should not empty';
+				RAISE le_exception;
+			END IF;
+
+			IF pi_fip_city_code IS NULL THEN
+				po_response:='FIP City should not empty';
+				RAISE le_exception;
+			END IF;
+
+			lv_status:=fn_carrier_mot_exists(UPPER(pi_carrier_forwarder_code),pi_mot_id);
+
+			IF lv_status<>gv_return_success THEN
+				po_response:='Please provide valid MOT related Carriers';
+				RAISE le_exception;
+			END IF;
+
+			lv_status:=fn_location_exists(UPPER(pi_source_city_code));
+			IF lv_status<>gv_return_success THEN
+				po_response:='Please provide valid Location';
+				RAISE le_exception;
+			END IF;
+
+			lv_status:=fn_location_exists(UPPER(pi_fip_city_code));
+			IF lv_status<>gv_return_success THEN
+				po_response:='Please provide valid Location';
+				RAISE le_exception;
+			END IF;
+
+			--Location code Map id Checking
+			IF pi_job_id IN ('U','D') THEN
+				lv_status:=fn_check_loc_map_id_exists(pi_loc_map_id);
+
+				IF lv_status<>gv_return_success THEN
+					po_response:='Please provide valid Location code Map id for Edit and Delete';
+					RAISE le_exception;
+				END IF;
+			END IF;
+
+				pkg_common_util.pr_error_log
+				(
+					p_event_id        => NULL,
+					p_error_type      => pkg_common_util.v_technical_error,
+					p_error_process   => pkg_common_util.v_inb_err_process_inld,
+					p_log_level       => pkg_common_util.v_error_5,
+					p_log_message     => pi_job_id||'-'||UPPER(TRIM(pi_carrier_forwarder_code))||'-'||UPPER(TRIM(pi_source_city_code))||'-'||UPPER(TRIM(pi_fip_city_code))||'-'||pi_mot_id,
+					p_created_by      => gv_package_name
+				);
+
+			--Already Combination exists in T_LOCATION_CODE_MAP
+			IF pi_job_id IN ('I','U') THEN
+				lv_status:=fn_check_loc_map_combination
+					(
+						pi_job_id					=> pi_job_id,
+						pi_loc_map_id				=> pi_loc_map_id,
+						pi_carrier_forwarder_code	=> UPPER(TRIM(pi_carrier_forwarder_code)),
+						pi_source_city_code			=> UPPER(TRIM(pi_source_city_code)),
+						pi_fip_city_code			=> UPPER(TRIM(pi_fip_city_code)),
+						pi_mot_id					=> pi_mot_id,
+						po_error_message			=> lv_error_message
+					);
+
+				IF lv_status <>gv_return_success THEN
+					po_response:='Same combination already presents in Location code Map';
+					RAISE le_exception;
+				END IF;
+
+				lr_loc_code_map.source						:= 'Invoice';
+				lr_loc_code_map.carrier_forwarder_code		:= UPPER(TRIM(pi_carrier_forwarder_code));
+				lr_loc_code_map.source_city_code			:= UPPER(TRIM(pi_source_city_code));
+				lr_loc_code_map.fip_city_code				:= UPPER(TRIM(pi_fip_city_code));
+				lr_loc_code_map.mot_id						:= pi_mot_id;
+				lr_loc_code_map.last_modified_by			:= pi_user;
+				lr_loc_code_map.created_by					:= pi_user;
+				lr_loc_code_map.creation_date				:= SYSDATE;
+				lr_loc_code_map.modification_date			:= SYSDATE;
+				lr_loc_code_map.active_status				:= 'Y';
+				lr_loc_code_map.loc_map_id					:= CASE WHEN pi_job_id='I' THEN sq_loc_map_id.NEXTVAL ELSE pi_loc_map_id END;
+
+				IF pi_job_id='I' THEN
+					lv_status:=fn_insert_location_map(lr_loc_code_map,lv_error_message);
+					IF lv_status<>gv_return_success THEN
+						po_response:='Unable to Insert the combination';
+						RAISE le_exception;
+					END IF;
+				ELSE
+					lv_status:=fn_update_location_map(pi_loc_map_id,lr_loc_code_map,lv_error_message);
+					IF lv_status<>gv_return_success THEN
+						po_response:='Unable to Update the combination';
+						RAISE le_exception;
+					END IF;
+				END IF;
+
+				--Insert/Update the
+			ELSIF pi_job_id='D' THEN
+				lv_status:=fn_delete_location_map(pi_loc_map_id,pi_user,lv_error_message);
+				IF lv_status<>gv_return_success THEN
+					po_response:='Unable to Delete the combination';
+					RAISE le_exception;
+				END IF;
+			END IF;
+		EXCEPTION
+			WHEN le_exception THEN
+				ROLLBACK;
+				pkg_common_util.pr_error_log
+				(
+					p_event_id        => NULL,
+					p_error_type      => pkg_common_util.v_technical_error,
+					p_error_process   => pkg_common_util.v_inb_err_process_inld,
+					p_log_level       => pkg_common_util.v_error_5,
+					p_log_message     => po_response||'-----'||lv_error_message,
+					p_created_by      => gv_package_name
+				);
+				RETURN;
+			WHEN OTHERS THEN
+				ROLLBACK;
+				pkg_common_util.pr_error_log
+				(
+					p_event_id        => NULL,
+					p_error_type      => pkg_common_util.v_technical_error,
+					p_error_process   => pkg_common_util.v_inb_err_process_inld,
+					p_log_level       => pkg_common_util.v_error_5,
+					p_log_message     => po_response||'-----'||lv_error_message,
+					p_created_by      => gv_package_name
+				);
+				po_response:='Unable to Process your request currently...';
+				RETURN;
+		END;
+
+		po_response:='Success';
+		COMMIT;
+		
+		IF pi_job_id IN ('I','U') THEN 
+			sp_location_code_map_reprocess(lr_loc_code_map.loc_map_id);
+		END IF;
+
+	EXCEPTION
+		WHEN OTHERS THEN
+			NULL;
+	END sp_location_code_mapping_main;
+
+	FUNCTION fn_check_loc_map_id_exists
+	(
+		pi_loc_map_id					IN t_location_code_map.loc_map_id%TYPE
+	) RETURN NUMBER
+	IS
+		lv_loc_map_id					t_location_code_map.loc_map_id%TYPE;
+	BEGIN
+		SELECT  loc_map_id INTO lv_loc_map_id
+		FROM 	t_location_code_map
+		WHERE   active_status='Y'
+				AND loc_map_id = pi_loc_map_id;
+
+		RETURN gv_return_success;
+
+	EXCEPTION
+		WHEN NO_DATA_FOUND THEN
+			RETURN gv_return_no_data_found;
+		WHEN OTHERS THEN
+			RETURN gv_return_exception;
+	END fn_check_loc_map_id_exists;
+
+	FUNCTION fn_check_loc_map_combination
+	(
+		pi_job_id						IN VARCHAR2,
+		pi_loc_map_id					IN t_location_code_map.loc_map_id%TYPE,
+		pi_carrier_forwarder_code		IN t_location_code_map.carrier_forwarder_code%TYPE,
+		pi_source_city_code				IN t_location_code_map.source_city_code%TYPE,
+		pi_fip_city_code				IN t_location_code_map.fip_city_code%TYPE,
+		pi_mot_id						IN t_location_code_map.mot_id%TYPE,
+		po_error_message				OUT VARCHAR2
+	) RETURN NUMBER
+	IS
+		lv_count						NUMBER;
+	BEGIN
+
+		--Job id is I means fresh combination, U means update the record and same combination should not present in other Location map id
+		EXECUTE IMMEDIATE 'SELECT COUNT(1) FROM t_location_code_map
+		WHERE  UPPER(TRIM(carrier_forwarder_code))=:1 AND UPPER(TRIM(source_city_code))=:2 AND UPPER(TRIM(fip_city_code))=:3 AND mot_id=:4 AND active_status=''Y''
+		AND loc_map_id<>:5'
+		INTO lv_count USING pi_carrier_forwarder_code,pi_source_city_code,pi_fip_city_code,pi_mot_id,CASE WHEN pi_job_id='I' THEN -1 ELSE pi_loc_map_id END;
+
+		--Update case
+		IF lv_count<>0 THEN
+			RETURN gv_return_failed;
+		END IF;
+
+		--Insert Case
+		RETURN gv_return_success;
+
+	EXCEPTION
+		WHEN OTHERS THEN
+			po_error_message:='Location code Combination Checking:'||SUBSTR(SQLERRM,1,500);
+			RETURN gv_return_exception;
+	END fn_check_loc_map_combination;
+
+	FUNCTION fn_insert_location_map
+	(
+		pi_loc_map_rec					IN t_location_code_map%ROWTYPE,
+		po_error_message				OUT VARCHAR2
+	) RETURN NUMBER
+	IS
+	BEGIN
+		INSERT INTO t_location_code_map VALUES pi_loc_map_rec;
+		RETURN gv_return_success;
+	EXCEPTION
+		WHEN OTHERS THEN
+			po_error_message:='Location code Mapping Data Insertion:'||SUBSTR(SQLERRM,1,500);
+			RETURN gv_return_exception;
+	END fn_insert_location_map;
+
+	FUNCTION fn_update_location_map
+	(
+		pi_loc_map_id					IN t_location_code_map.loc_map_id%TYPE,
+		pi_loc_map_rec					IN t_location_code_map%ROWTYPE,
+		po_error_message				OUT VARCHAR2
+	) RETURN NUMBER
+	IS
+	BEGIN
+		UPDATE t_location_code_map
+		SET carrier_forwarder_code = pi_loc_map_rec.carrier_forwarder_code,
+			source_city_code= pi_loc_map_rec.source_city_code,
+			fip_city_code= pi_loc_map_rec.fip_city_code,
+			mot_id= pi_loc_map_rec.mot_id,
+			last_modified_by= pi_loc_map_rec.last_modified_by,
+			modification_date= pi_loc_map_rec.modification_date
+		WHERE  loc_map_id =pi_loc_map_id;
+
+		RETURN gv_return_success;
+
+	EXCEPTION
+		WHEN OTHERS THEN
+			po_error_message:='Location code Mapping Data Updation:'||SUBSTR(SQLERRM,1,500);
+			RETURN gv_return_exception;
+	END fn_update_location_map;
+
+	FUNCTION fn_delete_location_map
+	(
+		pi_loc_map_id					IN t_location_code_map.loc_map_id%TYPE,
+		pi_user							IN t_location_code_map.last_modified_by%TYPE,
+		po_error_message				OUT VARCHAR2
+	) RETURN NUMBER
+	IS
+
+	BEGIN
+		UPDATE t_location_code_map SET active_status='N',modification_date=SYSDATE,last_modified_by=pi_user WHERE loc_map_id=pi_loc_map_id;
+		RETURN gv_return_success;
+
+	EXCEPTION
+		WHEN OTHERS THEN
+			po_error_message:='Location code Map Deletion:'||SUBSTR(SQLERRM,1,500);
+			RETURN gv_return_exception;
+	END fn_delete_location_map;
+
+	FUNCTION fn_carrier_mot_exists
+	(
+		pi_carrier_forwarder_code		IN t_location_code_map.carrier_forwarder_code%TYPE,
+		pi_mot_id						IN t_location_code_map.mot_id%TYPE
+	) RETURN NUMBER
+	IS
+		lv_count						NUMBER;
+	BEGIN
+
+		SELECT COUNT(1) INTO lv_count
+		FROM   t_carrier
+		WHERE  carrier_code = pi_carrier_forwarder_code
+			   AND mot_id = pi_mot_id
+			   AND active_status='Y';
+
+		IF 	lv_count=0 THEN
+			RETURN gv_return_failed;
+		END IF;
+
+		RETURN gv_return_success;
+
+	EXCEPTION
+		WHEN OTHERS THEN
+			RETURN gv_return_exception;
+	END fn_carrier_mot_exists;
+
+	FUNCTION fn_location_exists
+	(
+		pi_source_city_code				IN t_location_code_map.source_city_code%TYPE
+	) RETURN NUMBER
+	IS
+		lv_count 						NUMBER;
+	BEGIN
+
+		SELECT COUNT(1) INTO lv_count
+		FROM   t_location_code
+		WHERE  location_code = pi_source_city_code;
+
+		IF 	lv_count=0 THEN
+			RETURN gv_return_failed;
+		END IF;
+
+		RETURN gv_return_success;
+
+	EXCEPTION
+		WHEN OTHERS THEN
+			RETURN gv_return_exception;
+	END fn_location_exists;
+	
+	PROCEDURE sp_location_code_map_reprocess
+	(
+		pi_loc_map_id					IN t_location_code_map.loc_map_id%TYPE	
+	)
+	IS 	
+		lr_loc_rec							t_location_code_map%ROWTYPE;
+		lv_port_id							t_location_code.location_id%TYPE;
+		lv_trans_port_id					t_location_code.location_id%TYPE;
+		lv_carrier_id						t_carrier.carrier_id%TYPE;
+		lv_count							NUMBER;
+		lv_job_id							NUMBER;
+		lv_job_id1							NUMBER;
+	BEGIN 
+	
+		SELECT * INTO lr_loc_rec
+		FROM  	t_location_code_map
+		WHERE	loc_map_id = pi_loc_map_id
+				AND active_status='Y';
+				
+		SELECT carrier_id INTO lv_carrier_id
+		FROM   t_carrier 
+		WHERE  active_status='Y'
+			   AND carrier_code = lr_loc_rec.carrier_forwarder_code;
+			   
+		SELECT location_id INTO lv_port_id
+		FROM   t_location_code
+		WHERE  location_code = lr_loc_rec.source_city_code 
+			   AND ROWNUM=1;
+			   
+		SELECT location_id INTO lv_trans_port_id
+		FROM   t_location_code
+		WHERE  location_code = lr_loc_rec.fip_city_code
+			   AND ROWNUM=1;		
+
+		
+		--We are doing for Ocean related location code mapping only.
+		--source city code exists but trans code is populated other value then only we have to consider
+		SELECT COUNT(1) INTO lv_count
+		FROM   t_inb_invoice 
+		WHERE  status<=320
+			   AND inv_version = pkg_common_util.v_inb_inv_version_def
+			   AND active_status ='Y'
+			   AND ship_mode_id = 1
+			   AND ((origin_port_id=lv_port_id AND trans_origin_port_id<>lv_trans_port_id)
+			        OR 
+					(dest_port_id=lv_port_id AND trans_dest_port_id<>lv_trans_port_id)
+					OR 
+					(final_dest_city_id=lv_port_id AND trans_final_dest_city_id<>lv_trans_port_id)
+				   );	
+					
+		IF lv_count>0 THEN 	   
+			lv_job_id:=sq_job_id.NEXTVAL;
+			
+			UPDATE t_inb_invoice 
+			SET trans_origin_port_id=lv_trans_port_id,
+				job_id = lv_job_id
+			WHERE 	status<=320
+			   AND inv_version = pkg_common_util.v_inb_inv_version_def
+			   AND active_status ='Y'
+			   AND ship_mode_id = 1
+			   AND origin_port_id=lv_port_id AND trans_origin_port_id<>lv_trans_port_id;
+			COMMIT;
+			
+			UPDATE t_inb_invoice 
+			SET trans_dest_port_id=lv_trans_port_id,
+				job_id = lv_job_id
+			WHERE 	status<=320
+			   AND inv_version = pkg_common_util.v_inb_inv_version_def
+			   AND active_status ='Y'
+			   AND ship_mode_id = 1
+			   AND dest_port_id=lv_port_id AND trans_dest_port_id<>lv_trans_port_id;
+			COMMIT;			
+		
+			UPDATE t_inb_invoice 
+			SET trans_final_dest_city_id=lv_trans_port_id,
+				job_id = lv_job_id
+			WHERE 	status<=320
+			   AND inv_version = pkg_common_util.v_inb_inv_version_def
+			   AND active_status ='Y'
+			   AND ship_mode_id = 1
+			   AND final_dest_city_id=lv_port_id AND trans_final_dest_city_id<>lv_trans_port_id;
+			COMMIT;	
+			
+			--Assinged 
+			UPDATE t_inb_invoice
+			SET  status=240,
+				 invoice_status=NULL				 
+			WHERE job_id=lv_job_id
+				  AND inv_version = pkg_common_util.v_inb_inv_version_def
+				  AND status=320
+				  AND invoice_status = 5
+				  AND ship_mode_id=1;
+			COMMIT;	  
+			
+			pkg_inb_inv_cost_calculation.pr_cost_type_validation ( lv_job_id );
+			pkg_inb_inv_cost_calculation.pr_cost_calculation ( lv_job_id ) ;   
+			pkg_inb_inv_matching.sp_inb_inv_matching_main ( lv_job_id ) ;      
+			pkg_inb_inv_legal_verification.pr_inv_final_processing ( lv_job_id ) ;			
+			COMMIT;
+			
+			lv_job_id1:=sq_job_id.NEXTVAL;
+			--Disputed
+			UPDATE t_inb_invoice
+			SET  status=240,
+				 invoice_status=NULL,
+				 job_id = lv_job_id1	
+			WHERE job_id=lv_job_id
+				  AND inv_version = pkg_common_util.v_inb_inv_version_def
+				  AND status=320
+				  AND invoice_status = 7				  
+				  AND ship_mode_id=1;
+			COMMIT;	 			
+			
+			pkg_inb_inv_cost_calculation.pr_cost_type_validation ( lv_job_id1 );
+			pkg_inb_inv_cost_calculation.pr_cost_calculation ( lv_job_id1 ) ;   
+			pkg_inb_inv_matching.sp_inb_inv_matching_main ( lv_job_id1 ) ;      
+			pkg_inb_inv_legal_verification.pr_inv_final_processing ( lv_job_id1 ) ;			
+			COMMIT;			
+			
+			--If disputed invoices are in assigned status after re-validation and change it back to Disputed.
+			UPDATE t_inb_invoice
+			SET   invoice_status = 7
+			WHERE job_id = lv_job_id1	
+				  AND inv_version = pkg_common_util.v_inb_inv_version_def
+				  AND status=320
+				  AND invoice_status = 5				  
+				  AND ship_mode_id=1;			
+			COMMIT;
+			
+		END IF;
+	
+	EXCEPTION 
+		WHEN OTHERS THEN 
+			NULL;
+	END sp_location_code_map_reprocess;		
+
+END pkg_location_code_mapping;

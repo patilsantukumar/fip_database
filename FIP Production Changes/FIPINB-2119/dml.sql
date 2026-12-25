@@ -1,0 +1,5 @@
+REM INSERTING into T_FIA_CONFIG
+SET DEFINE OFF;
+Insert into T_FIA_CONFIG (KEY_ID,KEY_CATEGORY,KEY_NAME,KEY_VALUE,KEY_DESCRIPTION) 
+values ((SELECT MAX(key_id) +1 FROM T_FIA_CONFIG),'MILESTONE_COMMIT_FREQ','COMMIT_FREQ',3000,'This parameter added to control commit frequency of milestone data');
+COMMIT;

@@ -1,0 +1,3033 @@
+create or replace PACKAGE BODY pkg_sap_publish
+AS
+   /******************************************************************************
+      NAME:       PKG_SAP_PUBLISH
+      PURPOSE:    This package is used for posting the approved invoices to SAP
+
+      REVISIONS:
+      Ver        Date        Author           Description
+      ---------  ----------  ---------------  ------------------------------------
+      1.0        11/10/2015   Venkata Sudheer   Created this package Body
+   ******************************************************************************/
+   /*
+        FIPINB-1402 - #290 - TRANS4RM: FIP||S4 interface establishment - further enhancements (New company code changes)
+        AUTHOR - AYAN MITRA
+   */
+
+   v_interface_name         VARCHAR2 (30) := 'PKG_SAP_PUBLISH'; -- Package Name
+   v_last_modified_by       VARCHAR2 (30);
+   v_no_of_rec_proces       NUMBER;
+   v_process_id             NUMBER;
+   v_procedure_name         VARCHAR2 (30);
+   v_batch_procedure_name   VARCHAR2 (30);
+   v_err_msg                VARCHAR2 (4000);
+   v_idx                    NUMBER;
+   v_errno                  NUMBER;
+   v_event_id               NUMBER;
+   v_batch_event_id         NUMBER;
+   v_status_flag            VARCHAR2 (1);
+   v_enable_flag            VARCHAR2 (1);
+   v_count                  NUMBER;
+   v_miro_count             NUMBER;
+   v_s4_hana_count             NUMBER;
+   V_INV_INB_COUNT          NUMBER;
+   lv_config_error_codes	VARCHAR2(120);
+   lv_status 				NUMBER;
+   lr_fia_conf_rec			t_fia_config%ROWTYPE;
+   v_miro_hdr               NUMBER; --RFC 172
+   lv_za_configurd_recvr    VARCHAR2(10000); --RFC 172
+   lv_cn_configurd_recvr    VARCHAR2(10000); --RFC 226
+   lv_kr_configurd_recvr    VARCHAR2(10000); --RFC 232
+   lv_tr_configurd_recvr    VARCHAR2(10000); --RFC 242
+   lv_vat_applicable_dest_ctry	t_fia_config.key_value%TYPE; --RFC 195
+   lv_vat_applicable_rcvr_ctry	t_fia_config.key_value%TYPE; --RFC 195
+   lv_special_tax_code      VARCHAR2(5);
+   lv_inv_posting_sap_hana_ctry_id	t_fia_config.key_value%TYPE; --RFC 277
+   v_company_code           VARCHAR2(20);       --FIPINB-1402
+
+   PROCEDURE pr_publish_header
+   IS
+      /******************************************************************************
+         NAME:       PR_PUBLISH_HEADER
+         PURPOSE:    This procedure is used for loading Invoice header level data to SAP
+
+         REVISIONS:
+         Ver        Date        Author           Description
+         ---------  ----------  ---------------  ------------------------------------
+         1.0        11/10/2015   Venkata Sudheer   Created this package Body
+      ******************************************************************************/
+
+      /* Collection of data for updating status to SAP Publishing Start
+       Fetch the data from Invoice PO Line Item having the status as ILTI publishing completed in Invoice Header table ,
+       and update the status to SAP publishing start */
+
+      CURSOR sap_records_header
+      IS
+         SELECT /*+ ALL_ROWS */
+               inv_id,
+                invoice_no,
+                carrier_id,
+                invoice_file_name,
+				--CR25 Posting 03 For INVOICE, 04 For credit material countries
+                CASE WHEN inv.is_material_country = pkg_common_util.v_y_status AND inv_credit_note_indicator='00'  THEN '03'
+					 WHEN inv.is_material_country = pkg_common_util.v_y_status AND inv_credit_note_indicator='ZZ'  THEN '04'
+					 ELSE inv_credit_note_indicator END inv_credit_note_indicator,
+                reference_invoice_no,
+                invoice_date,
+                master_bl_no,
+                currency_id,
+                DECODE(inv.inv_credit_note_indicator,pkg_common_util.v_credit_note_indicator,-1,1)*invoiced_cost invoiced_cost,
+				--CR115
+                --RFC 195 - Logic change for tax_id being sent to SAP
+                CASE WHEN NVL(inv.tax_level,'N') IN ('N') THEN
+                     CASE WHEN inv.tax_id =  pkg_common_util.v_special_tax_id THEN lv_special_tax_code
+                          WHEN inv.tax_id != pkg_common_util.v_special_tax_id THEN (SELECT tax.tax_code FROM t_taxcode tax WHERE tax.tax_id = inv.tax_id ) END
+                WHEN NVL(inv.tax_level,'N') IN ('H') THEN
+                     CASE WHEN inv.tax_id =  pkg_common_util.v_special_tax_id THEN lv_special_tax_code
+					      WHEN inv.tax_id !=  pkg_common_util.v_special_tax_id
+                                  AND INSTR(','||lv_vat_applicable_dest_ctry||',',','||dest_ctry_id||',')>0
+                                  AND INSTR(','||lv_vat_applicable_rcvr_ctry||',',','||receiver_ctry_id||',')>0
+                                  AND dest_ctry_id = receiver_ctry_id
+                                      THEN 	inv.material_tax_code
+						  ELSE (SELECT tax.tax_code FROM t_taxcode tax WHERE tax.tax_id = inv.tax_id ) END
+				END tax_id,  --If tax level is N then only post tax code in normal way, if H post only material tax code ,if tax code is special post only special code
+                scb_id,
+                service_provider,
+                final_dest_ctry_id,
+                receiver_ctry_id, --CR104
+                srv_prvdr_city_id,
+                payment_block,
+				--CR25 populate destination country and vendor no based text and posted to SAP
+				(SELECT text FROM t_vendor_document_header_map ve WHERE ve.final_dest_ctry_id = inv.final_dest_ctry_id AND ve.vendor_no = inv.service_provider_code) text,
+				CASE WHEN inv.tax_level IN ('I','H') THEN ABS(inv.net_amount_include_tax) END net_amount_include_tax,
+				CASE WHEN inv.tax_level IN ('I','H') THEN ABS(inv.net_amount_include_tax) - ABS(inv.invoiced_cost) END tax_amount,
+				(SELECT ship_mode FROM t_shipmode ss where ss.ship_mode_id=inv.ship_mode_id) ship_mode,--CR98
+                invoice_year, --CR 147
+                inv_version,
+                receiver_name,
+                nvl(dest_ctry_id,(select distinct dest_ctry_id from t_inb_inv_so where inv_id = inv.inv_id)) dest_ctry_id,
+				origin_ctry_id,
+				origin_port_id,
+                TRANS_ORIGIN_PORT_ID,
+                WHT_BASE_AMT
+           FROM t_inb_invoice inv
+          WHERE     invoice_status IN
+                       (pkg_common_util.v_invoice_approved,
+                        pkg_common_util.v_auto_approved_status)
+                AND status = pkg_common_util.v_ilti_publish_completed
+                AND active_status = pkg_common_util.v_y_status
+                AND inv.inv_version = pkg_common_util.v_inb_inv_version_def;
+
+      TYPE sap_records_header_tab IS TABLE OF sap_records_header%ROWTYPE;
+
+      v_sap_records_header_tab   sap_records_header_tab;
+   BEGIN
+      /* ------------------------------ Recording Event ------------------------------------- */
+
+
+      v_procedure_name := 'PR_PUBLISH_HEADER';
+      v_no_of_rec_proces := 0;
+      v_event_id := sq_event_id.NEXTVAL;
+      v_last_modified_by := pkg_common_util.v_inb_modified_by;
+
+      pkg_common_util.pr_event_log (
+         p_event_id           => v_event_id,
+         p_process_id         => v_process_id,
+         p_proc_name          => v_procedure_name,
+         p_no_of_rec_proce    => v_no_of_rec_proces,
+         p_status             => pkg_common_util.v_status_start,
+         p_process_name       => v_interface_name,
+         p_last_modified_by   => v_interface_name);
+
+		--Configured error codes fetching
+		lv_status:=pkg_common_util.fn_get_fia_config_det
+				(
+					pi_key_category		=> 'INVOICE_LOADING_ERROR',
+					pi_key_name			=> 'LOADING_ERROR',
+					po_config_rec		=> lr_fia_conf_rec
+				);
+		lv_config_error_codes:=lr_fia_conf_rec.key_value;
+
+        BEGIN
+   		SELECT 	key_value INTO lv_vat_applicable_dest_ctry
+		FROM   	t_fia_config
+		WHERE  	key_category = 'VAT_HEADER_LEVEL'
+				AND key_name = 'COUNTRIES';
+        END ;
+
+        BEGIN
+   		SELECT 	key_value INTO lv_vat_applicable_rcvr_ctry
+		FROM   	t_fia_config
+		WHERE  	key_category = 'COUNTRIES'
+				AND key_name = 'Receiver_countries_for_tax_check';
+        END ;
+
+        BEGIN
+        SELECT TAX_CODE INTO lv_special_tax_code
+        FROM T_TAXCODE
+        WHERE TAX_ID  = pkg_common_util.v_special_tax_id;
+        END;
+
+		select key_value into lv_inv_posting_sap_hana_ctry_id from t_fia_config where key_category = pkg_common_util.v_inv_posting_sap_hana_ctgry and KEY_NAME = pkg_common_util.v_inv_posting_sap_hana_ctry_id_key;
+
+	   --CR 26 Vendor header text is mandatory for Spain,Turkey
+	   FOR sap_vendor_header IN (
+								 SELECT inv_id,invoice_no,carrier_id,service_provider,
+								 (select c.country_code from t_country c where c.country_id = final_dest_ctry_id and active_status=pkg_common_util.v_y_status) country_code
+								 FROM t_inb_invoice inv
+								 WHERE  invoice_status IN (pkg_common_util.v_invoice_approved,pkg_common_util.v_auto_approved_status)
+										AND status = pkg_common_util.v_ilti_publish_completed
+										AND active_status = pkg_common_util.v_y_status
+										AND inv.inv_version = pkg_common_util.v_inb_inv_version_def
+										AND inv.final_dest_ctry_id IN (201,220)
+										AND NOT EXISTS (SELECT 1 FROM t_vendor_document_header_map vendor WHERE vendor.vendor_no = inv.service_provider_code
+										                AND vendor.final_dest_ctry_id = inv.final_dest_ctry_id))
+		LOOP
+			IF INSTR(lv_config_error_codes,pkg_common_util.v_sap_publish_header_text_miss)>0 THEN
+				pkg_load_inbound_invoices.sp_notification_rec_insertion
+				(
+					pi_invoice_no				=> sap_vendor_header.invoice_no,
+					pi_carrier_id				=> sap_vendor_header.carrier_id,
+					pi_notification_category	=> pkg_common_util.v_inb_publish_cat,
+					pi_notification_reason		=> pkg_common_util.v_inb_sap_vendor_hdr_txt_err,
+					pi_market_user_id			=> pkg_load_inbound_invoices.fn_get_carrier_assigned_roleid(sap_vendor_header.carrier_id)
+				);
+			END IF;
+
+			UPDATE t_inb_invoice
+			SET status = pkg_common_util.v_sap_publish_header_text_miss,
+				failed_reason = REPLACE(REPLACE(pkg_common_util.v_sap_header_failed_reason,'XX',sap_vendor_header.service_provider),'YY',sap_vendor_header.country_code),
+				error_status = pkg_common_util.v_y_status,
+				error_message = pkg_common_util.v_sap_header_failed_reason--PRB0052468
+			WHERE inv_id = sap_vendor_header.inv_id AND status = pkg_common_util.v_ilti_publish_completed;
+			COMMIT;
+
+		END LOOP;
+
+
+      /*     Publishing SAP Header record from Invoice header table */
+      OPEN sap_records_header;
+
+      LOOP
+         FETCH sap_records_header
+            BULK COLLECT INTO v_sap_records_header_tab
+            LIMIT pkg_common_util.v_inb_batch_size;
+
+         EXIT WHEN v_sap_records_header_tab.COUNT = 0;
+
+            /* Updating status in invoice header to SAP publishing start */
+            FORALL idx IN 1 .. v_sap_records_header_tab.COUNT
+               UPDATE t_inb_invoice
+                  SET status = pkg_common_util.v_sap_publish_start
+                WHERE inv_id = v_sap_records_header_tab (idx).inv_id;
+
+            /* Updating status in invoice po Line item table to SAP publishing start */
+            FORALL idx IN 1 .. v_sap_records_header_tab.COUNT
+               UPDATE t_inb_inv_po_line_item
+                  SET status = pkg_common_util.v_sap_publish_start
+                WHERE inv_id = v_sap_records_header_tab (idx).inv_id;
+
+            COMMIT;
+
+            /* Insertion of records to SAP Header table */
+            FOR  idx IN 1 .. v_sap_records_header_tab.COUNT
+
+            LOOP
+
+            --RFC 172
+            BEGIN
+
+
+
+           dbms_output.put_line('BEFORE POSTING LOG:: '||v_sap_records_header_tab(idx).inv_id);
+
+           dbms_output.put_line('Receiver Country ID:: '||v_sap_records_header_tab(idx).receiver_ctry_id);
+
+           dbms_output.put_line('Final Destination Country ID:: '||v_sap_records_header_tab(idx).final_dest_ctry_id);
+
+			-- Aashish Barua commented out this code because in RFC 277 South Africa is moved to S4-HANA flow
+
+            /* IF (v_sap_records_header_tab(idx).receiver_ctry_id in (199,41,220)
+                AND (INSTR('|'||lower(lv_za_configurd_recvr)||'|'  , '|'||lower(v_sap_records_header_tab(idx).receiver_name)||'|') > 0
+                or INSTR('|'||lower(lv_cn_configurd_recvr)||'|'  , '|'||lower(v_sap_records_header_tab(idx).receiver_name)||'|') > 0
+                or INSTR('|'||lower(lv_tr_configurd_recvr)||'|'  , '|'||lower(v_sap_records_header_tab(idx).receiver_name)||'|') > 0)
+                AND v_sap_records_header_tab(idx).final_dest_ctry_id in (199,41,220)) */
+			IF (v_sap_records_header_tab(idx).receiver_ctry_id in (41,220)
+                AND (INSTR('|'||lower(lv_cn_configurd_recvr)||'|'  , '|'||lower(v_sap_records_header_tab(idx).receiver_name)||'|') > 0
+                or INSTR('|'||lower(lv_tr_configurd_recvr)||'|'  , '|'||lower(v_sap_records_header_tab(idx).receiver_name)||'|') > 0)
+                AND v_sap_records_header_tab(idx).final_dest_ctry_id in (41,220))
+			THEN
+
+            dbms_output.put_line('MIRO POSTING LOG:: '||v_sap_records_header_tab(idx).inv_id);
+
+            v_company_code := FN_COMPANY_CODE(v_sap_records_header_tab (idx).receiver_ctry_id, v_sap_records_header_tab (idx).final_dest_ctry_id);     --FIPINB-1402
+
+            INSERT INTO t_inb_publish_miro_hdr (inv_id,
+                                                carrier_forwarder_code,
+                                                invoice_no,
+                                                inv_version,
+                                                invoice_date,
+                                                invoice_year,
+                                                inv_credit_note_indicator,
+                                                ship_mode,
+                                                currency,
+                                                total_cost,
+                                                srv_prvdr_sap_vendor_code,
+                                                company_code,
+                                                payment_block,
+                                                tax_code,
+                                                net_amount_include_tax,
+                                                tax_amount,
+                                                status,
+                                                is_published,
+                                                creation_date,
+                                                modification_date,
+                                                last_modified_by)
+                                                VALUES
+                                                (v_sap_records_header_tab (idx).inv_id,
+                                                (SELECT carrier_code
+                                                  FROM t_carrier tc
+                                                  WHERE tc.carrier_id =v_sap_records_header_tab (idx).carrier_id),
+                                                v_sap_records_header_tab (idx).invoice_no,
+                                                v_sap_records_header_tab (idx).inv_version,
+                                                v_sap_records_header_tab (idx).invoice_date,
+                                                v_sap_records_header_tab (idx).invoice_year,
+                                                v_sap_records_header_tab (idx).inv_credit_note_indicator,
+                                                v_sap_records_header_tab (idx).ship_mode,
+                                                (SELECT currency
+                                                   FROM t_currency tc
+                                                   WHERE tc.currency_id =v_sap_records_header_tab (idx).currency_id), -- currency,
+                                                v_sap_records_header_tab (idx).invoiced_cost,
+                                                NVL ((SELECT vendor_no
+                                                        FROM t_vendor tv, t_vendor_map tvm
+                                                       WHERE     tv.vendor_id = tvm.vendor_id
+                                                             AND tvm.active_status='Y'
+                                                             AND UPPER (TRIM (vendor_name)) =
+                                                                    UPPER (
+                                                                       TRIM (
+                                                                          v_sap_records_header_tab (
+                                                                             idx).service_provider))
+                                                             AND currency_id =
+                                                                    v_sap_records_header_tab (
+                                                                       idx).currency_id
+                                                             AND tvm.final_dest_ctry_id =
+                                                                    v_sap_records_header_tab (
+                                                                       idx).final_dest_ctry_id
+                                                             AND tvm.srv_prvdr_city_id =
+                                                                    v_sap_records_header_tab (
+                                                                       idx).srv_prvdr_city_id),
+                                                     (SELECT vendor_no
+                                                        FROM t_vendor tv, t_vendor_map tvm
+                                                       WHERE     tv.vendor_id = tvm.vendor_id
+                                                             AND tvm.active_status='Y'
+                                                             AND UPPER (TRIM (vendor_name)) =
+                                                                    UPPER (
+                                                                       TRIM (
+                                                                          v_sap_records_header_tab (
+                                                                             idx).service_provider))
+                                                             AND currency_id =
+                                                                    v_sap_records_header_tab (
+                                                                       idx).currency_id
+                                                             AND tvm.final_dest_ctry_id =
+                                                                    pkg_common_util.v_default_all_country_code
+                                                             AND tvm.srv_prvdr_city_id =
+                                                                    pkg_common_util.v_default_all_city_code)), -- Service Provider's Vendor code
+                                                 /*case when (select COMPANY_CODE_S4 from t_company_codes
+                                                            where country_id=v_sap_records_header_tab (idx).receiver_ctry_id) = pkg_common_util.v_company_code_s4
+                                                 then
+                                                 (SELECT company_code FROM t_company_codes
+                                                  WHERE country_id=v_sap_records_header_tab (idx).receiver_ctry_id and COMPANY_CODE_S4 = pkg_common_util.v_company_code_s4
+                                                    and active_status = pkg_common_util.v_y_status)
+                                                 else */
+                                                    /*NVL((SELECT company_code FROM t_company_codes
+													WHERE country_id=v_sap_records_header_tab (idx).receiver_ctry_id and active_status = pkg_common_util.v_y_status),pkg_common_util.v_default_company_code),*/
+                                                -- end,
+												v_company_code,		--FIPINB-1402
+                                                 /*NVL((SELECT company_code FROM t_company_codes
+													WHERE country_id=v_sap_records_header_tab (idx).receiver_ctry_id and active_status = pkg_common_util.v_y_status),('0610')), */-- Company Code default value is 0610 and receiver_ctry_id added as part of CR104
+                                                 v_sap_records_header_tab (idx).payment_block,
+                                                 v_sap_records_header_tab (idx).tax_id,
+                                                 v_sap_records_header_tab (idx).net_amount_include_tax,
+                                                 v_sap_records_header_tab (idx).tax_amount,
+                                                 pkg_common_util.v_sap_publish_start,
+                                                 pkg_common_util.v_y_status,
+                                                 SYSDATE,                        -- Creation Date
+                                                 SYSDATE,                    -- Modification Date
+                                                 v_last_modified_by);
+
+                                                 COMMIT;
+
+			-- RFC: 277 Transform changes related to country South Africa. Changes done by Aashish Barua on 21/09/2023 --
+			-- In this change we will push the header data in newly created T_INB_PUBLISH_SAP_HANA_HDR table. This data follows the new flow of S4-HANA
+			ELSIF --(v_sap_records_header_tab(idx).receiver_ctry_id in (lv_inv_posting_sap_hana_ctry_id) AND
+                  v_sap_records_header_tab(idx).final_dest_ctry_id in (lv_inv_posting_sap_hana_ctry_id)
+
+			THEN
+				dbms_output.put_line('S4-HANA HEADER DATA LOG:: '||v_sap_records_header_tab(idx).inv_id);
+
+
+                v_company_code := FN_COMPANY_CODE(v_sap_records_header_tab (idx).receiver_ctry_id, v_sap_records_header_tab (idx).final_dest_ctry_id);     --FIPINB-1402
+
+				-- inserting data inside t_inb_publish_sap_hana_hdr
+				insert into t_inb_publish_sap_hana_hdr (
+					carrier_forwarder_code
+					,company_code
+					,creation_date
+					,currency
+					,inb_outb_identifier
+					,invoice_date
+					,invoice_file_name
+					,invoice_no
+					,invoice_year
+					,inv_credit_note_indicator
+					,inv_id
+					,is_published
+					,last_modified_by
+					,mbl_no
+					,modification_date
+					,net_amount_include_tax
+					,payment_block
+					,reference_invoice_no
+					,scb_code
+					,service_provider
+					,ship_mode
+					,srv_prvdr_sap_vendor_code
+					,status
+					,tax_amount
+					,tax_code
+					,text
+					,total_cost
+					,wht_base_amt
+					,inv_version
+				) VALUES (
+					(SELECT carrier_code FROM t_carrier tc WHERE tc.carrier_id = v_sap_records_header_tab (idx).carrier_id),
+					/*case when (select COMPANY_CODE_S4 from t_company_codes
+                               where country_id=v_sap_records_header_tab (idx).receiver_ctry_id) = pkg_common_util.v_company_code_s4 then
+                         (SELECT company_code FROM t_company_codes
+						  WHERE country_id=v_sap_records_header_tab (idx).receiver_ctry_id and active_status = pkg_common_util.v_y_status)
+                     else */
+                          /*NVL((SELECT company_code FROM t_company_codes
+						  WHERE country_id=v_sap_records_header_tab (idx).receiver_ctry_id and active_status = pkg_common_util.v_y_status),pkg_common_util.v_default_company_code),*/
+                     --end,
+					 v_company_code,   --FIPINB-1402
+                     /*NVL((SELECT company_code FROM t_company_codes WHERE country_id=v_sap_records_header_tab (idx).receiver_ctry_id and active_status = pkg_common_util.v_y_status),('0610')),*/
+					SYSDATE,
+					(SELECT currency FROM t_currency tc WHERE tc.currency_id = v_sap_records_header_tab (idx).currency_id),
+					null,	-- inb_outb_identifier
+					v_sap_records_header_tab (idx).invoice_date,
+					v_sap_records_header_tab (idx).invoice_file_name,
+					v_sap_records_header_tab (idx).invoice_no,
+					v_sap_records_header_tab (idx).invoice_year,
+					v_sap_records_header_tab (idx).inv_credit_note_indicator,
+					v_sap_records_header_tab (idx).inv_id,
+					pkg_common_util.v_y_status,
+					v_last_modified_by,
+					v_sap_records_header_tab (idx).master_bl_no,
+					SYSDATE,
+					v_sap_records_header_tab (idx).net_amount_include_tax,
+					v_sap_records_header_tab (idx).payment_block,
+					v_sap_records_header_tab (idx).reference_invoice_no,
+					(SELECT scb_code FROM t_scb ts WHERE ts.scb_id = v_sap_records_header_tab (idx).scb_id), -- scb_code
+					v_sap_records_header_tab (idx).service_provider, -- Service Provider Name
+					v_sap_records_header_tab (idx).ship_mode,
+					NVL (
+						 (SELECT vendor_no FROM t_vendor tv, t_vendor_map tvm
+						   WHERE tv.vendor_id = tvm.vendor_id
+								 AND tvm.active_status='Y'
+								 AND UPPER (TRIM (vendor_name)) = UPPER(TRIM (v_sap_records_header_tab (idx).service_provider))
+								 AND currency_id = v_sap_records_header_tab (idx).currency_id
+								 AND tvm.final_dest_ctry_id = v_sap_records_header_tab (idx).final_dest_ctry_id
+								 AND tvm.srv_prvdr_city_id = v_sap_records_header_tab (idx).srv_prvdr_city_id),
+						 (SELECT vendor_no FROM t_vendor tv, t_vendor_map tvm
+						   WHERE tv.vendor_id = tvm.vendor_id
+								 AND tvm.active_status='Y'
+								 AND UPPER (TRIM (vendor_name)) = UPPER (TRIM (v_sap_records_header_tab (idx).service_provider))
+								 AND currency_id = v_sap_records_header_tab (idx).currency_id
+								 AND tvm.final_dest_ctry_id = pkg_common_util.v_default_all_country_code
+								 AND tvm.srv_prvdr_city_id = pkg_common_util.v_default_all_city_code)
+						 ), -- Service Provider's Vendor code
+					pkg_common_util.v_sap_publish_start, -- status
+					v_sap_records_header_tab (idx).tax_amount,
+					v_sap_records_header_tab (idx).tax_id, --tax_code
+					v_sap_records_header_tab (idx).text,
+					v_sap_records_header_tab (idx).invoiced_cost,-- total_cost
+					v_sap_records_header_tab (idx).wht_base_amt,
+					v_sap_records_header_tab (idx).inv_version
+				);
+                dbms_output.put_line('S4-HANA HEADER DATA LOG Insert completed :: '||v_sap_records_header_tab(idx).inv_id);
+			COMMIT;
+			ELSIF (v_sap_records_header_tab(idx).receiver_ctry_id in (114)
+                AND INSTR('|'||lower(lv_kr_configurd_recvr)||'|'  , '|'||lower(v_sap_records_header_tab(idx).receiver_name)||'|') > 0
+				AND v_sap_records_header_tab(idx).final_dest_ctry_id in (114)) --RFC 242
+			THEN
+            --dbms_output.put_line('t_inb_pub_man_post_hdr');
+            dbms_output.put_line('MANUAL POSTING LOG:: '||v_sap_records_header_tab(idx).inv_id);
+
+            v_company_code := FN_COMPANY_CODE(v_sap_records_header_tab (idx).receiver_ctry_id, v_sap_records_header_tab (idx).final_dest_ctry_id);     --FIPINB-1402
+
+				INSERT INTO t_inb_pub_man_post_hdr (inv_id,
+                                                carrier_forwarder_code,
+                                                invoice_no,
+                                                inv_version,
+                                                invoice_date,
+                                                invoice_year,
+                                                inv_credit_note_indicator,
+                                                ship_mode,
+                                                currency,
+                                                total_cost,
+                                                srv_prvdr_sap_vendor_code,
+                                               payment_block,
+                                                tax_code,
+                                                net_amount_include_tax,
+                                                tax_amount,
+                                                status,
+                                                is_published,
+                                                creation_date,
+                                                modification_date,
+                                                last_modified_by,
+												INVOICE_FILE_NAME,
+												MBL_NO,
+												REFERENCE_INVOICE_NO,
+												SCB_CODE,
+												SERVICE_PROVIDER,
+												TEXT,
+												ORIGIN_CTRY_ID,
+												ORIGIN_PORT_ID,
+                                                POL_UNLOCODE,
+                                                company_code
+														)
+                                                VALUES
+                                                (v_sap_records_header_tab (idx).inv_id,
+                                                (SELECT carrier_code
+                                                  FROM t_carrier tc
+                                                  WHERE tc.carrier_id =v_sap_records_header_tab (idx).carrier_id),
+                                                v_sap_records_header_tab (idx).invoice_no,
+                                                v_sap_records_header_tab (idx).inv_version,
+                                                v_sap_records_header_tab (idx).invoice_date,
+                                                v_sap_records_header_tab (idx).invoice_year,
+                                                v_sap_records_header_tab (idx).inv_credit_note_indicator,
+                                                v_sap_records_header_tab (idx).ship_mode,
+                                                (SELECT currency
+                                                   FROM t_currency tc
+                                                   WHERE tc.currency_id =v_sap_records_header_tab (idx).currency_id), -- currency,
+                                                v_sap_records_header_tab (idx).invoiced_cost,
+                                                NVL ((SELECT vendor_no
+                                                        FROM t_vendor tv, t_vendor_map tvm
+                                                       WHERE     tv.vendor_id = tvm.vendor_id
+                                                             AND tvm.active_status='Y'
+                                                             AND UPPER (TRIM (vendor_name)) =
+                                                                    UPPER (
+                                                                       TRIM (
+                                                                          v_sap_records_header_tab (
+                                                                             idx).service_provider))
+                                                             AND currency_id =
+                                                                    v_sap_records_header_tab (
+                                                                       idx).currency_id
+                                                             AND tvm.final_dest_ctry_id =
+                                                                    v_sap_records_header_tab (
+                                                                       idx).final_dest_ctry_id
+                                                             AND tvm.srv_prvdr_city_id =
+                                                                    v_sap_records_header_tab (
+                                                                       idx).srv_prvdr_city_id),
+                                                     (SELECT vendor_no
+                                                        FROM t_vendor tv, t_vendor_map tvm
+                                                       WHERE     tv.vendor_id = tvm.vendor_id
+                                                             AND tvm.active_status='Y'
+                                                             AND UPPER (TRIM (vendor_name)) =
+                                                                    UPPER (
+                                                                       TRIM (
+                                                                          v_sap_records_header_tab (
+                                                                             idx).service_provider))
+                                                             AND currency_id =
+                                                                    v_sap_records_header_tab (
+                                                                       idx).currency_id
+                                                             AND tvm.final_dest_ctry_id =
+                                                                    pkg_common_util.v_default_all_country_code
+                                                             AND tvm.srv_prvdr_city_id =
+                                                                    pkg_common_util.v_default_all_city_code)), -- Service Provider's Vendor code
+                                               --  NVL((SELECT company_code FROM t_company_codes
+                                                --      WHERE country_id=v_sap_records_header_tab (idx).receiver_ctry_id and active_status = pkg_common_util.v_y_status),('0610')), -- Company Code default value is 0610 and receiver_ctry_id added as part of CR104
+                                                 v_sap_records_header_tab (idx).payment_block,
+                                                 v_sap_records_header_tab (idx).tax_id,
+                                                 v_sap_records_header_tab (idx).net_amount_include_tax,
+                                                 v_sap_records_header_tab (idx).tax_amount,
+                                                 pkg_common_util.v_sap_publish_start,
+                                                 pkg_common_util.v_y_status,
+                                                 SYSDATE,                        -- Creation Date
+                                                 SYSDATE,                    -- Modification Date
+                                                 v_last_modified_by,
+												 v_sap_records_header_tab (idx).invoice_file_name,
+												v_sap_records_header_tab (idx).master_bl_no,
+												v_sap_records_header_tab (idx).reference_invoice_no,
+												(SELECT scb_code
+                                 FROM t_scb ts
+                                WHERE ts.scb_id =
+                                         v_sap_records_header_tab (idx).scb_id), -- scb_code,
+										 v_sap_records_header_tab (idx).service_provider,
+										 v_sap_records_header_tab (idx).text,
+										 v_sap_records_header_tab (idx).origin_ctry_id,
+										 v_sap_records_header_tab (idx).origin_port_id,
+                                         (SELECT location_code From t_location_code WHERE location_id=v_sap_records_header_tab (idx).TRANS_ORIGIN_PORT_ID AND rownum=1),
+                                         /*case when (select COMPANY_CODE_S4 from t_company_codes
+                                                            where country_id=v_sap_records_header_tab (idx).receiver_ctry_id) = pkg_common_util.v_company_code_s4 then
+                                              (SELECT company_code FROM t_company_codes
+                                               WHERE country_id=v_sap_records_header_tab (idx).receiver_ctry_id and active_status = pkg_common_util.v_y_status)
+                                         else */
+                                               /*NVL((SELECT company_code FROM t_company_codes
+                                               WHERE country_id=v_sap_records_header_tab (idx).receiver_ctry_id and active_status = pkg_common_util.v_y_status),pkg_common_util.v_default_company_code));*/
+                                         --end);
+										 v_company_code);   --FIPINB-1402
+                                         --NVL((SELECT company_code FROM t_company_codes
+													--WHERE country_id=v_sap_records_header_tab (idx).receiver_ctry_id and active_status = pkg_common_util.v_y_status),('0610')));
+
+                                                 COMMIT;
+
+            ELSE
+            begin
+
+                dbms_output.put_line('SAP POSTING LOG:: '||v_sap_records_header_tab(idx).inv_id);
+
+			v_company_code := FN_COMPANY_CODE(v_sap_records_header_tab (idx).receiver_ctry_id, v_sap_records_header_tab (idx).final_dest_ctry_id);     --FIPINB-1402
+
+               INSERT INTO t_inb_publish_sap_hdr (carrier_forwarder_code,
+                                                  invoice_no,
+                                                  mbl_no,
+                                                  invoice_file_name,
+                                                  inv_credit_note_indicator,
+                                                  invoice_date,
+                                                  currency,
+                                                  total_cost,
+                                                  tax_code,
+                                                  scb_code,
+                                                  srv_prvdr_sap_vendor_code,
+                                                  service_provider,
+                                                  reference_invoice_no,
+                                                  company_code,
+                                                  payment_block,
+                                                  is_published,
+                                                  creation_date,
+                                                  modification_date,
+                                                  last_modified_by,
+                                                  status,
+												  text,
+												  net_amount_include_tax,
+												  tax_amount,
+												  inv_id,
+												  ship_mode,
+                                                  invoice_year,
+                                                  WHT_BASE_AMT
+												  )
+                    VALUES (
+                              (SELECT carrier_code
+                                 FROM t_carrier tc
+                                WHERE tc.carrier_id =
+                                         v_sap_records_header_tab (idx).carrier_id), --carrier_forwarder_code,
+                              v_sap_records_header_tab (idx).invoice_no,
+                              v_sap_records_header_tab (idx).master_bl_no,
+                              v_sap_records_header_tab (idx).invoice_file_name,
+                              v_sap_records_header_tab (idx).inv_credit_note_indicator,
+                              v_sap_records_header_tab (idx).invoice_date,
+                              (SELECT currency
+                                 FROM t_currency tc
+                                WHERE tc.currency_id =
+                                         v_sap_records_header_tab (idx).currency_id), -- currency,
+                              v_sap_records_header_tab (idx).invoiced_cost,
+							  --CR115
+                              --(SELECT tax_code
+                                -- FROM t_taxcode tax
+                                --WHERE tax.tax_id =
+                                  --       v_sap_records_header_tab (idx).tax_id)
+							   v_sap_records_header_tab (idx).tax_id, --tax_code,
+                              (SELECT scb_code
+                                 FROM t_scb ts
+                                WHERE ts.scb_id =
+                                         v_sap_records_header_tab (idx).scb_id), -- scb_code,
+                              NVL (
+                                 (SELECT vendor_no
+                                    FROM t_vendor tv, t_vendor_map tvm
+                                   WHERE     tv.vendor_id = tvm.vendor_id
+										 AND tvm.active_status='Y'
+                                         AND UPPER (TRIM (vendor_name)) =
+                                                UPPER (
+                                                   TRIM (
+                                                      v_sap_records_header_tab (
+                                                         idx).service_provider))
+                                         AND currency_id =
+                                                v_sap_records_header_tab (
+                                                   idx).currency_id
+                                         AND tvm.final_dest_ctry_id =
+                                                v_sap_records_header_tab (
+                                                   idx).final_dest_ctry_id
+                                         AND tvm.srv_prvdr_city_id =
+                                                v_sap_records_header_tab (
+                                                   idx).srv_prvdr_city_id),
+                                 (SELECT vendor_no
+                                    FROM t_vendor tv, t_vendor_map tvm
+                                   WHERE     tv.vendor_id = tvm.vendor_id
+										 AND tvm.active_status='Y'
+                                         AND UPPER (TRIM (vendor_name)) =
+                                                UPPER (
+                                                   TRIM (
+                                                      v_sap_records_header_tab (
+                                                         idx).service_provider))
+                                         AND currency_id =
+                                                v_sap_records_header_tab (
+                                                   idx).currency_id
+                                         AND tvm.final_dest_ctry_id =
+                                                pkg_common_util.v_default_all_country_code
+                                         AND tvm.srv_prvdr_city_id =
+                                                pkg_common_util.v_default_all_city_code)), -- Service Provider's Vendor code
+                              v_sap_records_header_tab (idx).service_provider, -- Service Provider Name
+                              v_sap_records_header_tab (idx).reference_invoice_no,
+                              /*case when (select COMPANY_CODE_S4 from t_company_codes
+                                         where country_id=v_sap_records_header_tab (idx).receiver_ctry_id) = pkg_common_util.v_company_code_s4 then
+                                   (SELECT company_code FROM t_company_codes
+                                    WHERE country_id=v_sap_records_header_tab (idx).receiver_ctry_id and active_status = pkg_common_util.v_y_status)
+                              else */
+                                    /*NVL((SELECT company_code FROM t_company_codes
+                                    WHERE country_id=v_sap_records_header_tab (idx).receiver_ctry_id and active_status = pkg_common_util.v_y_status),('0610')),*/
+                              --end,
+                              v_company_code,   --FIPINB-1402
+                              --NVL((SELECT company_code FROM t_company_codes
+													--WHERE country_id=v_sap_records_header_tab (idx).receiver_ctry_id and active_status = pkg_common_util.v_y_status),('0610')), -- Company Code default value is 0610 and receiver_ctry_id added as part of CR104
+                              v_sap_records_header_tab (idx).payment_block, -- Payment Block
+							  pkg_common_util.v_y_status,    -- Is Published ? As per ashish not N it should any thing
+                              SYSDATE,                        -- Creation Date
+                              SYSDATE,                    -- Modification Date
+                              v_last_modified_by,
+                              pkg_common_util.v_sap_publish_start,
+							  v_sap_records_header_tab (idx).text,
+							  v_sap_records_header_tab (idx).net_amount_include_tax,
+							  v_sap_records_header_tab (idx).tax_amount,
+							  v_sap_records_header_tab (idx).inv_id,
+							  v_sap_records_header_tab (idx).ship_mode,
+                              v_sap_records_header_tab (idx).invoice_year,
+                              v_sap_records_header_tab (idx).WHT_BASE_AMT
+							  );
+                         exception when others
+                         then
+                         dbms_output.put_line('Error : '||dbms_utility.format_error_backtrace||sqlerrm);
+                        end;
+
+            COMMIT;
+        END IF;
+
+        v_no_of_rec_proces := v_no_of_rec_proces  + 1;
+
+       EXCEPTION
+            WHEN OTHERS
+            THEN
+                DBMS_OUTPUT.PUT_LINE('v_sap_publish_error : 1');
+              BEGIN
+               /* Handles the exception of multiple values returned from mapping tables or unique constraint issues */
+                  UPDATE t_inb_invoice
+                     SET status = pkg_common_util.v_sap_publish_error,
+					     failed_reason = pkg_common_util.v_sap_publish_failed_reason,
+						 error_message = pkg_common_util.v_sap_publish_failed_reason,
+						 error_status = pkg_common_util.v_y_status,--PRB0052468
+                         modification_date = SYSDATE,
+                         last_modified_by = v_last_modified_by
+                   WHERE inv_id = v_sap_records_header_tab (idx).inv_id;
+
+                  -- UPDATE status in invoice po line item table to sap publishing error
+                  UPDATE t_inb_inv_po_line_item
+                     SET status = pkg_common_util.v_sap_publish_error,
+                         modification_date = SYSDATE,
+                         last_modified_by = v_last_modified_by
+                   WHERE inv_id = v_sap_records_header_tab (idx).inv_id;
+
+
+				--//6.10.1 Send notification to Carriers
+				IF INSTR(lv_config_error_codes,pkg_common_util.v_sap_publish_error)>0 THEN
+
+					pkg_load_inbound_invoices.sp_notification_rec_insertion
+					(
+						pi_invoice_no				=> v_sap_records_header_tab (idx).invoice_no,
+						pi_carrier_id				=> v_sap_records_header_tab (idx).carrier_id,
+						pi_notification_category	=> pkg_common_util.v_inb_publish_cat,
+						pi_notification_reason		=> gv_inb_sap_processing_error,
+						pi_market_user_id			=> pkg_load_inbound_invoices.fn_get_carrier_assigned_roleid(v_sap_records_header_tab (idx).carrier_id)
+					);
+
+					COMMIT;
+				END IF;
+
+
+                  --log record into t_fia_error_log table for the failure records
+                  pkg_common_util.pr_error_log (
+                     p_event_id        => v_event_id,
+                     p_invoice_no      => v_sap_records_header_tab (idx).invoice_no,
+                     p_carrier_id      => v_sap_records_header_tab (idx).carrier_id,
+                     p_error_type      => pkg_common_util.v_technical_error,
+                     p_error_process   => pkg_common_util.v_error_process_sap_load,
+                     p_log_level       => pkg_common_util.v_error_5,
+                     p_log_message     => dbms_utility.format_error_backtrace||sqlerrm,
+                     p_created_by      => v_interface_name);
+               END ;
+
+               COMMIT;
+               END;
+               END LOOP;
+        END LOOP;
+
+
+      -- Updating the event as completed
+      pkg_common_util.pr_event_log (
+         p_event_id           => v_event_id,
+         p_process_id         => v_process_id,
+         p_proc_name          => v_procedure_name,
+         p_no_of_rec_proce    => v_no_of_rec_proces,
+         p_status             => pkg_common_util.v_status_end,
+         p_process_name       => v_interface_name,
+         p_last_modified_by   => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+
+         -- Updating the event status to error
+         pkg_common_util.pr_event_log (
+            p_event_id           => v_event_id,
+            p_process_id         => v_process_id,
+            p_proc_name          => v_procedure_name,
+            p_no_of_rec_proce    => v_no_of_rec_proces,
+            p_status             => pkg_common_util.v_status_error,
+            p_process_name       => v_interface_name,
+			p_error_message		 => SUBSTR(SQLERRM||'-'||DBMS_UTILITY.FORMAT_ERROR_BACKTRACE,1,500),
+            p_last_modified_by   => v_interface_name);
+   END pr_publish_header;
+
+
+  PROCEDURE pr_publish_sap_line_item
+   IS
+      /******************************************************************************
+         NAME:       pr_publish_sap_line_item
+         PURPOSE:    This procedure is used for Loading the invoice line Items to SAP
+
+         REVISIONS:
+         Ver        Date        Author           Description
+         ---------  ----------  ---------------  ------------------------------------
+         1.0        11/10/2015   Venkata Sudheer   Created this package Body
+      ******************************************************************************/
+      /* Collection of data for Publishing the data to SAP line item table
+         Fetch the data from Invoice PO Line Item having the status as SAP Publishing start in Invoice Header table ,
+         and update the status to SAP publishing completed/error once the loading to SAP staging tables is done */
+		 --Post only material ledger countries PO only and exclude Rounding POs
+      CURSOR sap_records_lineitem
+      IS
+	  SELECT *
+	  FROM
+	 (
+           SELECT /*+ ALL_ROWS */
+                 inv.carrier_id,
+                  (SELECT carrier_code
+                     FROM t_carrier tc
+                    WHERE tc.carrier_id = inv.carrier_id)
+                     AS carrier_forwarder_code,
+                  inv.invoice_no,
+				  --CR25 Dont send gl account no and ion for material ledger countries.
+                  CASE WHEN inb_inv.is_material_country = pkg_common_util.v_y_status THEN NULL ELSE gl_acct_no END gl_acct_no,
+                  CASE WHEN inb_inv.is_material_country = pkg_common_util.v_y_status THEN NULL ELSE ion END ion,
+                  (SELECT currency
+                     FROM t_currency tc
+                    WHERE tc.currency_id = inv.currency_id)
+                     AS currency,
+                CASE WHEN (SELECT currency
+                     FROM t_currency tc
+                    WHERE tc.currency_id = inv.currency_id)='JPY' THEN
+                         ROUND(DECODE(MAX(inb_inv.inv_credit_note_indicator),pkg_common_util.v_credit_note_indicator,-1,1)*SUM (NVL(inv.invoiced_cost,0)))
+                     ELSE DECODE(MAX(inb_inv.inv_credit_note_indicator),pkg_common_util.v_credit_note_indicator,-1,1)*SUM (NVL(inv.invoiced_cost,0))END cost,
+				   --<<WAVE2 Requirement >>----
+					CASE WHEN inb_inv.is_material_country = pkg_common_util.v_y_status AND INSTR(po.po_no,'PO_RD_')=0 THEN po.po_no ELSE NULL END po_no,
+					--CR115
+					--CASE WHEN inb_inv.tax_level IN ('H','I') AND inb_inv.tax_id = 3 THEN pkg_common_util.v_special_tax_code
+					--	 WHEN inb_inv.tax_level = 'H', AND inb_inv.tax_id != 3 THEN NVL(inb_inv.material_tax_code,inv.material_tax_code) END material_tax_code
+					CASE WHEN inb_inv.tax_level = 'I'  AND inb_inv.tax_id = pkg_common_util.v_special_tax_id  THEN lv_special_tax_code
+						 WHEN inb_inv.tax_level = 'I'  AND inb_inv.tax_id != pkg_common_util.v_special_tax_id THEN inv.material_tax_code END material_tax_code,
+					inb_inv.inv_id
+             FROM t_inb_inv_po_line_item inv,
+				  t_inb_inv_po po,
+				  t_inb_invoice inb_inv
+            WHERE     inv.inv_id = po.inv_id
+                  AND inv.invoice_no = po.invoice_no
+                  AND inv.po_no = po.po_no
+                  AND inv.carrier_id = po.carrier_id
+                  AND inv.active_status = pkg_common_util.v_y_status
+                  AND po.active_status = pkg_common_util.v_y_status
+                  AND inv.inv_version = pkg_common_util.v_inb_inv_version_def
+                  AND po.inv_version = pkg_common_util.v_inb_inv_version_def
+                  AND po.container_no = inv.container_no
+                  AND po.bl_no = inv.bl_no
+				  AND po.inv_id = inb_inv.inv_id
+				  AND inv.inv_po_id=po.inv_po_id --- PRB0049577 Inorder to eliminate duplicate records
+                  AND (inb_inv.receiver_ctry_id not in (199,41,220)
+                         OR INSTR('|'||lower(lv_za_configurd_recvr)||'|'  , '|'||lower(inb_inv.receiver_name)||'|') = 0
+                         OR INSTR('|'||lower(lv_cn_configurd_recvr)||'|'  , '|'||lower(inb_inv.receiver_name)||'|') = 0
+                         OR INSTR('|'||lower(lv_tr_configurd_recvr)||'|'  , '|'||lower(inb_inv.receiver_name)||'|') = 0
+                         OR nvl(final_dest_ctry_id,(select distinct final_dest_ctry_id from t_inb_inv_so where inv_id=inb_inv.inv_id)) not in (199,41,220)) --RFC 242
+				  AND (inb_inv.receiver_ctry_id not in (select key_value from t_fia_config where key_category = pkg_common_util.v_inv_posting_sap_hana_ctgry 			and KEY_NAME = pkg_common_util.v_inv_posting_sap_hana_ctry_id_key)
+						OR nvl(final_dest_ctry_id,(select distinct final_dest_ctry_id from t_inb_inv_so where inv_id=inb_inv.inv_id)) not in (select 		key_value from t_fia_config where key_category = pkg_common_util.v_inv_posting_sap_hana_ctgry and KEY_NAME = pkg_common_util.v_inv_posting_sap_hana_ctry_id_key))
+                  AND EXISTS
+                         (
+						   SELECT *
+                           FROM t_inb_publish_sap_hdr sap_hdr, t_carrier tc --CR98 Added inv id in invoice table
+                           WHERE     sap_hdr.invoice_no = inv.invoice_no
+                                 AND sap_hdr.carrier_forwarder_code =
+                                        tc.carrier_code
+                                 AND tc.carrier_id = inv.carrier_id
+                                 AND status = pkg_common_util.v_sap_publish_start
+								 AND sap_hdr.inv_id = inb_inv.inv_id
+						 )
+         GROUP BY inv.carrier_id,
+                  inv.invoice_no,
+                  CASE WHEN inb_inv.is_material_country = pkg_common_util.v_y_status THEN NULL ELSE gl_acct_no END,
+                  CASE WHEN inb_inv.is_material_country = pkg_common_util.v_y_status THEN NULL ELSE ion END,
+                  inv.currency_id,
+				  CASE WHEN inb_inv.is_material_country = pkg_common_util.v_y_status AND INSTR(po.po_no,'PO_RD_')=0 THEN po.po_no ELSE NULL END,
+				  --CR115
+				  CASE WHEN inb_inv.tax_level = 'I'  AND inb_inv.tax_id = pkg_common_util.v_special_tax_id  THEN lv_special_tax_code
+						 WHEN inb_inv.tax_level = 'I'  AND inb_inv.tax_id != pkg_common_util.v_special_tax_id THEN inv.material_tax_code END,
+				inb_inv.inv_id
+		) WHERE cost<>0;
+
+      TYPE sap_records_lineitem_tab IS TABLE OF sap_records_lineitem%ROWTYPE;
+      v_sap_records_lineitem_tab   sap_records_lineitem_tab;
+
+      CURSOR sap_records_error
+      IS
+         SELECT invoice_no, carrier_forwarder_code, carrier_id,hdr.inv_id
+           FROM t_inb_publish_sap_hdr hdr, t_carrier tc
+          WHERE     NOT EXISTS
+                           (SELECT *
+                              FROM t_inb_publish_sap_line_itm line_item
+                             WHERE
+							        line_item.invoice_no = hdr.invoice_no
+                                   AND line_item.carrier_forwarder_code =
+                                          hdr.carrier_forwarder_code
+										  AND hdr.inv_id = line_item.inv_id)
+                AND is_published = pkg_common_util.v_y_status
+                AND hdr.carrier_forwarder_code = tc.carrier_code;
+
+
+      TYPE sap_records_error_tab IS TABLE OF sap_records_error%ROWTYPE;
+      sap_records_error_rec        sap_records_error_tab;
+
+      --CR97 : Rounding cost values while posting to SAP for JPY Invoices only
+	  --CR98 Need to add inv id
+      CURSOR sap_records_cost_check
+      IS
+      SELECT sap_hdr.inv_id, sap_hdr.invoice_no,sap_hdr.total_cost total_cost,line_itm.cost line_itm_cost
+       FROM t_inb_publish_sap_hdr sap_hdr, (SELECT inv_id,invoice_no invoice_no_line, SUM(cost) cost FROM t_inb_publish_sap_line_itm
+       GROUP BY invoice_no,inv_id) line_itm
+       WHERE sap_hdr.invoice_no=line_itm.invoice_no_line
+	   AND sap_hdr.inv_id = line_itm.inv_id
+       AND sap_hdr.total_cost<> line_itm.cost
+       AND EXISTS
+                   (
+                                SELECT 1 FROM t_inb_invoice inv,t_carrier tc
+                                WHERE inv.invoice_no=sap_hdr.invoice_no
+                                AND inv.currency_id=6
+                                AND sap_hdr.invoice_no = inv.invoice_no
+                                AND sap_hdr.carrier_forwarder_code = tc.carrier_code
+                                AND tc.carrier_id = inv.carrier_id
+                                AND status = pkg_common_util.v_sap_publish_start
+								AND sap_hdr.inv_id = inv.inv_id
+                   );
+
+        TYPE sap_records_cost_check_tab IS TABLE OF sap_records_cost_check%ROWTYPE;
+        v_sap_records_cost_check_tab   sap_records_cost_check_tab;
+
+
+   BEGIN
+      /* ------------------------------ Recording Event ------------------------------------- */
+
+      /*  Logging an event in the event log table */
+      v_procedure_name := 'pr_publish_sap_line_item';
+      v_no_of_rec_proces := 0;
+      v_event_id := sq_event_id.NEXTVAL;
+      v_last_modified_by := pkg_common_util.v_inb_modified_by;
+         DBMS_OUTPUT.PUT_LINE('In SAP Line Item');
+      pkg_common_util.pr_event_log (
+         p_event_id           => v_event_id,
+         p_process_id         => v_process_id,
+         p_proc_name          => v_procedure_name,
+         p_no_of_rec_proce    => v_no_of_rec_proces,
+         p_status             => pkg_common_util.v_status_start,
+         p_process_name       => v_interface_name,
+         p_last_modified_by   => v_interface_name);
+
+
+      /* Publishing Invoice PO Line item level data to SAP line item table */
+      OPEN sap_records_lineitem;
+
+      LOOP
+         FETCH sap_records_lineitem
+            BULK COLLECT INTO v_sap_records_lineitem_tab;
+
+         IF (v_sap_records_lineitem_tab.COUNT = 0)
+         THEN
+         DELETE FROM t_inb_publish_sap_hdr hd
+         WHERE  inv_id NOT IN (SELECT inv_id FROM t_inb_publish_sap_line_itm WHERE hd.inv_id=inv_id)
+			AND status = pkg_common_util.v_sap_publish_start;
+
+         EXIT WHEN v_sap_records_lineitem_tab.COUNT = 0;
+
+         END IF;
+        DBMS_OUTPUT.PUT_LINE('In SAP Before Insert');
+         BEGIN
+            /* Inserting data to SAP line item table */
+            FORALL idx IN 1 .. v_sap_records_lineitem_tab.COUNT
+              SAVE EXCEPTIONS
+               INSERT
+                 INTO t_inb_publish_sap_line_itm (carrier_forwarder_code,
+                                                  invoice_no,
+                                                  gl_acct_no,
+                                                  ion,
+                                                  currency,
+                                                  cost,
+                                                  is_published,
+                                                  creation_date,
+                                                  modification_date,
+                                                  last_modified_by,
+                                                  status,
+												  po_no, --<<WAVE2 Requirement >>----
+												  invoice_text,
+												  material_tax_code,
+												  inv_id
+												  )
+               VALUES (
+                         v_sap_records_lineitem_tab (idx).carrier_forwarder_code,
+                         v_sap_records_lineitem_tab (idx).invoice_no,
+                         v_sap_records_lineitem_tab (idx).gl_acct_no,
+                         v_sap_records_lineitem_tab (idx).ion,
+                         v_sap_records_lineitem_tab (idx).currency,
+                         v_sap_records_lineitem_tab (idx).cost,
+                         pkg_common_util.v_n_status,         -- Is Published ?
+                         SYSDATE,                              -- Created Date
+                         SYSDATE,                         -- Modification Date
+                         pkg_common_util.v_inb_modified_by, -- Modified By - default value FIA
+                         pkg_common_util.v_sap_publish_completed,
+						 v_sap_records_lineitem_tab (idx).po_no, --<<WAVE2 Requirement >>----
+						 v_sap_records_lineitem_tab (idx).invoice_no,
+						 v_sap_records_lineitem_tab (idx).material_tax_code,
+						 v_sap_records_lineitem_tab (idx).inv_id
+						 );
+
+            COMMIT;
+            v_no_of_rec_proces := 0;
+            DBMS_OUTPUT.PUT_LINE('In SAP After Insert');
+           OPEN sap_records_cost_check;
+           LOOP
+
+           FETCH sap_records_cost_check
+            BULK COLLECT INTO v_sap_records_cost_check_tab;
+
+           EXIT WHEN v_sap_records_cost_check_tab.COUNT = 0;
+
+            FORALL idx2 IN 1 .. v_sap_records_cost_check_tab.COUNT
+            INSERT INTO t_inb_publish_sap_line_itm (carrier_forwarder_code,
+                                                  invoice_no,
+                                                  gl_acct_no,
+                                                  ion,
+                                                  currency,
+                                                  cost,
+                                                  is_published,
+                                                  creation_date,
+                                                  modification_date,
+                                                  last_modified_by,
+                                                  status,
+												  po_no, --<<WAVE2 Requirement >>----
+												  invoice_text,
+												  material_tax_code,
+												  inv_id
+												  )
+                                                  SELECT carrier_forwarder_code,
+                                                  invoice_no,
+                                                  411195,
+                                                  ion,
+                                                  currency,
+                                                  v_sap_records_cost_check_tab(idx2).total_cost - v_sap_records_cost_check_tab(idx2).line_itm_cost cost,
+                                                  is_published,
+                                                  creation_date,
+                                                  modification_date,
+                                                  last_modified_by,
+                                                  status,
+												  po_no, --<<WAVE2 Requirement >>----
+												  invoice_text,
+												  material_tax_code,
+												  inv_id
+												  FROM t_inb_publish_sap_line_itm
+                                                  WHERE invoice_no=v_sap_records_cost_check_tab(idx2).invoice_no
+												  AND inv_id =v_sap_records_cost_check_tab(idx2).inv_id
+                                                  AND ROWNUM=1;
+            END LOOP;
+            COMMIT;
+
+            FOR i IN 1 .. v_sap_records_lineitem_tab.COUNT
+            LOOP
+               -- count no.of records successfully inserted into SAP Line Item table
+               v_no_of_rec_proces :=
+                  v_no_of_rec_proces + SQL%BULK_ROWCOUNT (i);
+            END LOOP;
+            DBMS_OUTPUT.PUT_LINE('v_no_of_rec_proces : '||v_no_of_rec_proces);
+         EXCEPTION
+            WHEN OTHERS
+            THEN
+            dbms_output.put_line('Error :'||dbms_utility.format_error_backtrace||sqlerrm);
+               /* Handles the exception of unique constraint or any other issues */
+               FOR ind IN 1 .. SQL%BULK_EXCEPTIONS.COUNT
+               LOOP
+                  v_idx := SQL%BULK_EXCEPTIONS (ind).ERROR_INDEX;
+                  v_errno := SQL%BULK_EXCEPTIONS (ind).ERROR_CODE;
+                  v_err_msg := SQLERRM (-v_errno);
+
+                    DBMS_OUTPUT.PUT_LINE('v_sap_publish_error : 2');
+                  -- UPDATE status in invoice header table to sap publishing error
+                  UPDATE t_inb_invoice
+                     SET status = pkg_common_util.v_sap_publish_error,
+					     failed_reason = pkg_common_util.v_sap_publish_failed_reason,
+						 error_message = pkg_common_util.v_sap_publish_failed_reason,
+						 error_status = pkg_common_util.v_y_status,--PRB0052468
+                         modification_date = SYSDATE,
+                         last_modified_by = v_last_modified_by
+                   WHERE  inv_id =  v_sap_records_lineitem_tab (v_idx).inv_id
+						AND
+     				   invoice_no =
+                                v_sap_records_lineitem_tab (v_idx).invoice_no
+                         AND carrier_id =
+                                v_sap_records_lineitem_tab (v_idx).carrier_id
+                         AND status = pkg_common_util.v_sap_publish_start
+                         AND active_status = pkg_common_util.v_y_status
+                         AND inv_version =
+                                pkg_common_util.v_inb_inv_version_def;
+
+                  -- UPDATE status in invoice line item table to sap publishing error
+                  UPDATE t_inb_inv_po_line_item
+                     SET status = pkg_common_util.v_sap_publish_error,
+                         modification_date = SYSDATE,
+                         last_modified_by = v_last_modified_by
+                   WHERE  inv_id =  v_sap_records_lineitem_tab (v_idx).inv_id
+						AND
+						invoice_no =
+                                v_sap_records_lineitem_tab (v_idx).invoice_no
+                         AND carrier_id =
+                                v_sap_records_lineitem_tab (v_idx).carrier_id
+                         AND status = pkg_common_util.v_sap_publish_start
+                         AND active_status = pkg_common_util.v_y_status
+                         AND inv_version =
+                                pkg_common_util.v_inb_inv_version_def;
+
+                  -- Deleting SAP header entry for which the loading of line item is failed
+                  DELETE t_inb_publish_sap_hdr
+                   WHERE
+                        inv_id =  v_sap_records_lineitem_tab (v_idx).inv_id
+						AND
+						invoice_no =
+                                v_sap_records_lineitem_tab (v_idx).invoice_no
+                         AND status = pkg_common_util.v_sap_publish_start
+                         AND carrier_forwarder_code =
+                                v_sap_records_lineitem_tab (v_idx).carrier_forwarder_code
+                         AND is_published = pkg_common_util.v_y_status;
+
+                  --log record into t_fia_error_log table for the failure records
+                  pkg_common_util.pr_error_log (
+                     p_event_id        => v_event_id,
+                     p_invoice_no      => v_sap_records_lineitem_tab (v_idx).invoice_no,
+                     p_carrier_id      => fn_get_common_description (
+                                            v_sap_records_lineitem_tab (v_idx).carrier_forwarder_code,
+                                            'CARRIER_ID'),
+                     p_error_type      => pkg_common_util.v_technical_error,
+                     p_error_process   => pkg_common_util.v_error_process_sap_load,
+                     p_log_level       => pkg_common_util.v_error_5,
+                     p_log_message     => v_err_msg,
+                     p_created_by      => v_interface_name);
+
+				--601 Notifications to SAP sending failed records at invoice header
+				IF INSTR(lv_config_error_codes,pkg_common_util.v_sap_publish_error)>0 THEN
+
+					pkg_load_inbound_invoices.sp_notification_rec_insertion
+					(
+						pi_invoice_no				=> v_sap_records_lineitem_tab (v_idx).invoice_no,
+						pi_carrier_id				=> v_sap_records_lineitem_tab (v_idx).carrier_id,
+						pi_notification_category	=> pkg_common_util.v_inb_publish_cat,
+						pi_notification_reason		=> pkg_common_util.v_inb_sap_processing_error,
+						pi_market_user_id			=> pkg_load_inbound_invoices.fn_get_carrier_assigned_roleid(v_sap_records_lineitem_tab (v_idx).carrier_id)
+					);
+				END IF;
+
+               END LOOP;
+
+               COMMIT;
+         END;
+
+         /* Updating status to error in invoice tables for which Line item insertion is failed */
+         OPEN sap_records_error;
+
+         FETCH sap_records_error
+            BULK COLLECT INTO sap_records_error_rec;
+
+         BEGIN
+            /* Deletion of SAP header records for which insertionof SAP line item is failed */
+            FORALL idx IN 1 .. sap_records_error_rec.COUNT
+               DELETE t_inb_publish_sap_hdr
+                WHERE  inv_id = sap_records_error_rec (idx).inv_id
+						AND
+           				invoice_no = sap_records_error_rec (idx).invoice_no
+                      AND status = pkg_common_util.v_sap_publish_start
+                      AND carrier_forwarder_code =
+                             sap_records_error_rec (idx).carrier_forwarder_code
+                      AND is_published = pkg_common_util.v_y_status;
+
+            COMMIT;
+            DBMS_OUTPUT.PUT_LINE('v_sap_publish_error : 3, COUNT : '||sap_records_error_rec.COUNT);
+            /* Udation of Invoice to SAP publish error for which insertionof SAP line item is failed */
+            FORALL idx IN 1 .. sap_records_error_rec.COUNT
+               UPDATE t_inb_invoice
+                  SET status = pkg_common_util.v_sap_publish_error,
+					  failed_reason = pkg_common_util.v_sap_publish_failed_reason,
+					  error_message = pkg_common_util.v_sap_publish_failed_reason,
+					  error_status = pkg_common_util.v_y_status,--PRB0052468
+                      modification_date = SYSDATE,
+                      last_modified_by = v_last_modified_by
+                WHERE
+				inv_id = sap_records_error_rec (idx).inv_id
+						AND
+				invoice_no = sap_records_error_rec (idx).invoice_no
+                      AND carrier_id = sap_records_error_rec (idx).carrier_id
+                      AND status = pkg_common_util.v_sap_publish_start
+                      AND active_status = pkg_common_util.v_y_status
+                      AND inv_version = pkg_common_util.v_inb_inv_version_def;
+
+            COMMIT;
+
+			--601 Notifications to SAP sending failed records at invoice header
+			--//6.10.1 Send notification to Carriers
+			IF INSTR(lv_config_error_codes,pkg_common_util.v_sap_publish_error)>0 THEN
+
+				FORALL i IN 1..sap_records_error_rec.COUNT SAVE EXCEPTIONS
+				INSERT INTO t_inb_notifications
+				(
+					msg_id,notification_category,invoice_no,carrier,
+					notification_reason,created_date,email_flag,market_user_grp_id
+				)
+				VALUES
+				(
+					SEQ_INB_NOTIFICATIONS.NEXTVAL,pkg_common_util.v_inb_publish_cat,sap_records_error_rec(i).invoice_no,
+					fn_get_common_description(sap_records_error_rec(i).carrier_id,'CARRIER'),
+					pkg_common_util.v_inb_sap_processing_error,sysdate,'N',pkg_load_inbound_invoices.fn_get_carrier_assigned_roleid(sap_records_error_rec(i).carrier_id)
+				);
+				COMMIT;
+			END IF;
+
+         END;
+
+         /* Udation of Invoice PO Line items to SAP publish error for which insertion of SAP line item is failed */
+         UPDATE t_inb_inv_po_line_item po_item
+            SET status = pkg_common_util.v_sap_publish_error,
+                modification_date = SYSDATE,
+                last_modified_by = v_last_modified_by
+          WHERE     EXISTS
+                       (SELECT *
+                          FROM T_INB_INVOICE inv
+                         WHERE     inv.inv_id = po_item.inv_id
+                               AND status =
+                                      pkg_common_util.v_sap_publish_error)
+                AND status = pkg_common_util.v_sap_publish_start;
+
+         COMMIT;
+
+         -- Update status of the records that are successfully inserted into SAP Line Item table
+
+         UPDATE t_inb_publish_sap_hdr
+            SET status = pkg_common_util.v_sap_publish_completed,
+                modification_date = SYSDATE,
+                last_modified_by = v_last_modified_by,
+				is_published = pkg_common_util.v_n_status
+          WHERE     status = pkg_common_util.v_sap_publish_start
+                AND is_published = pkg_common_util.v_y_status;
+
+         COMMIT;
+
+        --Start CR 128 Inserting (auto)- approved invoices in Notification table
+		BEGIN
+		FOR i in (select inv_id, invoice_no,
+				 (select c.carrier_name from t_carrier c where c.carrier_id=inv.carrier_id and c.active_status = 'Y') carrier_name,
+				  invoice_date,
+				  notes,
+				  abs((case when NVL(tax_level,'N') IN ('H','I') then net_amount_include_tax else invoiced_cost end)) as invoiced_cost,
+				  (select role_id from t_groups where role_code = (select c.carrier_code || '_approved' from t_carrier c where c.carrier_id  = inv.carrier_id and c.active_status = 'Y')
+				   and active_status = 'Y') as role_id,
+				  (select currency from t_currency cur where cur.currency_id = inv.currency_id and cur.active_status = 'Y') as currency,
+                  (select c.country_name||' ('||c.country_code||')' from t_country c where c.country_id = inv.final_dest_ctry_id and c.active_status = 'Y') as final_dest_cntry
+				  from T_INB_INVOICE inv
+				  where STATUS = pkg_common_util.v_sap_publish_start and INV_VERSION=1 and ACTIVE_STATUS='Y')
+					LOOP
+						INSERT INTO T_INB_NOTIFICATIONS(MSG_ID,NOTIFICATION_CATEGORY, INVOICE_NO, CARRIER, CREATED_DATE,SAP_SENT_DATE,INVOICE_DATE,
+									NOTIFICATION_REASON, EMAIL_FLAG, INVOICED_COST, MARKET_USER_GRP_ID,CURRENCY, INV_ID,FINAL_DEST_CTRY)
+								VALUES (SEQ_INB_NOTIFICATIONS.nextval,'Invoice Approved',i.invoice_no,i.carrier_name,sysdate,sysdate,i.invoice_date,
+										(   SELECT
+											SUBSTR(CASE WHEN NOTES IS NOT NULL THEN NOTES || ' | ' END
+											||
+											CASE WHEN VALIDATION_NOTES IS NOT NULL THEN VALIDATION_NOTES || ' | ' END
+											||
+											(SELECT LISTAGG(comments,',') WITHIN GROUP (order by creation_date) FROM t_inb_invoice_comments WHERE INV_ID = i.inv_id AND ACTION = 'APPROVE'), 1, 3900)
+											FROM T_INB_INVOICE WHERE INV_ID = i.inv_id
+										),
+										'N',i.invoiced_cost,i.role_id,i.currency, i.inv_id,i.final_dest_cntry);
+					END LOOP;
+		EXCEPTION WHEN OTHERS THEN
+			NULL;
+		END;
+		COMMIT;
+        --End CR 128 Inserting (auto)- approved invoices in Notification table
+
+        dbms_output.put_line('SAP INVOICE STATUS UPDATE :: Start');
+         -- Update status in Invoice Header table to SAP Publishing completed
+         FORALL idx IN 1 .. v_sap_records_lineitem_tab.COUNT
+         UPDATE t_inb_invoice
+            SET status = pkg_common_util.v_sap_publish_completed,
+                modification_date = SYSDATE,
+                last_modified_by = v_last_modified_by
+          WHERE     status = pkg_common_util.v_sap_publish_start
+                AND active_status = pkg_common_util.v_y_status
+                and inv_id=v_sap_records_lineitem_tab(idx).inv_id;
+
+         COMMIT;
+
+         -- Update status in Invoice PO Line Item table to SAP Publishing completed
+         FORALL idx IN 1 .. v_sap_records_lineitem_tab.COUNT
+         UPDATE t_inb_inv_po_line_item
+            SET status = pkg_common_util.v_sap_publish_completed,
+                modification_date = SYSDATE,
+                last_modified_by = v_last_modified_by
+          WHERE     status = pkg_common_util.v_sap_publish_start
+                AND active_status = pkg_common_util.v_y_status
+                and inv_id=v_sap_records_lineitem_tab(idx).inv_id;
+
+         COMMIT;
+      END LOOP;
+
+        dbms_output.put_line('SAP INVOICE STATUS UPDATE :: END');
+
+      -- Updating the event as completed
+      pkg_common_util.pr_event_log (
+         p_event_id           => v_event_id,
+         p_process_id         => v_process_id,
+         p_proc_name          => v_procedure_name,
+         p_no_of_rec_proce    => v_no_of_rec_proces,
+         p_status             => pkg_common_util.v_status_end,
+         p_process_name       => v_interface_name,
+         p_last_modified_by   => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         -- Updating the event status to error
+         pkg_common_util.pr_event_log (
+            p_event_id           => v_event_id,
+            p_process_id         => v_process_id,
+            p_proc_name          => v_procedure_name,
+            p_no_of_rec_proce    => v_no_of_rec_proces,
+            p_status             => pkg_common_util.v_status_error,
+            p_process_name       => v_interface_name,
+			p_error_message		 => SUBSTR(SQLERRM||'-'||DBMS_UTILITY.FORMAT_ERROR_BACKTRACE,1,500),
+            p_last_modified_by   => v_interface_name);
+   END pr_publish_sap_line_item;
+
+   PROCEDURE pr_publish_mro_line_item
+   IS
+
+
+     CURSOR miro_records_lineitem
+      IS
+	  SELECT *
+	  FROM
+	 (
+           SELECT /*+ ALL_ROWS */
+		         inv.inv_id,
+                 inv.carrier_id,
+                  (SELECT carrier_code
+                     FROM t_carrier tc
+                    WHERE tc.carrier_id = inv.carrier_id)
+                     AS carrier_forwarder_code,
+                  inv.invoice_no,
+				  inv.inv_version,
+				  DECODE(MAX(inb_inv.inv_credit_note_indicator),pkg_common_util.v_credit_note_indicator,-1,1)*SUM (NVL(inv.invoiced_cost,0)) cost,
+				  (SELECT currency
+                     FROM t_currency tc
+                    WHERE tc.currency_id = inv.currency_id)
+                     AS currency,
+				  inb_inv.master_bl_no mbl_no,
+                  po.container_no container_nbr,
+                  nvl((SELECT DISTINCT cost_type_code from t_inb_inv_bl_line_item where cost_type_id = inv.cost_type_id and inv_id=inv.inv_id
+					   UNION
+					   SELECT DISTINCT cost_type_code from t_inb_inv_cont_line_item where cost_type_id = inv.cost_type_id and inv_id=inv.inv_id and container_no = po.container_no
+					   UNION
+					   SELECT DISTINCT cost_type_code from t_inb_inv_so_line_item where cost_type_id = inv.cost_type_id and inv_id=inv.inv_id
+                      ),9999) cost_type_edi_code
+             FROM t_inb_inv_po_line_item inv,
+				  t_inb_inv_po po,
+				  t_inb_invoice inb_inv
+            WHERE     inv.inv_id = po.inv_id
+                  AND inv.invoice_no = po.invoice_no
+                  AND inv.po_no = po.po_no
+                  AND inv.carrier_id = po.carrier_id
+                  AND inv.active_status = pkg_common_util.v_y_status
+                  AND po.active_status = pkg_common_util.v_y_status
+                  AND inv.inv_version = pkg_common_util.v_inb_inv_version_def
+                  AND po.inv_version = pkg_common_util.v_inb_inv_version_def
+                  AND po.container_no = inv.container_no
+                  AND po.bl_no = inv.bl_no
+				  AND po.inv_id = inb_inv.inv_id
+				  AND inv.inv_po_id=po.inv_po_id
+				  AND inb_inv.receiver_ctry_id in (41,220)
+                  AND (INSTR('|'||LOWER(lv_cn_configurd_recvr)||'|'  , '|'||LOWER(inb_inv.receiver_name)||'|') > 0
+                  or INSTR('|'||LOWER(lv_tr_configurd_recvr)||'|'  , '|'||LOWER(inb_inv.receiver_name)||'|') > 0)
+                  AND nvl(final_dest_ctry_id,(SELECT DISTINCT final_dest_ctry_id FROM t_inb_inv_so WHERE inv_id=inb_inv.inv_id)) in (41,220) --RFC 242
+                  AND EXISTS
+                         (
+						   SELECT *
+                           FROM t_inb_publish_miro_hdr miro_hdr, t_carrier tc --CR98 Added inv id in invoice table
+                           WHERE     miro_hdr.invoice_no = inv.invoice_no
+                                 AND miro_hdr.carrier_forwarder_code =
+                                        tc.carrier_code
+                                 AND tc.carrier_id = inv.carrier_id
+                                 AND status = pkg_common_util.v_sap_publish_start
+								 AND miro_hdr.inv_id = inb_inv.inv_id
+						 )
+         GROUP BY inv.inv_id,
+		          inv.carrier_id,
+                  inv.invoice_no,
+				  inv.inv_version,
+                  inv.currency_id,
+				  inb_inv.master_bl_no ,
+                  po.container_no ,
+				  inv.cost_type_id
+		) WHERE cost<>0;
+
+
+      TYPE miro_records_lineitem_tab IS TABLE OF miro_records_lineitem%ROWTYPE;
+      v_miro_records_lineitem_tab   miro_records_lineitem_tab;
+
+      CURSOR miro_records_error
+      IS
+         SELECT invoice_no, carrier_forwarder_code, carrier_id,hdr.inv_id
+           FROM t_inb_publish_miro_hdr hdr, t_carrier tc
+          WHERE     NOT EXISTS
+                           (SELECT *
+                              FROM t_inb_publish_miro_line_itm line_item
+                             WHERE
+							        line_item.invoice_no = hdr.invoice_no
+                                   AND line_item.carrier_forwarder_code =
+                                          hdr.carrier_forwarder_code
+										  AND hdr.inv_id = line_item.inv_id)
+                AND is_published = pkg_common_util.v_y_status
+                AND hdr.carrier_forwarder_code = tc.carrier_code;
+
+
+      TYPE miro_records_error_tab IS TABLE OF miro_records_error%ROWTYPE;
+      miro_records_error_rec        miro_records_error_tab;
+
+
+   BEGIN
+      /* ------------------------------ Recording Event ------------------------------------- */
+
+      /*  Logging an event in the event log table */
+         DBMS_OUTPUT.PUT_LINE('In Miro');
+      v_procedure_name := 'pr_publish_mro_line_item';
+      v_no_of_rec_proces := 0;
+      v_event_id := sq_event_id.NEXTVAL;
+      v_last_modified_by := pkg_common_util.v_inb_modified_by;
+
+      pkg_common_util.pr_event_log (
+         p_event_id           => v_event_id,
+         p_process_id         => v_process_id,
+         p_proc_name          => v_procedure_name,
+         p_no_of_rec_proce    => v_no_of_rec_proces,
+         p_status             => pkg_common_util.v_status_start,
+         p_process_name       => v_interface_name,
+         p_last_modified_by   => v_interface_name);
+
+
+      /* Publishing Invoice PO Line item level data to SAP line item table */
+      OPEN miro_records_lineitem;
+
+      LOOP
+         FETCH miro_records_lineitem
+            BULK COLLECT INTO v_miro_records_lineitem_tab;
+
+         EXIT WHEN v_miro_records_lineitem_tab.COUNT = 0;
+
+         BEGIN
+
+
+             FOR idx IN 1 .. v_miro_records_lineitem_tab.COUNT
+            LOOP
+               -- count no.of records successfully inserted into SAP Line Item table
+               DBMS_OUTPUT.PUT_LINE('v_miro_records_lineitem_tab(idx).inv_id : '||v_miro_records_lineitem_tab(idx).inv_id);
+            DBMS_OUTPUT.PUT_LINE('v_miro_records_lineitem_tab(idx).carrier_forwarder_code : '||v_miro_records_lineitem_tab(idx).carrier_forwarder_code);
+            DBMS_OUTPUT.PUT_LINE('v_miro_records_lineitem_tab(idx).invoice_no : '||v_miro_records_lineitem_tab(idx).invoice_no);
+            DBMS_OUTPUT.PUT_LINE('v_miro_records_lineitem_tab(idx).inv_version : '||v_miro_records_lineitem_tab(idx).inv_version);
+            DBMS_OUTPUT.PUT_LINE('v_miro_records_lineitem_tab(idx).mbl_no : '||v_miro_records_lineitem_tab(idx).mbl_no);
+            DBMS_OUTPUT.PUT_LINE('v_miro_records_lineitem_tab(idx).container_nbr : '||v_miro_records_lineitem_tab(idx).container_nbr);
+            DBMS_OUTPUT.PUT_LINE('v_miro_records_lineitem_tab(idx).cost_type_edi_code : '||v_miro_records_lineitem_tab(idx).cost_type_edi_code);
+            DBMS_OUTPUT.PUT_LINE('v_miro_records_lineitem_tab(idx).currency : '||v_miro_records_lineitem_tab(idx).currency);
+            DBMS_OUTPUT.PUT_LINE('v_miro_records_lineitem_tab(idx).cost : '||v_miro_records_lineitem_tab(idx).cost);
+            DBMS_OUTPUT.PUT_LINE('pkg_common_util.v_sap_publish_completed : '||pkg_common_util.v_sap_publish_completed);
+            DBMS_OUTPUT.PUT_LINE('v_last_modified_by : '||v_last_modified_by);
+
+            END LOOP;
+            /* Inserting data to SAP line item table */
+            FORALL idx IN 1 .. v_miro_records_lineitem_tab.COUNT
+              SAVE EXCEPTIONS
+
+                 INSERT INTO t_inb_publish_miro_line_itm (inv_id,
+                                                        carrier_forwarder_code,
+                                                        invoice_no,
+                                                        inv_version,
+                                                        mbl_no,
+                                                        container_nbr,
+                                                        cost_type_edi_code,
+                                                        currency,
+                                                        cost,
+                                                        status,
+                                                        creation_date,
+                                                        modification_date,
+                                                        last_modified_by)
+                                                    VALUES
+                                                       (v_miro_records_lineitem_tab(idx).inv_id,
+                                                       v_miro_records_lineitem_tab(idx).carrier_forwarder_code,
+                                                       v_miro_records_lineitem_tab(idx).invoice_no,
+                                                       v_miro_records_lineitem_tab(idx).inv_version,
+                                                       v_miro_records_lineitem_tab(idx).mbl_no,
+                                                       v_miro_records_lineitem_tab(idx).container_nbr,
+                                                       v_miro_records_lineitem_tab(idx).cost_type_edi_code,
+                                                       v_miro_records_lineitem_tab(idx).currency, -- currency,
+                                                       v_miro_records_lineitem_tab(idx).cost,
+                                                       pkg_common_util.v_sap_publish_completed,
+                                                       SYSDATE,                        -- Creation Date
+                                                       SYSDATE,                    -- Modification Date
+                                                       v_last_modified_by);
+            COMMIT;
+            v_no_of_rec_proces := 0;
+            DBMS_OUTPUT.PUT_LINE('v_sap_publish_error : Mid');
+            FOR i IN 1 .. v_miro_records_lineitem_tab.COUNT
+            LOOP
+               -- count no.of records successfully inserted into SAP Line Item table
+               v_no_of_rec_proces :=
+                  v_no_of_rec_proces + SQL%BULK_ROWCOUNT (i);
+            END LOOP;
+            DBMS_OUTPUT.PUT_LINE('v_sap_publish_error : END');
+         EXCEPTION
+            WHEN OTHERS
+            THEN
+               /* Handles the exception of unique constraint or any other issues */
+               FOR ind IN 1 .. SQL%BULK_EXCEPTIONS.COUNT
+               LOOP
+                  v_idx := SQL%BULK_EXCEPTIONS (ind).ERROR_INDEX;
+                  v_errno := SQL%BULK_EXCEPTIONS (ind).ERROR_CODE;
+                  v_err_msg := SQLERRM (-v_errno);
+
+                    DBMS_OUTPUT.PUT_LINE('v_sap_publish_error : 4, '||SQLERRM);
+                  -- UPDATE status in invoice header table to sap publishing error
+                  UPDATE t_inb_invoice
+                     SET status = pkg_common_util.v_sap_publish_error,
+					     failed_reason = pkg_common_util.v_sap_publish_failed_reason,
+						 error_message = pkg_common_util.v_sap_publish_failed_reason,
+						 error_status = pkg_common_util.v_y_status,--PRB0052468
+                         modification_date = SYSDATE,
+                         last_modified_by = v_last_modified_by
+                   WHERE  inv_id =  v_miro_records_lineitem_tab (v_idx).inv_id
+						AND
+     				   invoice_no =
+                                v_miro_records_lineitem_tab (v_idx).invoice_no
+                         AND carrier_id =
+                                v_miro_records_lineitem_tab (v_idx).carrier_id
+                         AND status = pkg_common_util.v_sap_publish_start
+                         AND active_status = pkg_common_util.v_y_status
+                         AND inv_version =
+                                pkg_common_util.v_inb_inv_version_def;
+
+                  -- UPDATE status in invoice line item table to sap publishing error
+                  UPDATE t_inb_inv_po_line_item
+                     SET status = pkg_common_util.v_sap_publish_error,
+                         modification_date = SYSDATE,
+                         last_modified_by = v_last_modified_by
+                   WHERE  inv_id =  v_miro_records_lineitem_tab (v_idx).inv_id
+						AND
+						invoice_no =
+                                v_miro_records_lineitem_tab (v_idx).invoice_no
+                         AND carrier_id =
+                                v_miro_records_lineitem_tab (v_idx).carrier_id
+                         AND status = pkg_common_util.v_sap_publish_start
+                         AND active_status = pkg_common_util.v_y_status
+                         AND inv_version =
+                                pkg_common_util.v_inb_inv_version_def;
+
+                  -- Deleting SAP header entry for which the loading of line item is failed
+
+                  DELETE t_inb_publish_miro_hdr
+                   WHERE
+                        inv_id =  v_miro_records_lineitem_tab (v_idx).inv_id
+						AND invoice_no = v_miro_records_lineitem_tab (v_idx).invoice_no
+                         AND status = pkg_common_util.v_sap_publish_start
+                         AND carrier_forwarder_code = v_miro_records_lineitem_tab (v_idx).carrier_forwarder_code
+                         AND is_published = pkg_common_util.v_y_status;
+
+                  --log record into t_fia_error_log table for the failure records
+                  pkg_common_util.pr_error_log (
+                     p_event_id        => v_event_id,
+                     p_invoice_no      => v_miro_records_lineitem_tab (v_idx).invoice_no,
+                     p_carrier_id      => fn_get_common_description (
+                                            v_miro_records_lineitem_tab (v_idx).carrier_forwarder_code,
+                                            'CARRIER_ID'),
+                     p_error_type      => pkg_common_util.v_technical_error,
+                     p_error_process   => pkg_common_util.v_error_process_sap_load,
+                     p_log_level       => pkg_common_util.v_error_5,
+                     p_log_message     => v_err_msg,
+                     p_created_by      => v_interface_name);
+
+				--601 Notifications to SAP sending failed records at invoice header
+				IF INSTR(lv_config_error_codes,pkg_common_util.v_sap_publish_error)>0 THEN
+
+					pkg_load_inbound_invoices.sp_notification_rec_insertion
+					(
+						pi_invoice_no				=> v_miro_records_lineitem_tab (v_idx).invoice_no,
+						pi_carrier_id				=> v_miro_records_lineitem_tab (v_idx).carrier_id,
+						pi_notification_category	=> pkg_common_util.v_inb_publish_cat,
+						pi_notification_reason		=> pkg_common_util.v_inb_sap_processing_error,
+						pi_market_user_id			=> pkg_load_inbound_invoices.fn_get_carrier_assigned_roleid(v_miro_records_lineitem_tab (v_idx).carrier_id)
+					);
+				END IF;
+
+               END LOOP;
+
+               COMMIT;
+         END;
+
+         /* Updating status to error in invoice tables for which Line item insertion is failed */
+         OPEN miro_records_error;
+
+         FETCH miro_records_error
+            BULK COLLECT INTO miro_records_error_rec;
+
+         BEGIN
+            /* Deletion of SAP header records for which insertionof SAP line item is failed */
+            FORALL idx IN 1 .. miro_records_error_rec.COUNT
+               DELETE t_inb_publish_sap_hdr
+                WHERE  inv_id = miro_records_error_rec (idx).inv_id
+						AND
+           				invoice_no = miro_records_error_rec (idx).invoice_no
+                      AND status = pkg_common_util.v_sap_publish_start
+                      AND carrier_forwarder_code =
+                             miro_records_error_rec (idx).carrier_forwarder_code
+                      AND is_published = pkg_common_util.v_y_status;
+
+            COMMIT;
+            DBMS_OUTPUT.PUT_LINE('v_sap_publish_error : 5');
+            /* Udation of Invoice to SAP publish error for which insertionof SAP line item is failed */
+            FORALL idx IN 1 .. miro_records_error_rec.COUNT
+               UPDATE t_inb_invoice
+                  SET status = pkg_common_util.v_sap_publish_error,
+					  failed_reason = pkg_common_util.v_sap_publish_failed_reason,
+				      error_message = pkg_common_util.v_sap_publish_failed_reason,
+					  error_status = pkg_common_util.v_y_status,--PRB0052468
+                      modification_date = SYSDATE,
+                      last_modified_by = v_last_modified_by
+                WHERE
+				inv_id = miro_records_error_rec (idx).inv_id
+						AND
+				invoice_no = miro_records_error_rec (idx).invoice_no
+                      AND carrier_id = miro_records_error_rec (idx).carrier_id
+                      AND status = pkg_common_util.v_sap_publish_start
+                      AND active_status = pkg_common_util.v_y_status
+                      AND inv_version = pkg_common_util.v_inb_inv_version_def;
+
+            COMMIT;
+
+			--601 Notifications to SAP sending failed records at invoice header
+			--//6.10.1 Send notification to Carriers
+			IF INSTR(lv_config_error_codes,pkg_common_util.v_sap_publish_error)>0 THEN
+
+				FORALL i IN 1..miro_records_error_rec.COUNT SAVE EXCEPTIONS
+				INSERT INTO t_inb_notifications
+				(
+					msg_id,notification_category,invoice_no,carrier,
+					notification_reason,created_date,email_flag,market_user_grp_id
+				)
+				VALUES
+				(
+					SEQ_INB_NOTIFICATIONS.NEXTVAL,pkg_common_util.v_inb_publish_cat,miro_records_error_rec(i).invoice_no,
+					fn_get_common_description(miro_records_error_rec(i).carrier_id,'CARRIER'),
+					pkg_common_util.v_inb_sap_processing_error,sysdate,'N',pkg_load_inbound_invoices.fn_get_carrier_assigned_roleid(miro_records_error_rec(i).carrier_id)
+				);
+				COMMIT;
+			END IF;
+
+         END;
+
+         /* Udation of Invoice PO Line items to SAP publish error for which insertion of SAP line item is failed */
+         UPDATE t_inb_inv_po_line_item po_item
+            SET status = pkg_common_util.v_sap_publish_error,
+                modification_date = SYSDATE,
+                last_modified_by = v_last_modified_by
+          WHERE     EXISTS
+                       (SELECT *
+                          FROM T_INB_INVOICE inv
+                         WHERE     inv.inv_id = po_item.inv_id
+                               AND status =
+                                      pkg_common_util.v_sap_publish_error)
+                AND status = pkg_common_util.v_sap_publish_start;
+
+         COMMIT;
+
+         -- Update status of the records that are successfully inserted into SAP Line Item table
+
+         UPDATE t_inb_publish_miro_hdr
+            SET status = pkg_common_util.v_sap_publish_completed,
+                modification_date = SYSDATE,
+                last_modified_by = v_last_modified_by,
+				is_published = pkg_common_util.v_n_status
+          WHERE     status = pkg_common_util.v_sap_publish_start
+                AND is_published = pkg_common_util.v_y_status;
+
+         COMMIT;
+
+        --Start CR 128 Inserting (auto)- approved invoices in Notification table
+		BEGIN
+		FOR i in (select inv_id, invoice_no,
+				 (select c.carrier_name from t_carrier c where c.carrier_id=inv.carrier_id and c.active_status = 'Y') carrier_name,
+				  invoice_date,
+				  notes,
+				  abs((case when NVL(tax_level,'N') IN ('H','I') then net_amount_include_tax else invoiced_cost end)) as invoiced_cost,
+				  (select role_id from t_groups where role_code = (select c.carrier_code || '_approved' from t_carrier c where c.carrier_id  = inv.carrier_id and c.active_status = 'Y')
+				   and active_status = 'Y') as role_id,
+				  (select currency from t_currency cur where cur.currency_id = inv.currency_id and cur.active_status = 'Y') as currency,
+                  (select c.country_name||' ('||c.country_code||')' from t_country c where c.country_id = inv.final_dest_ctry_id and c.active_status = 'Y') as final_dest_cntry
+				  from T_INB_INVOICE inv
+				  where STATUS = pkg_common_util.v_sap_publish_start and INV_VERSION=1 and ACTIVE_STATUS='Y')
+					LOOP
+						INSERT INTO T_INB_NOTIFICATIONS(MSG_ID,NOTIFICATION_CATEGORY, INVOICE_NO, CARRIER, CREATED_DATE,SAP_SENT_DATE,INVOICE_DATE,
+									NOTIFICATION_REASON, EMAIL_FLAG, INVOICED_COST, MARKET_USER_GRP_ID,CURRENCY, INV_ID,FINAL_DEST_CTRY)
+								VALUES (SEQ_INB_NOTIFICATIONS.nextval,'Invoice Approved',i.invoice_no,i.carrier_name,sysdate,sysdate,i.invoice_date,
+										(   SELECT
+											SUBSTR(CASE WHEN NOTES IS NOT NULL THEN NOTES || ' | ' END
+											||
+											CASE WHEN VALIDATION_NOTES IS NOT NULL THEN VALIDATION_NOTES || ' | ' END
+											||
+											(SELECT LISTAGG(comments,',') WITHIN GROUP (order by creation_date) FROM t_inb_invoice_comments WHERE INV_ID = i.inv_id AND ACTION = 'APPROVE'), 1, 3900)
+											FROM T_INB_INVOICE WHERE INV_ID = i.inv_id
+										),
+										'N',i.invoiced_cost,i.role_id,i.currency, i.inv_id,i.final_dest_cntry);
+					END LOOP;
+		EXCEPTION WHEN OTHERS THEN
+			NULL;
+		END;
+		COMMIT;
+        --End CR 128 Inserting (auto)- approved invoices in Notification table
+
+
+         -- Update status in Invoice Header table to SAP Publishing completed
+         FORALL idx IN 1 .. v_miro_records_lineitem_tab.COUNT
+         UPDATE t_inb_invoice
+            SET status = pkg_common_util.v_sap_publish_completed,
+                modification_date = SYSDATE,
+                last_modified_by = v_last_modified_by
+          WHERE     status = pkg_common_util.v_sap_publish_start
+                AND active_status = pkg_common_util.v_y_status
+                and inv_id=v_miro_records_lineitem_tab(idx).inv_id;
+
+         COMMIT;
+
+         -- Update status in Invoice PO Line Item table to SAP Publishing completed
+         FORALL idx IN 1 .. v_miro_records_lineitem_tab.COUNT
+         UPDATE t_inb_inv_po_line_item
+            SET status = pkg_common_util.v_sap_publish_completed,
+                modification_date = SYSDATE,
+                last_modified_by = v_last_modified_by
+          WHERE     status = pkg_common_util.v_sap_publish_start
+                AND active_status = pkg_common_util.v_y_status
+                and inv_id=v_miro_records_lineitem_tab(idx).inv_id;
+
+         COMMIT;
+      END LOOP;
+
+
+      -- Updating the event as completed
+      pkg_common_util.pr_event_log (
+         p_event_id           => v_event_id,
+         p_process_id         => v_process_id,
+         p_proc_name          => v_procedure_name,
+         p_no_of_rec_proce    => v_no_of_rec_proces,
+         p_status             => pkg_common_util.v_status_end,
+         p_process_name       => v_interface_name,
+         p_last_modified_by   => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         -- Updating the event status to error
+         pkg_common_util.pr_event_log (
+            p_event_id           => v_event_id,
+            p_process_id         => v_process_id,
+            p_proc_name          => v_procedure_name,
+            p_no_of_rec_proce    => v_no_of_rec_proces,
+            p_status             => pkg_common_util.v_status_error,
+            p_process_name       => v_interface_name,
+			p_error_message		 => SUBSTR(SQLERRM||'-'||DBMS_UTILITY.FORMAT_ERROR_BACKTRACE,1,500),
+            p_last_modified_by   => v_interface_name);
+   END pr_publish_mro_line_item;
+
+   PROCEDURE pr_inv_inb_report_line_item
+   IS
+
+
+     CURSOR inv_records_lineitem
+      IS
+	  SELECT *
+	  FROM
+	 (
+           SELECT /*+ ALL_ROWS */
+		         inv.inv_id,
+                 inv.carrier_id,
+                  (SELECT carrier_code
+                     FROM t_carrier tc
+                    WHERE tc.carrier_id = inv.carrier_id)
+                     AS carrier_forwarder_code,
+                  inv.invoice_no,
+				  inv.inv_version,
+				  DECODE(MAX(inb_inv.inv_credit_note_indicator),pkg_common_util.v_credit_note_indicator,-1,1)*SUM (NVL(inv.invoiced_cost,0)) cost,
+				  (SELECT currency
+                     FROM t_currency tc
+                    WHERE tc.currency_id = inv.currency_id)
+                     AS currency,
+				  inb_inv.master_bl_no mbl_no,
+                  po.container_no container_nbr,
+                  nvl((SELECT DISTINCT cost_type_code from t_inb_inv_bl_line_item where cost_type_id = inv.cost_type_id and inv_id=inv.inv_id
+					   UNION
+					   SELECT DISTINCT cost_type_code from t_inb_inv_cont_line_item where cost_type_id = inv.cost_type_id and inv_id=inv.inv_id and container_no = po.container_no
+					   UNION
+					   SELECT DISTINCT cost_type_code from t_inb_inv_so_line_item where cost_type_id = inv.cost_type_id and inv_id=inv.inv_id
+                      ),9999) cost_type_edi_code,
+                      CASE WHEN inb_inv.is_material_country = pkg_common_util.v_y_status AND INSTR(po.po_no,'PO_RD_')=0 THEN po.po_no ELSE NULL END po_no,
+                      CASE WHEN inb_inv.is_material_country = pkg_common_util.v_y_status THEN NULL ELSE gl_acct_no END gl_acct_no,
+                  CASE WHEN inb_inv.is_material_country = pkg_common_util.v_y_status THEN NULL ELSE ion END ion,
+                CASE WHEN inb_inv.tax_level = 'I'  AND inb_inv.tax_id = pkg_common_util.v_special_tax_id  THEN lv_special_tax_code
+						 WHEN inb_inv.tax_level = 'I'  AND inb_inv.tax_id != pkg_common_util.v_special_tax_id THEN inv.material_tax_code END material_tax_code,
+                         (SELECT DISTINCT INV_BL_ID from t_inb_inv_bl_line_item where cost_type_id = inv.cost_type_id and inv_id=inv.inv_id) INV_BL_ID,
+                         (SELECT DISTINCT BL_NO from t_inb_inv_bl_line_item where cost_type_id = inv.cost_type_id and inv_id=inv.inv_id) BL_NO
+             FROM t_inb_inv_po_line_item inv,
+				  t_inb_inv_po po,
+				  t_inb_invoice inb_inv
+            WHERE     inv.inv_id = po.inv_id
+                  AND inv.invoice_no = po.invoice_no
+                  AND inv.po_no = po.po_no
+                  AND inv.carrier_id = po.carrier_id
+                  AND inv.active_status = pkg_common_util.v_y_status
+                  AND po.active_status = pkg_common_util.v_y_status
+                  AND inv.inv_version = pkg_common_util.v_inb_inv_version_def
+                  AND po.inv_version = pkg_common_util.v_inb_inv_version_def
+                  AND po.container_no = inv.container_no
+                  AND po.bl_no = inv.bl_no
+				  AND po.inv_id = inb_inv.inv_id
+				  AND inv.inv_po_id=po.inv_po_id
+				  AND inb_inv.receiver_ctry_id in (114)
+                  AND INSTR('|'||LOWER(lv_kr_configurd_recvr)||'|'  , '|'||LOWER(inb_inv.receiver_name)||'|') > 0
+                  AND nvl(final_dest_ctry_id,(SELECT DISTINCT final_dest_ctry_id FROM t_inb_inv_so WHERE inv_id=inb_inv.inv_id)) in (114)  --242
+                  AND EXISTS
+                         (
+						   SELECT *
+                           FROM t_inb_pub_man_post_hdr inv_hdr, t_carrier tc
+                           WHERE     inv_hdr.invoice_no = inv.invoice_no
+                                 AND inv_hdr.carrier_forwarder_code =
+                                        tc.carrier_code
+                                 AND tc.carrier_id = inv.carrier_id
+                                 AND status = pkg_common_util.v_sap_publish_start
+								 AND inv_hdr.inv_id = inb_inv.inv_id
+						 )
+         GROUP BY inv.inv_id,
+		          inv.carrier_id,
+                  inv.invoice_no,
+				  inv.inv_version,
+                  inv.currency_id,
+				  inb_inv.master_bl_no ,
+                  po.container_no ,
+				  inv.cost_type_id,
+                  CASE WHEN inb_inv.is_material_country = pkg_common_util.v_y_status AND INSTR(po.po_no,'PO_RD_')=0 THEN po.po_no ELSE NULL END,
+                      CASE WHEN inb_inv.is_material_country = pkg_common_util.v_y_status THEN NULL ELSE gl_acct_no END ,
+                  CASE WHEN inb_inv.is_material_country = pkg_common_util.v_y_status THEN NULL ELSE ion END,
+                CASE WHEN inb_inv.tax_level = 'I'  AND inb_inv.tax_id = pkg_common_util.v_special_tax_id  THEN lv_special_tax_code
+						 WHEN inb_inv.tax_level = 'I'  AND inb_inv.tax_id != pkg_common_util.v_special_tax_id THEN inv.material_tax_code END
+		) WHERE cost<>0;
+
+
+      TYPE inv_records_lineitem_tab IS TABLE OF inv_records_lineitem%ROWTYPE;
+      v_inv_records_lineitem_tab   inv_records_lineitem_tab;
+
+      CURSOR inv_records_error
+      IS
+         SELECT invoice_no, carrier_forwarder_code, carrier_id,hdr.inv_id
+           FROM t_inb_pub_man_post_hdr hdr, t_carrier tc
+          WHERE     NOT EXISTS
+                           (SELECT *
+                              FROM t_inb_pub_man_post_line line_item
+                             WHERE
+							        line_item.invoice_no = hdr.invoice_no
+                                   AND line_item.carrier_forwarder_code =
+                                          hdr.carrier_forwarder_code
+										  AND hdr.inv_id = line_item.inv_id)
+                AND is_published = pkg_common_util.v_y_status
+                AND hdr.carrier_forwarder_code = tc.carrier_code;
+
+
+      TYPE inv_records_error_tab IS TABLE OF inv_records_error%ROWTYPE;
+      inv_records_error_rec        inv_records_error_tab;
+
+
+   BEGIN
+      /* ------------------------------ Recording Event ------------------------------------- */
+
+      /*  Logging an event in the event log table */
+
+      v_procedure_name := 'pr_inv_report_line';
+      v_no_of_rec_proces := 0;
+      v_event_id := sq_event_id.NEXTVAL;
+      v_last_modified_by := pkg_common_util.v_inb_modified_by;
+
+      pkg_common_util.pr_event_log (
+         p_event_id           => v_event_id,
+         p_process_id         => v_process_id,
+         p_proc_name          => v_procedure_name,
+         p_no_of_rec_proce    => v_no_of_rec_proces,
+         p_status             => pkg_common_util.v_status_start,
+         p_process_name       => v_interface_name,
+         p_last_modified_by   => v_interface_name);
+
+
+      /* Publishing Invoice PO Line item level data to INV line item table */
+      OPEN inv_records_lineitem;
+
+      LOOP
+         FETCH inv_records_lineitem
+            BULK COLLECT INTO v_inv_records_lineitem_tab;
+
+         EXIT WHEN v_inv_records_lineitem_tab.COUNT = 0;
+
+         BEGIN
+
+             dbms_output.put_line('MANUAL POSTING LINE ITEMS COUNT :: '||v_inv_records_lineitem_tab.COUNT);
+
+            FOR idx IN 1 .. v_inv_records_lineitem_tab.COUNT
+            LOOP
+                dbms_output.put_line(v_inv_records_lineitem_tab(idx).inv_id||','||
+                                                       v_inv_records_lineitem_tab(idx).carrier_forwarder_code||','||
+                                                       v_inv_records_lineitem_tab(idx).invoice_no||','||
+                                                       v_inv_records_lineitem_tab(idx).inv_version||','||
+                                                       v_inv_records_lineitem_tab(idx).mbl_no||','||
+                                                       v_inv_records_lineitem_tab(idx).container_nbr||','||
+                                                       v_inv_records_lineitem_tab(idx).cost_type_edi_code||','||
+                                                       v_inv_records_lineitem_tab(idx).cost_type_edi_code||','||
+                                                       v_inv_records_lineitem_tab(idx).currency||','||
+                                                       v_inv_records_lineitem_tab(idx).cost||','||
+                                                       v_inv_records_lineitem_tab(idx).po_no||','||
+                                                       v_inv_records_lineitem_tab (idx).gl_acct_no||','||
+                                                        v_inv_records_lineitem_tab (idx).ion||','||
+                                                         v_inv_records_lineitem_tab (idx).invoice_no||','||
+                                                        v_inv_records_lineitem_tab (idx).material_tax_code||','||
+                                                        v_inv_records_lineitem_tab (idx).INV_BL_ID||','||
+                                                        v_inv_records_lineitem_tab (idx).BL_NO||','||
+                                                       pkg_common_util.v_inv_publish_completed||','||
+                                                       SYSDATE||','||
+                                                       SYSDATE||','||
+                                                       v_last_modified_by);
+
+            END LOOP;
+
+            /* Inserting data to INV line item table */
+            FORALL idx IN 1 .. v_inv_records_lineitem_tab.COUNT
+              SAVE EXCEPTIONS
+                 INSERT INTO t_inb_pub_man_post_line (inv_id,
+                                                        carrier_forwarder_code,
+                                                        invoice_no,
+                                                        inv_version,
+                                                        mbl_no,
+                                                        container_nbr,
+                                                        cost_type_edi_code,
+                                                        COST_TYPE_DESC,
+                                                        currency,
+                                                        cost,
+                                                        PO_NO,
+                                                        gl_acct_no,
+                                                        ion,
+                                                        invoice_text,
+                                                    material_tax_code,
+                                                    INV_BL_ID,
+                                                    BL_NO,
+                                                        status,
+                                                        creation_date,
+                                                        modification_date,
+                                                        last_modified_by)
+                                                    VALUES
+                                                       (v_inv_records_lineitem_tab(idx).inv_id,
+                                                       v_inv_records_lineitem_tab(idx).carrier_forwarder_code,
+                                                       v_inv_records_lineitem_tab(idx).invoice_no,
+                                                       v_inv_records_lineitem_tab(idx).inv_version,
+                                                       v_inv_records_lineitem_tab(idx).mbl_no,
+                                                       v_inv_records_lineitem_tab(idx).container_nbr,
+                                                       v_inv_records_lineitem_tab(idx).cost_type_edi_code,
+                                                       (SELECT distinct cost_type_desc FROM t_costcode_mapping where edi_cost_code=v_inv_records_lineitem_tab(idx).cost_type_edi_code),
+                                                       v_inv_records_lineitem_tab(idx).currency, -- currency,
+                                                       v_inv_records_lineitem_tab(idx).cost,
+                                                       v_inv_records_lineitem_tab(idx).po_no,
+                                                       v_inv_records_lineitem_tab (idx).gl_acct_no,
+                                                        v_inv_records_lineitem_tab (idx).ion,
+                                                         v_inv_records_lineitem_tab (idx).invoice_no,
+                                                        v_inv_records_lineitem_tab (idx).material_tax_code,
+                                                        v_inv_records_lineitem_tab (idx).INV_BL_ID,
+                                                        v_inv_records_lineitem_tab (idx).BL_NO,
+                                                       pkg_common_util.v_inv_publish_completed,
+                                                       SYSDATE,                        -- Creation Date
+                                                       SYSDATE,                    -- Modification Date
+                                                       v_last_modified_by);
+            COMMIT;
+            v_no_of_rec_proces := 0;
+
+            FOR i IN 1 .. v_inv_records_lineitem_tab.COUNT
+            LOOP
+               -- count no.of records successfully inserted into INV Line Item table
+               v_no_of_rec_proces :=
+                  v_no_of_rec_proces + SQL%BULK_ROWCOUNT (i);
+            END LOOP;
+         EXCEPTION
+            WHEN OTHERS
+            THEN
+               /* Handles the exception of unique constraint or any other issues */
+               FOR ind IN 1 .. SQL%BULK_EXCEPTIONS.COUNT
+               LOOP
+                  v_idx := SQL%BULK_EXCEPTIONS (ind).ERROR_INDEX;
+                  v_errno := SQL%BULK_EXCEPTIONS (ind).ERROR_CODE;
+                  v_err_msg := SQLERRM (-v_errno);
+
+                  -- UPDATE status in invoice header table to inv publishing error
+                  UPDATE t_inb_invoice
+                     SET status = pkg_common_util.v_inv_publish_error,
+					     failed_reason = pkg_common_util.v_inv_publish_failed_reason,
+						 error_message = pkg_common_util.v_inv_publish_failed_reason,
+						 error_status = pkg_common_util.v_y_status,--PRB0052468
+                         modification_date = SYSDATE,
+                         last_modified_by = v_last_modified_by
+                   WHERE  inv_id =  v_inv_records_lineitem_tab (v_idx).inv_id
+						AND
+     				   invoice_no =
+                                v_inv_records_lineitem_tab (v_idx).invoice_no
+                         AND carrier_id =
+                                v_inv_records_lineitem_tab (v_idx).carrier_id
+                         AND status = pkg_common_util.v_sap_publish_start
+                         AND active_status = pkg_common_util.v_y_status
+                         AND inv_version =
+                                pkg_common_util.v_inb_inv_version_def;
+
+                  -- UPDATE status in invoice line item table to inv publishing error
+                  UPDATE t_inb_inv_po_line_item
+                     SET status = pkg_common_util.v_inv_publish_error,
+                         modification_date = SYSDATE,
+                         last_modified_by = v_last_modified_by
+                   WHERE  inv_id =  v_inv_records_lineitem_tab (v_idx).inv_id
+						AND
+						invoice_no =
+                                v_inv_records_lineitem_tab (v_idx).invoice_no
+                         AND carrier_id =
+                                v_inv_records_lineitem_tab (v_idx).carrier_id
+                         AND status = pkg_common_util.v_sap_publish_start
+                         AND active_status = pkg_common_util.v_y_status
+                         AND inv_version =
+                                pkg_common_util.v_inb_inv_version_def;
+
+                  -- Deleting INV header entry for which the loading of line item is failed
+
+                  DELETE FROM t_inb_pub_man_post_hdr
+                   WHERE
+                        inv_id =  v_inv_records_lineitem_tab (v_idx).inv_id
+						AND invoice_no = v_inv_records_lineitem_tab (v_idx).invoice_no
+                         AND status = pkg_common_util.v_sap_publish_start
+                         AND carrier_forwarder_code = v_inv_records_lineitem_tab (v_idx).carrier_forwarder_code
+                         AND is_published = pkg_common_util.v_y_status;
+
+                  --log record into t_fia_error_log table for the failure records
+                  pkg_common_util.pr_error_log (
+                     p_event_id        => v_event_id,
+                     p_invoice_no      => v_inv_records_lineitem_tab (v_idx).invoice_no,
+                     p_carrier_id      => fn_get_common_description (
+                                            v_inv_records_lineitem_tab (v_idx).carrier_forwarder_code,
+                                            'CARRIER_ID'),
+                     p_error_type      => pkg_common_util.v_technical_error,
+                     p_error_process   => pkg_common_util.v_error_process_sap_load,
+                     p_log_level       => pkg_common_util.v_error_5,
+                     p_log_message     => v_err_msg,
+                     p_created_by      => v_interface_name);
+
+				--601 Notifications to INV sending failed records at invoice header
+				IF INSTR(lv_config_error_codes,pkg_common_util.v_inv_publish_error)>0 THEN
+
+					pkg_load_inbound_invoices.sp_notification_rec_insertion
+					(
+						pi_invoice_no				=> v_inv_records_lineitem_tab (v_idx).invoice_no,
+						pi_carrier_id				=> v_inv_records_lineitem_tab (v_idx).carrier_id,
+						pi_notification_category	=> pkg_common_util.v_inb_publish_cat,
+						pi_notification_reason		=> pkg_common_util.v_inb_sap_processing_error,
+						pi_market_user_id			=> pkg_load_inbound_invoices.fn_get_carrier_assigned_roleid(v_inv_records_lineitem_tab (v_idx).carrier_id)
+					);
+				END IF;
+
+               END LOOP;
+
+               COMMIT;
+         END;
+
+         /* Updating status to error in invoice tables for which Line item insertion is failed */
+         OPEN inv_records_error;
+
+         FETCH inv_records_error
+            BULK COLLECT INTO inv_records_error_rec;
+
+         BEGIN
+            /* Deletion of INV header records for which insertionof INV line item is failed */
+            FORALL idx IN 1 .. inv_records_error_rec.COUNT
+               DELETE t_inb_pub_man_post_hdr
+                WHERE  inv_id = inv_records_error_rec (idx).inv_id
+						AND
+           				invoice_no = inv_records_error_rec (idx).invoice_no
+                      AND status = pkg_common_util.v_sap_publish_start
+                      AND carrier_forwarder_code =
+                             inv_records_error_rec (idx).carrier_forwarder_code
+                      AND is_published = pkg_common_util.v_y_status;
+
+            COMMIT;
+
+            /* Udation of Invoice to INV publish error for which insertionof INV line item is failed */
+            FORALL idx IN 1 .. inv_records_error_rec.COUNT
+               UPDATE t_inb_invoice
+                  SET status = pkg_common_util.v_inv_publish_error,
+					  failed_reason = pkg_common_util.v_inv_publish_failed_reason,
+				      error_message = pkg_common_util.v_inv_publish_failed_reason,
+					  error_status = pkg_common_util.v_y_status,--PRB0052468
+                      modification_date = SYSDATE,
+                      last_modified_by = v_last_modified_by
+                WHERE
+				inv_id = inv_records_error_rec (idx).inv_id
+						AND
+				invoice_no = inv_records_error_rec (idx).invoice_no
+                      AND carrier_id = inv_records_error_rec (idx).carrier_id
+                      AND status = pkg_common_util.v_sap_publish_start
+                      AND active_status = pkg_common_util.v_y_status
+                      AND inv_version = pkg_common_util.v_inb_inv_version_def;
+
+            COMMIT;
+
+			--601 Notifications to INV sending failed records at invoice header
+			--//6.10.1 Send notification to Carriers
+			IF INSTR(lv_config_error_codes,pkg_common_util.v_inv_publish_error)>0 THEN
+
+				FORALL i IN 1..inv_records_error_rec.COUNT SAVE EXCEPTIONS
+				INSERT INTO t_inb_notifications
+				(
+					msg_id,notification_category,invoice_no,carrier,
+					notification_reason,created_date,email_flag,market_user_grp_id
+				)
+				VALUES
+				(
+					SEQ_INB_NOTIFICATIONS.NEXTVAL,pkg_common_util.v_inb_publish_cat,inv_records_error_rec(i).invoice_no,
+					fn_get_common_description(inv_records_error_rec(i).carrier_id,'CARRIER'),
+					pkg_common_util.v_inb_sap_processing_error,sysdate,'N',pkg_load_inbound_invoices.fn_get_carrier_assigned_roleid(inv_records_error_rec(i).carrier_id)
+				);
+				COMMIT;
+			END IF;
+
+         END;
+
+         /* Udation of Invoice PO Line items to INV publish error for which insertion of INV line item is failed */
+         UPDATE t_inb_inv_po_line_item po_item
+            SET status = pkg_common_util.v_inv_publish_error,
+                modification_date = SYSDATE,
+                last_modified_by = v_last_modified_by
+          WHERE     EXISTS
+                       (SELECT *
+                          FROM T_INB_INVOICE inv
+                         WHERE     inv.inv_id = po_item.inv_id
+                               AND status =
+                                      pkg_common_util.v_inv_publish_error)
+                AND status = pkg_common_util.v_sap_publish_start;
+
+         COMMIT;
+
+         -- Update status of the records that are successfully inserted into INV Line Item table
+
+         UPDATE t_inb_pub_man_post_hdr
+            SET status = pkg_common_util.v_inv_publish_completed,
+                modification_date = SYSDATE,
+                last_modified_by = v_last_modified_by,
+				is_published = pkg_common_util.v_n_status
+          WHERE     status = pkg_common_util.v_sap_publish_start
+                AND is_published = pkg_common_util.v_y_status;
+
+         COMMIT;
+
+        --Start CR 128 Inserting (auto)- approved invoices in Notification table
+		BEGIN
+		FOR i in (select inv_id, invoice_no,
+				 (select c.carrier_name from t_carrier c where c.carrier_id=inv.carrier_id and c.active_status = 'Y') carrier_name,
+				  invoice_date,
+				  notes,
+				  abs((case when NVL(tax_level,'N') IN ('H','I') then net_amount_include_tax else invoiced_cost end)) as invoiced_cost,
+				  (select role_id from t_groups where role_code = (select c.carrier_code || '_approved' from t_carrier c where c.carrier_id  = inv.carrier_id and c.active_status = 'Y')
+				   and active_status = 'Y') as role_id,
+				  (select currency from t_currency cur where cur.currency_id = inv.currency_id and cur.active_status = 'Y') as currency,
+                  (select c.country_name||' ('||c.country_code||')' from t_country c where c.country_id = inv.final_dest_ctry_id and c.active_status = 'Y') as final_dest_cntry
+				  from T_INB_INVOICE inv
+				  where STATUS = pkg_common_util.v_sap_publish_start and INV_VERSION=1 and ACTIVE_STATUS='Y')
+					LOOP
+						INSERT INTO T_INB_NOTIFICATIONS(MSG_ID,NOTIFICATION_CATEGORY, INVOICE_NO, CARRIER, CREATED_DATE,SAP_SENT_DATE,INVOICE_DATE,
+									NOTIFICATION_REASON, EMAIL_FLAG, INVOICED_COST, MARKET_USER_GRP_ID,CURRENCY, INV_ID,FINAL_DEST_CTRY)
+								VALUES (SEQ_INB_NOTIFICATIONS.nextval,'Invoice Approved',i.invoice_no,i.carrier_name,sysdate,sysdate,i.invoice_date,
+										(   SELECT
+											SUBSTR(CASE WHEN NOTES IS NOT NULL THEN NOTES || ' | ' END
+											||
+											CASE WHEN VALIDATION_NOTES IS NOT NULL THEN VALIDATION_NOTES || ' | ' END
+											||
+											(SELECT LISTAGG(comments,',') WITHIN GROUP (order by creation_date) FROM t_inb_invoice_comments WHERE INV_ID = i.inv_id AND ACTION = 'APPROVE'), 1, 3900)
+											FROM T_INB_INVOICE WHERE INV_ID = i.inv_id
+										),
+										'N',i.invoiced_cost,i.role_id,i.currency, i.inv_id,i.final_dest_cntry);
+					END LOOP;
+		EXCEPTION WHEN OTHERS THEN
+			NULL;
+		END;
+		COMMIT;
+        --End CR 128 Inserting (auto)- approved invoices in Notification table
+
+
+         -- Update status in Invoice Header table to INV Publishing completed
+         FORALL idx IN 1 .. v_inv_records_lineitem_tab.COUNT
+         UPDATE t_inb_invoice
+            SET status =  pkg_common_util.v_inv_publish_completed,
+                modification_date = SYSDATE,
+                last_modified_by = v_last_modified_by
+          WHERE   status = pkg_common_util.v_sap_publish_start AND
+                 active_status = pkg_common_util.v_y_status
+                and inv_id=v_inv_records_lineitem_tab(idx).inv_id;
+
+         COMMIT;
+
+         -- Update status in Invoice PO Line Item table to INV Publishing completed
+        FORALL idx IN 1 .. v_inv_records_lineitem_tab.COUNT
+         UPDATE t_inb_inv_po_line_item
+            SET status = pkg_common_util.v_inv_publish_completed,
+                modification_date = SYSDATE,
+                last_modified_by = v_last_modified_by
+          WHERE   status = pkg_common_util.v_sap_publish_start AND
+                 active_status = pkg_common_util.v_y_status
+                and inv_id=v_inv_records_lineitem_tab(idx).inv_id;
+
+         COMMIT;
+      END LOOP;
+
+
+      -- Updating the event as completed
+      pkg_common_util.pr_event_log (
+         p_event_id           => v_event_id,
+         p_process_id         => v_process_id,
+         p_proc_name          => v_procedure_name,
+         p_no_of_rec_proce    => v_no_of_rec_proces,
+         p_status             => pkg_common_util.v_status_end,
+         p_process_name       => v_interface_name,
+         p_last_modified_by   => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         -- Updating the event status to error
+         pkg_common_util.pr_event_log (
+            p_event_id           => v_event_id,
+            p_process_id         => v_process_id,
+            p_proc_name          => v_procedure_name,
+            p_no_of_rec_proce    => v_no_of_rec_proces,
+            p_status             => pkg_common_util.v_status_error,
+            p_process_name       => v_interface_name,
+			p_error_message		 => SUBSTR(SQLERRM||'-'||DBMS_UTILITY.FORMAT_ERROR_BACKTRACE,1,500),
+            p_last_modified_by   => v_interface_name);
+   END pr_inv_inb_report_line_item;
+   PROCEDURE pr_sap_publish_controller
+   IS
+   /*************************************************************************************************
+    NAME:       PR_SAP_PUBLISH_CONTROLLER
+    PURPOSE:    This procedure is used for submitting the job for loading Invoice level data to SAP
+
+    REVISIONS:
+    Ver        Date        Author           Description
+    ---------  ----------  ---------------  ------------------------------------
+    1.0        11/10/2015   Venkata Sudheer   Created this package Body
+   ***************************************************************************************************/
+   BEGIN
+      v_batch_procedure_name := 'PR_SAP_PUBLISH_CONTROLLER';
+      v_batch_event_id := sq_event_id.NEXTVAL;
+      v_process_id := sq_job_id.NEXTVAL;
+
+      -- Get status of Job
+      v_status_flag :=
+         pkg_common_util.fn_check_job (pkg_common_util.v_publish_sap_job_id);
+      -- Get enable flag of Job
+      v_enable_flag :=
+         pkg_common_util.fn_enable_flag (
+            pkg_common_util.v_publish_sap_job_id);
+
+      -- If enable_flag is Y and current_status is N , then load Invoices to Final tables
+		IF v_status_flag = pkg_common_util.v_n_status THEN
+			IF v_enable_flag = pkg_common_util.v_y_status THEN
+				IF fn_sap_publish_enable THEN
+					--This will mark the job status to Y before start
+					pkg_common_util.pr_update_start_t_job (pkg_common_util.v_publish_sap_job_id,pkg_common_util.v_y_status);
+
+					SELECT KEY_VALUE INTO lv_kr_configurd_recvr
+					FROM T_FIA_CONFIG
+					WHERE KEY_CATEGORY = 'BILL_TO' AND KEY_NAME = 'BILL_TO_KR';
+
+					SELECT KEY_VALUE INTO lv_za_configurd_recvr
+					FROM T_FIA_CONFIG
+					WHERE KEY_CATEGORY = 'BILL_TO' AND KEY_NAME = 'BILL_TO_ZA';
+
+                    SELECT KEY_VALUE INTO lv_cn_configurd_recvr
+					FROM T_FIA_CONFIG
+					WHERE KEY_CATEGORY = 'BILL_TO' AND KEY_NAME = 'BILL_TO_CN';
+
+                    SELECT KEY_VALUE INTO lv_tr_configurd_recvr
+					FROM T_FIA_CONFIG
+					WHERE KEY_CATEGORY = 'BILL_TO' AND KEY_NAME = 'BILL_TO_TR';
+
+
+					-- Get the approved invoices count from Invoice Table
+					SELECT COUNT (*)
+					INTO v_count
+					FROM t_inb_invoice inv
+					WHERE invoice_status IN (pkg_common_util.v_invoice_approved, pkg_common_util.v_auto_approved_status)
+					AND status = pkg_common_util.v_ilti_publish_completed;
+
+                    DBMS_OUTPUT.PUT_LINE('Approved Invoice Count : '||v_count);
+
+					-- If count is 0, no records exists to load from stg to main tables
+					IF v_count = 0 THEN
+					-- if no shipments available to process, log the event in t_fia_event_log table
+						pkg_common_util.pr_event_log (
+							p_event_id          => v_batch_event_id,
+							p_process_id        => v_process_id,
+							p_proc_name         => v_batch_procedure_name,
+							p_no_of_rec_proce   => 0,
+							p_status            => pkg_common_util.v_no_records_to_process,
+							p_process_name      => v_interface_name);
+					ELSE
+					-- log event into t_fia_event_log table with Started status
+						pkg_common_util.pr_event_log (
+							p_event_id           => v_batch_event_id,
+							p_process_id         => v_process_id,
+							p_proc_name          => v_batch_procedure_name,
+							p_no_of_rec_proce    => v_count,
+							p_status             => pkg_common_util.v_status_start,
+							p_process_name       => v_interface_name,
+							p_last_modified_by   => v_interface_name);
+
+						/*
+					   1. The header level data will be taken directly from the T_INB_INVOICE table
+					   2. Insert the header level data into T_INB_PUBLISH_SAP_HDR table
+					   */
+                      -- dbms_output.put_line('pr_publish_header');
+						pr_publish_header;
+
+					   /*
+					   1. The line item level data will be taken from the invoice PO T_INB_INV_PO, PO Line Item level T_INB_INV_PO_LINE_ITEM data
+						  grouped on Carrier_Id, Invoice_No, GL_Acct_NO, ION
+					   2. Insert the line item level data into T_INB_PUBLISH_SAP_LINE_ITM table
+					   */
+
+				  -- Aashish Barua removed country code 199 and lv_za_configurd_recvr condition because in RFC 277 South Africa is moved to S4-HANA flow
+				  SELECT COUNT (*)
+				  INTO v_miro_count
+				  FROM t_inb_invoice inv
+				  WHERE     invoice_status IN
+							  (pkg_common_util.v_invoice_approved,
+							   pkg_common_util.v_auto_approved_status)
+					   AND status = pkg_common_util.v_sap_publish_start
+					   AND inv.receiver_ctry_id in (41,220)
+					   AND  (INSTR('|'||lower(lv_cn_configurd_recvr)||'|'  , '|'||lower(inv.receiver_name)||'|') > 0
+                       or INSTR('|'||lower(lv_tr_configurd_recvr)||'|'  , '|'||lower(inv.receiver_name)||'|') > 0)
+					   AND nvl(final_dest_ctry_id,(select distinct final_dest_ctry_id from t_inb_inv_so where inv_id=inv.inv_id)) in (41,220); --RFC 242
+
+                    SELECT COUNT (*)
+				  INTO v_inv_inb_count
+				  FROM t_inb_invoice inv
+				  WHERE     invoice_status IN
+							  (pkg_common_util.v_invoice_approved,
+							   pkg_common_util.v_auto_approved_status)
+					   AND status = pkg_common_util.v_sap_publish_start
+					   AND inv.receiver_ctry_id in (114)
+					   AND INSTR('|'||lower(lv_kr_configurd_recvr)||'|'  , '|'||lower(inv.receiver_name)||'|') > 0
+                      AND nvl(final_dest_ctry_id,(select distinct final_dest_ctry_id from t_inb_inv_so where inv_id=inv.inv_id)) in (114); --RFC 242
+					--dbms_output.put_line('v_miro_count'||v_miro_count||',v_inv_inb_count'||v_inv_inb_count);
+
+				select count(*) into v_s4_hana_count from t_inb_invoice inv where invoice_status IN (pkg_common_util.v_invoice_approved, pkg_common_util.v_auto_approved_status) AND status = pkg_common_util.v_sap_publish_start
+                --AND inv.receiver_ctry_id in (select key_value from t_fia_config where key_category = pkg_common_util.v_inv_posting_sap_hana_ctgry and KEY_NAME = pkg_common_util.v_inv_posting_sap_hana_ctry_id_key)
+				AND nvl(final_dest_ctry_id,(select distinct final_dest_ctry_id from t_inb_inv_so where inv_id=inv.inv_id)) in (select key_value from t_fia_config where key_category = pkg_common_util.v_inv_posting_sap_hana_ctgry and KEY_NAME = pkg_common_util.v_inv_posting_sap_hana_ctry_id_key);
+
+				   IF v_miro_count > 0
+				  THEN
+					pr_publish_mro_line_item;
+				   END IF;
+
+					pr_publish_sap_line_item;
+
+					if v_s4_hana_count > 0 then
+						-- calling this procedure to push the data in s4-hana line item table.
+						pr_publish_sap_hana_line_itm;
+					end if;
+
+
+                     IF v_inv_inb_count > 0 then
+                   pr_inv_inb_report_line_item;
+                   end if;
+				   --Check if any errors are there in the error log table and send email notification for both success and failure
+				   pkg_common_util.pr_email_message (
+					  p_jobname          => pkg_common_util.v_mail_job_name_sap,
+					  p_error_process    => pkg_common_util.v_error_process_sap_load,
+					  p_process_id       => v_process_id,
+					  p_interface_name   => v_interface_name);
+
+				   --Check if any errors are there in the error log table and create clear ticket for failure
+				   pkg_common_util.pr_email_message_cl_tk (
+					  p_jobname          => pkg_common_util.v_mail_job_name_sap,
+					  p_error_process    => pkg_common_util.v_error_process_sap_load,
+					  p_process_id       => v_process_id,
+					  p_interface_name   => v_interface_name);
+
+				   -- log event into t_fia_event_log table with Completed status
+				   pkg_common_util.pr_event_log (
+					  p_event_id           => v_batch_event_id,
+					  p_process_id         => v_process_id,
+					  p_proc_name          => v_batch_procedure_name,
+					  p_no_of_rec_proce    => v_count,
+					  p_status             => pkg_common_util.v_status_end,
+					  p_process_name       => v_interface_name,
+					  p_last_modified_by   => v_interface_name);
+				END IF;
+
+
+				--This will mark the job status to N, once the loading is completed
+				pkg_common_util.pr_update_t_job (pkg_common_util.v_publish_sap_job_id, pkg_common_util.v_n_status);
+				-- begin: call sap outbound package
+				pkg_sap_publish_outbound.pr_sap_publish_controller_outb();
+				-- end: call sap outbound package
+				ELSE
+					pkg_common_util.pr_event_log (
+					   p_event_id           => v_batch_event_id,
+					   p_process_id         => v_process_id,
+					   p_proc_name          => v_batch_procedure_name,
+					   p_no_of_rec_proce    => 0,
+					   p_status             => 'SAP Publish Disabled',
+					   p_process_name       => v_interface_name,
+					   p_last_modified_by   => v_interface_name);
+				END IF;
+
+			ELSE
+            -- if job enable flag is N this will log in the t_fia_event_log table that the job is disabled
+            pkg_common_util.pr_event_log (
+               p_event_id           => v_batch_event_id,
+               p_process_id         => v_process_id,
+               p_proc_name          => v_batch_procedure_name,
+               p_no_of_rec_proce    => 0,
+               p_status             => pkg_common_util.v_status_job_disabled,
+               p_process_name       => v_interface_name,
+               p_last_modified_by   => v_interface_name);
+			END IF;
+		ELSE
+         -- if job enable flag is Y and status is Y, this will log in the event log that the job is already running
+         pkg_common_util.pr_event_log (
+            p_event_id           => v_batch_event_id,
+            p_process_id         => v_process_id,
+            p_proc_name          => v_batch_procedure_name,
+            p_no_of_rec_proce    => 0,
+            p_status             => pkg_common_util.v_status_running,
+            p_process_name       => v_interface_name,
+            p_last_modified_by   => v_interface_name);
+		END IF;
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         -- log record into t_fia_error_log table for the failure records
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_batch_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_error_process_sap_load,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+
+         -- update current status back to N, when there is an exception during the loading
+         pkg_common_util.pr_update_t_job (
+            pkg_common_util.v_publish_sap_job_id,
+            pkg_common_util.v_n_status);
+   END pr_sap_publish_controller;
+
+
+	FUNCTION fn_sap_publish_enable
+	RETURN BOOLEAN
+	IS
+	v_switch_config_flag	VARCHAR2(10) := 'N';
+	v_count_schedule		NUMBER;
+    lv_status               NUMBER;
+
+	BEGIN
+		lv_status := pkg_common_util.fn_get_fia_config_det(
+			pi_key_category		=> 'IB_SAP_PUBLISH',
+			pi_key_name			=> 'SAP_PUBLISH_ENABLE_FLAG',
+			po_config_rec		=> lr_fia_conf_rec
+			);
+		v_switch_config_flag := lr_fia_conf_rec.key_value;
+
+		SELECT COUNT(*)
+		INTO v_count_schedule
+		FROM T_INB_SAP_PUBLISH_SCHEDULE
+		WHERE SYSDATE BETWEEN START_TIMESTAMP AND END_TIMESTAMP
+		AND ACTIVE_STATUS = 'Y';
+
+		IF v_count_schedule = 0 AND v_switch_config_flag = 'Y' THEN
+			RETURN TRUE;
+		ELSE
+			RETURN FALSE;
+		END IF;
+	EXCEPTION WHEN OTHERS THEN
+		RETURN FALSE;
+	END fn_sap_publish_enable;
+
+
+	PROCEDURE pr_publish_sap_hana_line_itm IS
+    /******************************************************************************
+         NAME:       pr_publish_sap_hana_line_itm
+         PURPOSE:    This procedure is used for Loading the invoice line Items to S4-HANA
+
+         REVISIONS:
+         Ver        Date        Author           Description
+         ---------  ----------  ---------------  ------------------------------------
+         1.0        11/10/2015   Aashish Barua   Created this package Body
+      ******************************************************************************/
+
+	/*
+		This cursor holds the data which need to be inserted inside the S4-HANA line item table. This data is cost is grouped or split on the basis of PO numbers instead of GL account and ION.
+
+		For now South Africa is the only country.
+	*/
+    CURSOR s4_hana_line_item_data IS
+        SELECT * FROM
+         (
+                 SELECT
+                inv.carrier_id,
+                (SELECT carrier_code FROM t_carrier tc WHERE tc.carrier_id = inv.carrier_id) AS carrier_forwarder_code,
+                inv.invoice_no,
+                MAX(inv.gl_acct_no) gl_acct_no,
+                (SELECT currency FROM t_currency tc WHERE tc.currency_id = inv.currency_id) AS currency,
+                DECODE(MAX(inb_inv.inv_credit_note_indicator),pkg_common_util.v_credit_note_indicator,-1,1)*SUM (NVL(inv.invoiced_cost,0)) cost,
+                MAX(DECODE(tc.s4_postinglevel,pkg_common_util.g_s4_po_level,po.po_no,null)) po_no,
+                DECODE(NVL(tc.s4_postinglevel,pkg_common_util.g_s4_gl_level),pkg_common_util.g_s4_po_level,po.po_no,pkg_common_util.g_s4_gl_level,inv.gl_acct_no),
+                inb_inv.inv_id,
+				inb_inv.inv_version,
+                tct.cost_type_id cost_type_id_id,
+                MAX(NVL(tct.cost_type_desc,'')) cost_type_desc,
+                MAX(NVL((SELECT DISTINCT cost_type_code FROM t_inb_inv_bl_line_item WHERE cost_type_id = inv.cost_type_id AND inv_id=inv.inv_id
+					     UNION
+					     SELECT DISTINCT cost_type_code FROM t_inb_inv_cont_line_item WHERE cost_type_id = inv.cost_type_id AND inv_id=inv.inv_id AND container_no = po.container_no
+					     UNION
+					     SELECT DISTINCT cost_type_code FROM t_inb_inv_so_line_item WHERE cost_type_id = inv.cost_type_id AND inv_id=inv.inv_id
+                      ),9999) ) edi_cost_code
+             FROM
+                t_inb_inv_po_line_item inv,
+                t_inb_inv_po po,
+                t_inb_invoice inb_inv,
+                t_inb_costtype_s4_postinglevel tc,--,
+                t_costtype tct
+                --t_costcode_mapping tcm
+             WHERE
+                inv.inv_id = po.inv_id
+                AND inv.invoice_no = po.invoice_no
+                AND inv.po_no = po.po_no
+                AND inv.carrier_id = po.carrier_id
+                AND inv.active_status = pkg_common_util.v_y_status
+                AND po.active_status = pkg_common_util.v_y_status
+                AND inv.inv_version = pkg_common_util.v_inb_inv_version_def
+                AND po.inv_version = pkg_common_util.v_inb_inv_version_def
+                AND po.container_no = inv.container_no
+                AND po.bl_no = inv.bl_no
+                AND po.inv_id = inb_inv.inv_id
+                AND inv.inv_po_id=po.inv_po_id --- PRB0049577 Inorder to eliminate duplicate records
+                AND (inb_inv.receiver_ctry_id in (select key_value from t_fia_config where key_category = pkg_common_util.v_inv_posting_sap_hana_ctgry  and key_name = pkg_common_util.v_inv_posting_sap_hana_ctry_id_key) -- For now it is only South Africa.
+                OR INSTR('|'||lower(lv_za_configurd_recvr)||'|'  , '|'||lower(inb_inv.receiver_name)||'|') > 0
+                OR nvl(final_dest_ctry_id,(select distinct final_dest_ctry_id from t_inb_inv_so where inv_id=inb_inv.inv_id)) in (select key_value from t_fia_config where key_category = pkg_common_util.v_inv_posting_sap_hana_ctgry  and key_name = pkg_common_util.v_inv_posting_sap_hana_ctry_id_key)) --RFC 242
+                AND EXISTS(
+                           SELECT *
+                           FROM t_inb_publish_sap_hana_hdr s4_hdr, t_carrier tc
+                           WHERE s4_hdr.invoice_no = inv.invoice_no
+                                 AND s4_hdr.carrier_forwarder_code = tc.carrier_code
+                                 AND tc.carrier_id = inv.carrier_id
+                                 AND status = pkg_common_util.v_sap_publish_start
+                                 AND s4_hdr.inv_id = inb_inv.inv_id
+                        )
+                 AND inv.cost_type_id = tc.costtype_id(+)
+                 AND NVL(inb_inv.shiptype_id,1) = NVL(tc.shiptype_id(+),1)
+                 AND NVL(inb_inv.sail_type_id,1) = NVL(tc.sailtype_id(+),1)
+                 AND inv.cost_type_id = tct.cost_type_id
+                 --AND tc.cost_type_code = tcm.fip_cost_type_code
+             GROUP BY
+                inv.carrier_id,
+                inv.invoice_no,
+                inv.currency_id,
+                inb_inv.inv_id,
+                inb_inv.inv_version,
+                tct.cost_type_id,
+                DECODE(NVL(tc.s4_postinglevel,pkg_common_util.g_s4_gl_level),pkg_common_util.g_s4_po_level,po.po_no,pkg_common_util.g_s4_gl_level,inv.gl_acct_no)
+        ) WHERE cost<>0;
+
+    TYPE s4_hana_line_item_data_tab IS TABLE OF s4_hana_line_item_data%ROWTYPE;
+    v_s4_hana_line_item_data_tab   s4_hana_line_item_data_tab;
+
+	/*
+		This cursor contains data that exists in header table and not in line item table.
+	*/
+    CURSOR s4_hana_records_error IS
+         SELECT invoice_no, carrier_forwarder_code, carrier_id,hdr.inv_id FROM t_inb_publish_sap_hana_hdr hdr, t_carrier tc
+          WHERE NOT EXISTS (
+                            SELECT * FROM t_inb_publish_sap_hana_line_itm line_item
+                             WHERE line_item.invoice_no = hdr.invoice_no AND line_item.carrier_forwarder_code = hdr.carrier_forwarder_code
+                             AND hdr.inv_id = line_item.inv_id
+                            )
+          AND is_published = pkg_common_util.v_y_status
+          AND hdr.carrier_forwarder_code = tc.carrier_code;
+
+    TYPE s4_hana_records_error_tab IS TABLE OF s4_hana_records_error%ROWTYPE;
+    v_s4_hana_records_error_tab        s4_hana_records_error_tab;
+    l_line_item_id                     NUMBER;
+
+    BEGIN
+      /*  Logging an event in the event log table */
+      v_procedure_name := 's4_hana_line_item_data';
+      v_no_of_rec_proces := 0;
+      v_event_id := sq_event_id.NEXTVAL;
+      v_last_modified_by := pkg_common_util.v_inb_modified_by;
+      DBMS_OUTPUT.PUT_LINE('In S4-HANA Line Item');
+      pkg_common_util.pr_event_log (
+         p_event_id           => v_event_id,
+         p_process_id         => v_process_id,
+         p_proc_name          => v_procedure_name,
+         p_no_of_rec_proce    => v_no_of_rec_proces,
+         p_status             => pkg_common_util.v_status_start,
+         p_process_name       => v_interface_name,
+         p_last_modified_by   => v_interface_name);
+
+      OPEN s4_hana_line_item_data;
+
+      LOOP
+          FETCH s4_hana_line_item_data BULK COLLECT INTO v_s4_hana_line_item_data_tab;
+
+          IF (v_s4_hana_line_item_data_tab.COUNT = 0) THEN
+                DELETE FROM t_inb_publish_sap_hana_hdr hd WHERE  inv_id NOT IN (SELECT inv_id FROM t_inb_publish_sap_line_itm WHERE hd.inv_id=inv_id)
+                AND status = pkg_common_util.v_sap_publish_start;
+
+                EXIT WHEN v_s4_hana_line_item_data_tab.COUNT = 0;
+          END IF;
+
+          DBMS_OUTPUT.PUT_LINE('In S4-HANA Before Insert');
+          BEGIN
+            FORALL idx IN 1..v_s4_hana_line_item_data_tab.COUNT SAVE EXCEPTIONS
+
+				 -- Here we are inserting data in the t_inb_publish_sap_hana_line_itm table.
+				 INSERT INTO t_inb_publish_sap_hana_line_itm(
+                            CARRIER_FORWARDER_CODE,
+                            INVOICE_NO,
+                            GL_ACCT_NO,
+                            ION,
+                            CURRENCY,
+                            COST,
+                            IS_PUBLISHED,
+                            CREATION_DATE,
+                            MODIFICATION_DATE,
+                            LAST_MODIFIED_BY,
+                            STATUS,
+                            INB_OUTB_IDENTIFIER,
+                            MATERIAL_TAX_CODE,
+                            PO_NO,
+                            INVOICE_TEXT,
+                            INV_ID,
+							INV_VERSION,
+                            cost_type_desc,
+                            edi_cost_code,
+                            cost_type_id,
+                            line_item_id
+                        )
+                    VALUES
+                        (
+                            v_s4_hana_line_item_data_tab (idx).carrier_forwarder_code,
+                            v_s4_hana_line_item_data_tab (idx).invoice_no,
+                            v_s4_hana_line_item_data_tab (idx).gl_acct_no,
+                            null,
+
+                            v_s4_hana_line_item_data_tab (idx).currency,
+                            v_s4_hana_line_item_data_tab (idx).cost,
+                            pkg_common_util.v_n_status,
+                            SYSDATE, -- CREATION_DATE
+                            SYSDATE, -- MODIFICATION_DATE
+                            pkg_common_util.v_inb_modified_by,
+                            pkg_common_util.v_sap_hana_publish_completed,
+                            null,
+                            null,
+                            v_s4_hana_line_item_data_tab (idx).po_no,
+                            v_s4_hana_line_item_data_tab (idx).invoice_no,
+                            v_s4_hana_line_item_data_tab (idx).inv_id,
+							v_s4_hana_line_item_data_tab (idx).inv_version,
+                            v_s4_hana_line_item_data_tab (idx).cost_type_desc,
+                            v_s4_hana_line_item_data_tab (idx).edi_cost_code,
+                            v_s4_hana_line_item_data_tab (idx).cost_type_id_id,
+                            sap_hana_line_id_seq.NEXTVAL
+                        );
+
+                COMMIT;
+                v_no_of_rec_proces := 0;
+                DBMS_OUTPUT.PUT_LINE('In SAP After Insert');
+                FOR i IN v_s4_hana_line_item_data_tab.FIRST..v_s4_hana_line_item_data_tab.LAST LOOP
+                    IF v_s4_hana_line_item_data_tab(i).cost_type_id_id = pkg_common_util.g_rounding_costtype_id THEN
+                        l_line_item_id := NULL;
+
+                        SELECT MIN(line_item_id) INTO l_line_item_id
+                         FROM t_inb_publish_sap_hana_line_itm
+                        WHERE invoice_no =  v_s4_hana_line_item_data_tab (i).invoice_no
+                          AND po_no IS NOT NULL;
+
+                        UPDATE t_inb_publish_sap_hana_line_itm
+                           SET cost = cost + v_s4_hana_line_item_data_tab (i).cost
+                         WHERE line_item_id =   l_line_item_id;
+
+                        DELETE FROM t_inb_publish_sap_hana_line_itm
+                        WHERE invoice_no =  v_s4_hana_line_item_data_tab (i).invoice_no
+                          AND cost_type_id = v_s4_hana_line_item_data_tab(i).cost_type_id_id;
+                        COMMIT;
+                    END IF;
+                END LOOP;
+
+                FOR i IN 1 .. v_s4_hana_line_item_data_tab.COUNT
+                LOOP
+                   -- count no.of records successfully inserted into S4-HANA Line Item table
+                   v_no_of_rec_proces :=
+                      v_no_of_rec_proces + SQL%BULK_ROWCOUNT (i);
+                END LOOP;
+                DBMS_OUTPUT.PUT_LINE('v_no_of_rec_proces : '||v_no_of_rec_proces);
+
+                EXCEPTION WHEN OTHERS THEN
+                    dbms_output.put_line('Error :'||dbms_utility.format_error_backtrace||sqlerrm);
+                    FOR ind IN 1 .. SQL%BULK_EXCEPTIONS.COUNT
+                    LOOP
+                        v_idx := SQL%BULK_EXCEPTIONS (ind).ERROR_INDEX;
+                        v_errno := SQL%BULK_EXCEPTIONS (ind).ERROR_CODE;
+                        v_err_msg := SQLERRM (-v_errno);
+
+                        -- UPDATE status in invoice header table to sap publishing error
+                        UPDATE t_inb_invoice
+                            SET status = pkg_common_util.v_sap_publish_error,
+                            failed_reason = pkg_common_util.v_sap_publish_failed_reason,
+                            error_message = pkg_common_util.v_sap_publish_failed_reason,
+                            error_status = pkg_common_util.v_y_status,--PRB0052468
+                            modification_date = SYSDATE,
+                            last_modified_by = v_last_modified_by
+                        WHERE  inv_id =  v_s4_hana_line_item_data_tab (v_idx).inv_id AND
+                            invoice_no = v_s4_hana_line_item_data_tab (v_idx).invoice_no
+                            AND carrier_id = v_s4_hana_line_item_data_tab (v_idx).carrier_id
+                            AND status = pkg_common_util.v_sap_publish_start
+                            AND active_status = pkg_common_util.v_y_status
+                            AND inv_version = pkg_common_util.v_inb_inv_version_def;
+
+                        -- UPDATE status in invoice line item table to sap publishing error
+                        UPDATE t_inb_inv_po_line_item
+                             SET status = pkg_common_util.v_sap_publish_error,
+                             modification_date = SYSDATE,
+                             last_modified_by = v_last_modified_by
+                        WHERE inv_id =  v_s4_hana_line_item_data_tab (v_idx).inv_id
+                             AND invoice_no = v_s4_hana_line_item_data_tab (v_idx).invoice_no
+                             AND carrier_id = v_s4_hana_line_item_data_tab (v_idx).carrier_id
+                             AND status = pkg_common_util.v_sap_publish_start
+                             AND active_status = pkg_common_util.v_y_status
+                             AND inv_version = pkg_common_util.v_inb_inv_version_def;
+
+                        -- Deleting SAP header entry for which the loading of line item is failed
+                        DELETE t_inb_publish_sap_hana_hdr
+                        WHERE inv_id =  v_s4_hana_line_item_data_tab (v_idx).inv_id
+                            AND invoice_no = v_s4_hana_line_item_data_tab (v_idx).invoice_no
+                            AND status = pkg_common_util.v_sap_publish_start
+                            AND carrier_forwarder_code = v_s4_hana_line_item_data_tab (v_idx).carrier_forwarder_code
+                            AND is_published = pkg_common_util.v_y_status;
+
+                        --log record into t_fia_error_log table for the failure records
+                        pkg_common_util.pr_error_log (
+                             p_event_id        => v_event_id,
+                             p_invoice_no      => v_s4_hana_line_item_data_tab (v_idx).invoice_no,
+                             p_carrier_id      => fn_get_common_description (
+                                                    v_s4_hana_line_item_data_tab (v_idx).carrier_forwarder_code,
+                                                    'CARRIER_ID'),
+                             p_error_type      => pkg_common_util.v_technical_error,
+                             p_error_process   => pkg_common_util.v_error_process_sap_load,
+                             p_log_level       => pkg_common_util.v_error_5,
+                             p_log_message     => v_err_msg,
+                             p_created_by      => v_interface_name);
+
+                        --601 Notifications to SAP sending failed records at invoice header
+                        IF INSTR(lv_config_error_codes,pkg_common_util.v_sap_publish_error)>0 THEN
+
+                            pkg_load_inbound_invoices.sp_notification_rec_insertion
+                            (
+                                pi_invoice_no				=> v_s4_hana_line_item_data_tab (v_idx).invoice_no,
+                                pi_carrier_id				=> v_s4_hana_line_item_data_tab (v_idx).carrier_id,
+                                pi_notification_category	=> pkg_common_util.v_inb_publish_cat,
+                                pi_notification_reason		=> pkg_common_util.v_inb_sap_processing_error,
+                                pi_market_user_id			=> pkg_load_inbound_invoices.fn_get_carrier_assigned_roleid(v_s4_hana_line_item_data_tab (v_idx).carrier_id)
+                            );
+                        END IF;
+                    END LOOP;
+                    COMMIT;
+          END;
+
+          /* Updating status to error in invoice tables for which Line item insertion is failed */
+          OPEN s4_hana_records_error;
+          FETCH s4_hana_records_error BULK COLLECT INTO v_s4_hana_records_error_tab;
+          BEGIN
+            /* Deletion of SAP header records for which insertionof SAP line item is failed */
+            FORALL idx IN 1 .. v_s4_hana_records_error_tab.COUNT
+                DELETE t_inb_publish_sap_hana_hdr
+                WHERE  inv_id = v_s4_hana_records_error_tab (idx).inv_id
+                    AND invoice_no = v_s4_hana_records_error_tab (idx).invoice_no
+                    AND status = pkg_common_util.v_sap_publish_start
+                    AND carrier_forwarder_code = v_s4_hana_records_error_tab (idx).carrier_forwarder_code
+                    AND is_published = pkg_common_util.v_y_status;
+
+            COMMIT;
+
+            DBMS_OUTPUT.PUT_LINE('v_sap_publish_error : 3, COUNT : '||v_s4_hana_records_error_tab.COUNT);
+            /* Udation of Invoice to SAP publish error for which insertionof SAP line item is failed */
+            FORALL idx IN 1 .. v_s4_hana_records_error_tab.COUNT
+               UPDATE t_inb_invoice
+                  SET status = pkg_common_util.v_sap_publish_error,
+					  failed_reason = pkg_common_util.v_sap_publish_failed_reason,
+					  error_message = pkg_common_util.v_sap_publish_failed_reason,
+					  error_status = pkg_common_util.v_y_status,--PRB0052468
+                      modification_date = SYSDATE,
+                      last_modified_by = v_last_modified_by
+                WHERE inv_id = v_s4_hana_records_error_tab (idx).inv_id
+                      AND invoice_no = v_s4_hana_records_error_tab (idx).invoice_no
+                      AND carrier_id = v_s4_hana_records_error_tab (idx).carrier_id
+                      AND status = pkg_common_util.v_sap_publish_start
+                      AND active_status = pkg_common_util.v_y_status
+                      AND inv_version = pkg_common_util.v_inb_inv_version_def;
+
+            COMMIT;
+
+            --601 Notifications to SAP sending failed records at invoice header
+			--//6.10.1 Send notification to Carriers
+			IF INSTR(lv_config_error_codes,pkg_common_util.v_sap_publish_error)>0 THEN
+
+				FORALL i IN 1..v_s4_hana_records_error_tab.COUNT SAVE EXCEPTIONS
+				INSERT INTO t_inb_notifications
+				(
+					msg_id,notification_category,invoice_no,carrier,
+					notification_reason,created_date,email_flag,market_user_grp_id
+				)
+				VALUES
+				(
+					SEQ_INB_NOTIFICATIONS.NEXTVAL,pkg_common_util.v_inb_publish_cat,v_s4_hana_records_error_tab(i).invoice_no,
+					fn_get_common_description(v_s4_hana_records_error_tab(i).carrier_id,'CARRIER'),
+					pkg_common_util.v_inb_sap_processing_error,sysdate,'N',pkg_load_inbound_invoices.fn_get_carrier_assigned_roleid(v_s4_hana_records_error_tab(i).carrier_id)
+				);
+				COMMIT;
+			END IF;
+          END;
+
+		  /* Udation of Invoice PO Line items to SAP publish error for which insertion of SAP line item is failed */
+         UPDATE t_inb_inv_po_line_item po_item
+            SET status = pkg_common_util.v_sap_publish_error,
+                modification_date = SYSDATE,
+                last_modified_by = v_last_modified_by
+          WHERE     EXISTS
+                       (SELECT *
+                          FROM T_INB_INVOICE inv
+                         WHERE     inv.inv_id = po_item.inv_id
+                               AND status =
+                                      pkg_common_util.v_sap_publish_error)
+                AND status = pkg_common_util.v_sap_publish_start;
+
+         COMMIT;
+
+		 -- Update status of the records that are successfully inserted into SAP Line Item table
+
+         UPDATE t_inb_publish_sap_hana_hdr
+            SET status = pkg_common_util.v_sap_hana_publish_completed,
+                modification_date = SYSDATE,
+                last_modified_by = v_last_modified_by,
+				is_published = pkg_common_util.v_n_status
+          WHERE     status = pkg_common_util.v_sap_publish_start
+                AND is_published = pkg_common_util.v_y_status;
+
+         COMMIT;
+
+		 --Start CR 128 Inserting (auto)- approved invoices in Notification table
+		BEGIN
+		FOR i in (select inv_id, invoice_no,
+				 (select c.carrier_name from t_carrier c where c.carrier_id=inv.carrier_id and c.active_status = 'Y') carrier_name,
+				  invoice_date,
+				  notes,
+				  abs((case when NVL(tax_level,'N') IN ('H','I') then net_amount_include_tax else invoiced_cost end)) as invoiced_cost,
+				  (select role_id from t_groups where role_code = (select c.carrier_code || '_approved' from t_carrier c where c.carrier_id  = inv.carrier_id and c.active_status = 'Y')
+				   and active_status = 'Y') as role_id,
+				  (select currency from t_currency cur where cur.currency_id = inv.currency_id and cur.active_status = 'Y') as currency,
+                  (select c.country_name||' ('||c.country_code||')' from t_country c where c.country_id = inv.final_dest_ctry_id and c.active_status = 'Y') as final_dest_cntry
+				  from T_INB_INVOICE inv
+				  where STATUS = pkg_common_util.v_sap_publish_start and INV_VERSION=1 and ACTIVE_STATUS='Y')
+					LOOP
+						INSERT INTO T_INB_NOTIFICATIONS(MSG_ID,NOTIFICATION_CATEGORY, INVOICE_NO, CARRIER, CREATED_DATE,SAP_SENT_DATE,INVOICE_DATE,
+									NOTIFICATION_REASON, EMAIL_FLAG, INVOICED_COST, MARKET_USER_GRP_ID,CURRENCY, INV_ID,FINAL_DEST_CTRY)
+								VALUES (SEQ_INB_NOTIFICATIONS.nextval,'Invoice Approved',i.invoice_no,i.carrier_name,sysdate,sysdate,i.invoice_date,
+										(   SELECT
+											SUBSTR(CASE WHEN NOTES IS NOT NULL THEN NOTES || ' | ' END
+											||
+											CASE WHEN VALIDATION_NOTES IS NOT NULL THEN VALIDATION_NOTES || ' | ' END
+											||
+											(SELECT LISTAGG(comments,',') WITHIN GROUP (order by creation_date) FROM t_inb_invoice_comments WHERE INV_ID = i.inv_id AND ACTION = 'APPROVE'), 1, 3900)
+											FROM T_INB_INVOICE WHERE INV_ID = i.inv_id
+										),
+										'N',i.invoiced_cost,i.role_id,i.currency, i.inv_id,i.final_dest_cntry);
+					END LOOP;
+		EXCEPTION WHEN OTHERS THEN
+			NULL;
+		END;
+		COMMIT;
+
+		--End CR 128 Inserting (auto)- approved invoices in Notification table
+
+        dbms_output.put_line('SAP INVOICE STATUS UPDATE :: Start');
+         -- Update status in Invoice Header table to SAP Publishing completed
+         FORALL idx IN 1 .. v_s4_hana_line_item_data_tab.COUNT
+         UPDATE t_inb_invoice
+            SET status = pkg_common_util.v_sap_hana_publish_completed,
+                modification_date = SYSDATE,
+                last_modified_by = v_last_modified_by
+          WHERE     status = pkg_common_util.v_sap_publish_start
+                AND active_status = pkg_common_util.v_y_status
+                and inv_id=v_s4_hana_line_item_data_tab(idx).inv_id;
+
+         COMMIT;
+
+		 -- Update status in Invoice PO Line Item table to SAP Publishing completed
+         FORALL idx IN 1 .. v_s4_hana_line_item_data_tab.COUNT
+         UPDATE t_inb_inv_po_line_item
+            SET status = pkg_common_util.v_sap_hana_publish_completed,
+                modification_date = SYSDATE,
+                last_modified_by = v_last_modified_by
+          WHERE     status = pkg_common_util.v_sap_publish_start
+                AND active_status = pkg_common_util.v_y_status
+                and inv_id=v_s4_hana_line_item_data_tab(idx).inv_id;
+
+         COMMIT;
+      END LOOP;
+        dbms_output.put_line('SAP INVOICE STATUS UPDATE :: END');
+
+      -- Updating the event as completed
+      pkg_common_util.pr_event_log (
+         p_event_id           => v_event_id,
+         p_process_id         => v_process_id,
+         p_proc_name          => v_procedure_name,
+         p_no_of_rec_proce    => v_no_of_rec_proces,
+         p_status             => pkg_common_util.v_status_end,
+         p_process_name       => v_interface_name,
+         p_last_modified_by   => v_interface_name);
+       EXCEPTION
+          WHEN OTHERS
+          THEN
+             -- Updating the event status to error
+             pkg_common_util.pr_event_log (
+                p_event_id           => v_event_id,
+                p_process_id         => v_process_id,
+                p_proc_name          => v_procedure_name,
+                p_no_of_rec_proce    => v_no_of_rec_proces,
+                p_status             => pkg_common_util.v_status_error,
+                p_process_name       => v_interface_name,
+                p_error_message		 => SUBSTR(SQLERRM||'-'||DBMS_UTILITY.FORMAT_ERROR_BACKTRACE,1,500),
+                p_last_modified_by   => v_interface_name);
+    END pr_publish_sap_hana_line_itm;
+
+	FUNCTION FN_COMPANY_CODE(V_RECEIVER_CTRY_ID NUMBER, V_FINAL_DEST_CTRY_ID NUMBER) RETURN VARCHAR2
+    AS
+
+    /******************************************************************************
+         NAME:       FN_COMPANY_CODE
+         PURPOSE:    FIPINB-1402 - #290 - TRANS4RM: FIP||S4 interface establishment - further enhancements
+
+         REVISIONS:
+         Ver        Date         Author              Description
+         ---------  ----------  ---------------   ------------------------------------
+         1.0        29/05/2024   Ayan Mitra         New company code changes
+      ******************************************************************************/
+
+    v_company_code          VARCHAR2(20);
+    v_s4_count              NUMBER;
+    p_final_dest_cntry_id   VARCHAR2(300);
+
+    BEGIN
+
+        BEGIN
+
+                select key_value into p_final_dest_cntry_id
+                from t_fia_config
+                where key_category = pkg_common_util.v_inv_posting_sap_hana_ctgry
+                  and KEY_NAME = pkg_common_util.v_inv_posting_sap_hana_ctry_id_key;
+
+                SELECT INSTR(p_final_dest_cntry_id, V_FINAL_DEST_CTRY_ID) INTO v_s4_count FROM dual;
+
+                IF v_s4_count > 0 THEN
+
+                    BEGIN
+
+                        SELECT COMPANY_CODE_S4 INTO v_company_code
+                        FROM t_company_codes
+                        WHERE country_id=V_RECEIVER_CTRY_ID         --v_sap_records_header_tab (idx).receiver_ctry_id
+                          and active_status = pkg_common_util.v_y_status;
+
+                    EXCEPTION WHEN OTHERS THEN
+
+                        v_company_code := pkg_common_util.v_default_company_code;
+
+                    END;
+
+                ELSE
+
+                    BEGIN
+
+                        SELECT NVL(company_code, pkg_common_util.v_default_company_code) INTO v_company_code
+                        --SELECT NVL(company_code,'0610') INTO v_company_code
+                        FROM t_company_codes
+                        WHERE country_id=V_RECEIVER_CTRY_ID           --v_sap_records_header_tab (idx).receiver_ctry_id
+                          and active_status = pkg_common_util.v_y_status;
+
+                    EXCEPTION WHEN OTHERS THEN
+
+                        v_company_code := pkg_common_util.v_default_company_code;
+
+                    END;
+
+                END IF;
+
+        EXCEPTION WHEN OTHERS THEN
+
+            v_company_code := pkg_common_util.v_default_company_code;
+
+        END;
+
+                RETURN v_company_code;
+
+    END FN_COMPANY_CODE;
+
+END pkg_sap_publish;

@@ -1,0 +1,108 @@
+create or replace TRIGGER TR3_P_PUB_T_INB_RATE_REPORT AFTER INSERT OR DELETE OR UPDATE ON T_INB_RATE_REPORT
+FOR EACH ROW
+DECLARE
+	updating_key_fields EXCEPTION;
+    MSTR_flag           VARCHAR2(5);
+BEGIN
+    SELECT key_value INTO MSTR_flag FROM t_fia_config WHERE key_name='MSTR_READY_FOR_NEW_RATE_FORMAT';
+
+	IF DELETING THEN
+
+    IF (:OLD.START_DATE < pkg_common_util.v_start_date_new_ocean_tender)
+        OR (:OLD.START_DATE > pkg_common_util.v_start_date_new_ocean_tender and MSTR_flag='Yes')
+    THEN
+	INSERT INTO FIAEXT.P_PUB_T_INB_RATE_REPORT
+	(
+		RATES_KEY,
+        RATES_SUB_KEY,
+        CARRIER,
+        SHIP_MODE,
+        SHIPTYPE,
+        DEST_COUNTRY,
+        DEST_PORT,
+        COST_TYPE_DESC,
+        DEMURRAGE_DETENTION,
+        DEMURRAGE_DETENTION_STORAGE,
+        START_DATE,
+        END_DATE,
+        CREATED_BY,
+        LAST_MODIFIED_BY,
+        CREATION_DATE,
+        MODIFICATION_DATE,
+        UNIT_TYPE,
+        CONTAINER_TYPE,
+        RANGE_FROM,
+        RANGE_TO,
+        CURRENCY,
+        UNIT_RATE,
+        ACTIVE_STATUS,
+        SERVICE_LEVEL,
+        SERVICE_TYPE,
+        ORIGIN_COUNTRY,
+        ORIGIN_PORT,
+        FINAL_DEST_COUNTRY,
+        FINAL_DEST_PORT,
+        DEST_RAILRAMP_COUNTRY,
+        DEST_RAILRAMP_PORT,
+        FREE_DAYS,
+		ADB_SUBJECT ,
+        ADB_SEQUENCE,
+        ADB_SET_SEQUENCE,
+        ADB_TIMESTAMP,
+        ADB_OPCODE,
+        ADB_UPDATE_ALL,
+        ADB_REF_OBJECT,
+        ADB_L_DELIVERY_STATUS,
+		ADB_L_CMSEQUENCE,
+        ADB_TRACKINGID
+	)
+	VALUES (
+		    :OLD.RATES_KEY,
+            :OLD.RATES_SUB_KEY,
+            :OLD.CARRIER,
+            :OLD.SHIP_MODE,
+            :OLD.SHIPTYPE,
+            :OLD.DEST_COUNTRY,
+            :OLD.DEST_PORT,
+            :OLD.COST_TYPE_DESC,
+            :OLD.DEMURRAGE_DETENTION,
+            :OLD.DEMURRAGE_DETENTION_STORAGE,
+            :OLD.START_DATE,
+            :OLD.END_DATE,
+            :OLD.CREATED_BY,
+            :OLD.LAST_MODIFIED_BY,
+            :OLD.CREATION_DATE,
+            :OLD.MODIFICATION_DATE,
+            :OLD.UNIT_TYPE,
+            :OLD.CONTAINER_TYPE,
+            :OLD.RANGE_FROM,
+            :OLD.RANGE_TO,
+            :OLD.CURRENCY,
+            :OLD.UNIT_RATE,
+            :OLD.ACTIVE_STATUS,
+            :OLD.SERVICE_LEVEL,
+            :OLD.SERVICE_TYPE,
+            :OLD.ORIGIN_COUNTRY,
+            :OLD.ORIGIN_PORT,
+            :OLD.FINAL_DEST_COUNTRY,
+            :OLD.FINAL_DEST_PORT,
+            :OLD.DEST_RAILRAMP_COUNTRY,
+            :OLD.DEST_RAILRAMP_PORT,
+            :OLD.FREE_DAYS,
+            NULL,
+            P_PUB_T_INB_RATE_REPORT_SEQ.NEXTVAL,
+            0,
+            SYSTIMESTAMP,
+            3,
+            NULL,
+            NULL,
+            'N',
+            -1,
+            NULL
+		);
+	END IF;
+   END IF;
+	EXCEPTION
+		WHEN updating_key_fields THEN
+			raise_application_error(-20300, 'ActiveDB Error: cannot update key fields of source table.');
+END TR3_P_PUB_T_INB_RATE_REPORT;

@@ -1,0 +1,1 @@
+create or replace TYPE       "GT_INVOICE_LOADING"                                          as table of GO_INVOICE_LOADING;

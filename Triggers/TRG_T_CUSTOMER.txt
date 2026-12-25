@@ -1,0 +1,152 @@
+create or replace TRIGGER TRG_T_CUSTOMER
+   AFTER INSERT OR
+         DELETE OR
+         UPDATE OF CUSTOMER_NAME,
+                   ION,
+                   KEY_ACCOUNT,
+                   REGULAR_SURCHARGES,
+                   SPECIAL_SURCHARGES,
+                   CARRIER_ID,
+                   WAREHOUSE_ID,
+                   STATUS
+   ON T_CUSTOMER
+   FOR EACH ROW
+DECLARE
+   l_action        VARCHAR2 (1);
+   l_notes         VARCHAR2 (250);
+   l_audit_check   INTEGER;
+   PRAGMA AUTONOMOUS_TRANSACTION;
+BEGIN
+   SELECT COUNT (1)
+     INTO l_audit_check
+     FROM T_USER
+    WHERE USER_LOGIN = NVL(:NEW.LAST_MODIFIED_BY,:NEW.CREATED_BY);
+
+   IF l_audit_check <> 0
+   THEN
+      IF DELETING
+      THEN
+         l_action := 'D';
+         l_notes := 'Record is Deleted ';
+      ELSIF INSERTING
+      THEN
+         l_action := 'I';
+         l_notes := 'Record is Inserted ';
+      ELSIF UPDATING
+      THEN
+         l_action := 'U';
+         l_notes := 'Record is Updated';
+      END IF;
+
+      IF ( (l_action = 'D') OR (l_action = 'I'))
+      THEN
+         BEGIN
+
+		     IF l_action = 'I' THEN
+				insert into t_inb_notifications
+				(created_date, customer_no, email_flag, market_user_grp_id, msg_id, notification_category, notification_reason, customer_name)
+				values(sysdate,:new.customer_code,'N',7,seq_inb_notifications.NEXTVAL,'New Customer Added','New Customer Added',:new.customer_name);
+
+			END IF;
+            pr_inb_audit_data_insert (
+               p_customer_id   => CASE l_action
+                                    WHEN 'D' THEN :old.CUSTOMER_ID
+                                    ELSE :new.CUSTOMER_ID
+                                 END,
+               p_user          => CASE l_action
+                                    WHEN 'D' THEN :old.LAST_MODIFIED_BY
+                                    ELSE :new.LAST_MODIFIED_BY
+                                 END,
+               p_notes         => l_notes,
+               p_action        => l_action,
+               p_tbl_name      => 'T_CUSTOMER');
+			COMMIT;
+            RETURN;
+         END;
+      END IF;
+
+      IF l_action = 'U'
+      THEN
+         pr_inb_audit_data_insert (p_customer_id   => :NEW.CUSTOMER_ID,
+                                   p_old_val       => :OLD.CUSTOMER_NAME,
+                                   p_new_val       => :NEW.CUSTOMER_NAME,
+                                   p_column        => 'CUSTOMER_NAME',
+                                   p_user          => :new.LAST_MODIFIED_BY,
+                                   p_notes         => l_notes,
+                                   p_action        => l_action,
+                                   p_tbl_name      => 'T_CUSTOMER');
+
+
+
+         pr_inb_audit_data_insert (p_customer_id   => :NEW.CUSTOMER_ID,
+                                   p_old_val       => :OLD.ION,
+                                   p_new_val       => :NEW.ION,
+                                   p_column        => 'ION',
+                                   p_user          => :new.LAST_MODIFIED_BY,
+                                   p_notes         => l_notes,
+                                   p_action        => l_action,
+                                   p_tbl_name      => 'T_CUSTOMER');
+
+
+
+         pr_inb_audit_data_insert (p_customer_id   => :NEW.CUSTOMER_ID,
+                                   p_old_val       => :OLD.KEY_ACCOUNT,
+                                   p_new_val       => :NEW.KEY_ACCOUNT,
+                                   p_column        => 'KEY_ACCOUNT',
+                                   p_user          => :new.LAST_MODIFIED_BY,
+                                   p_notes         => l_notes,
+                                   p_action        => l_action,
+                                   p_tbl_name      => 'T_CUSTOMER');
+
+         pr_inb_audit_data_insert (p_customer_id   => :NEW.CUSTOMER_ID,
+                                   p_old_val       => :OLD.REGULAR_SURCHARGES,
+                                   p_new_val       => :NEW.REGULAR_SURCHARGES,
+                                   p_column        => 'REGULAR_SURCHARGES',
+                                   p_user          => :new.LAST_MODIFIED_BY,
+                                   p_notes         => l_notes,
+                                   p_action        => l_action,
+                                   p_tbl_name      => 'T_CUSTOMER');
+
+         pr_inb_audit_data_insert (p_customer_id   => :NEW.CUSTOMER_ID,
+                                   p_old_val       => :OLD.SPECIAL_SURCHARGES,
+                                   p_new_val       => :NEW.SPECIAL_SURCHARGES,
+                                   p_column        => 'SPECIAL_SURCHARGES',
+                                   p_user          => :new.LAST_MODIFIED_BY,
+                                   p_notes         => l_notes,
+                                   p_action        => l_action,
+                                   p_tbl_name      => 'T_CUSTOMER');
+
+         pr_inb_audit_data_insert (p_customer_id   => :NEW.CUSTOMER_ID,
+                                   p_old_val       => fn_get_common_description(:OLD.CARRIER_ID,'CARRIER'),
+                                   p_new_val       => fn_get_common_description(:NEW.CARRIER_ID,'CARRIER'),
+                                   p_column        => 'CARRIER_ID',
+                                   p_user          => :new.LAST_MODIFIED_BY,
+                                   p_notes         => l_notes,
+                                   p_action        => l_action,
+                                   p_tbl_name      => 'T_CUSTOMER');
+
+         pr_inb_audit_data_insert (p_customer_id   => :NEW.CUSTOMER_ID,
+                                   p_old_val       => fn_get_column_descriptions('T_WAREHOUSE','WAREHOUSE_ID',:OLD.WAREHOUSE_ID),
+                                   p_new_val       => fn_get_column_descriptions('T_WAREHOUSE','WAREHOUSE_ID',:NEW.WAREHOUSE_ID),
+                                   p_column        => 'WAREHOUSE_ID',
+                                   p_user          => :new.LAST_MODIFIED_BY,
+                                   p_notes         => l_notes,
+                                   p_action        => l_action,
+                                   p_tbl_name      => 'T_CUSTOMER');
+
+         pr_inb_audit_data_insert (p_customer_id   => :NEW.CUSTOMER_ID,
+                                   p_old_val       => :OLD.STATUS,
+                                   p_new_val       => :NEW.STATUS,
+                                   p_column        => 'STATUS',
+                                   p_user          => :new.LAST_MODIFIED_BY,
+                                   p_notes         => l_notes,
+                                   p_action        => l_action,
+                                   p_tbl_name      => 'T_CUSTOMER');
+		COMMIT;
+      END IF;
+   END IF;
+EXCEPTION
+   WHEN OTHERS
+   THEN
+      Raise_Application_Error (-20020, SUBSTR (SQLERRM, 1, 80));
+END;

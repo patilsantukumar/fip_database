@@ -1,0 +1,195 @@
+create or replace PACKAGE pkg_inb_inv_matching
+IS
+	gv_proc_name		VARCHAR2(40):='PKG_INB_INV_MATCHING';
+	gv_n_flag			VARCHAR2(2) :='N';
+	gv_y_flag			VARCHAR2(2) :='Y';
+	gv_t_flag			VARCHAR2(2) :='T';
+	gv_a_flag			VARCHAR2(2) :='A';
+	gv_m_flag			VARCHAR2(2) :='M';
+	gv_limit			NUMBER:=10000;
+    gv_origin_storage_check         NUMBER := 1;
+	gv_fss_notification_msg 		VARCHAR2(100):='FSS Notification Threshold';
+	gv_notification_approved 		VARCHAR2(100):='Auto Approval';
+	gv_notification_tolerance 		VARCHAR2(100):='Auto-approved as deviation is within tolerance limit ';
+	gv_notification_cost_type_diff 	VARCHAR2(100):='One or more fees are not eligible for auto approval';
+	--CR125
+	gv_notification_assign_manual   VARCHAR2(100):='Deviation in total cost';--'Assigned for manual approval due to deviation in total cost';
+	gv_notification_no_match		VARCHAR2(100):='Container not found, BL not found, cost type not found etc';
+	gv_max_invoice_override			VARCHAR2(100):='is configured for Override Approval but the invoice amount';
+	gv_override_costtypes_match		VARCHAR2(100):='is configured to override verification and approval process';
+	gv_rates_exists_cal_missed 		VARCHAR2(120):='Rate exists but calculation did not happen ';
+	gv_rates_missed					VARCHAR2(100):='Assigned for manual verification, as one or more charges could not be calculated';
+
+	--CR61.1 starts
+	--TYPE type_array_varchar IS VARRAY(400) OF VARCHAR2(20);
+	--CR98
+	TYPE type_array_record IS RECORD
+	(
+		lr_invoice_no			t_inb_invoice.invoice_no%TYPE,
+		lr_carrier_id			t_inb_invoice.carrier_id%TYPE,
+		lr_inv_id				t_inb_invoice.inv_id%TYPE
+	);
+	TYPE type_array_varchar IS TABLE OF type_array_record;
+
+	TYPE lt_link_inv_status_rec IS RECORD
+	(
+		lr_invoice_no			t_inb_invoice.invoice_no%TYPE,
+		lr_invoice_status		t_inb_invoice.invoice_status%TYPE,
+		lr_invoice_notes		t_inb_invoice.notes%TYPE,
+		lr_market_user_grp_id	t_inb_invoice.market_user_grp_id%TYPE,
+		lr_inv_id				t_inb_invoice.inv_id%TYPE
+	);
+
+	TYPE lntt_link_inv_status_rec IS TABLE OF lt_link_inv_status_rec;
+	v_link_inv_status_rec	lntt_link_inv_status_rec;
+	--CR61.1 ends
+
+	TYPE lt_inv_match_rec IS RECORD
+	(
+		lr_invoice_no		t_inb_invoice.invoice_no%TYPE,
+		lr_carrier_id		t_inb_invoice.carrier_id%TYPE,
+		lr_currency_id		t_inb_invoice.currency_id%TYPE,
+		lr_invoiced_cost	t_inb_invoice.invoiced_cost%TYPE,
+		lr_master_bl_no		t_inb_invoice.master_bl_no%TYPE,
+		lr_shiptype_id		t_inb_invoice.shiptype_id%TYPE,
+		lr_incoterm_id		t_inb_invoice.incoterm_id%TYPE,
+		lr_shipment_date	t_inb_invoice.shipment_date%TYPE,
+		lr_invoice_status	t_inb_invoice.invoice_status%TYPE,
+		lr_calculated_cost	t_inb_invoice.calculated_cost%TYPE,
+		lr_error_status		t_inb_invoice.error_status%TYPE,
+		lr_notification_msg	varchar2(1000),
+		lr_notification_category varchar2(1000),
+		lr_market_user_grp_id	number,
+		lr_inv_id				number,
+		lr_rowid				VARCHAR2(50),
+		lr_error_message 		VARCHAR2(1000),
+		lr_notes 				VARCHAR2(1000),
+		lr_validation_notes 	VARCHAR2(1000)
+	);
+
+    TYPE gfc_inv_match_rec IS REF CURSOR RETURN lt_inv_match_rec;
+	TYPE lntt_inv_match_rec IS TABLE OF lt_inv_match_rec;
+
+
+/*-----------------------------------------------------------------------------
+	NAME:       sp_inb_inv_matching_main
+	PURPOSE:    In this procedure we are doing invoice cost matching process.
+				During Cost Matching process we are using some of parameters
+				and there respective values
+				  eg: lv_torelance_status T (With in the Tolerance)
+				                          N (No Tolerance checking)
+										  Y (Out of Tolerance)
+                      lv_approval_status  A (Auto Approval for all cost types)
+                                          M (Some of Cost types are Manual Mode)
+	REVISIONS:
+	VER            DATE                   AUTHOR             DESCRIPTION
+------------------------------------------------------------------------------
+	1.0        10/DEC/2015               Naresh           Created this Package.
+-----------------------------------------------------------------------------*/
+PROCEDURE sp_inb_inv_matching_main
+(
+	pi_job_id							IN 	NUMBER
+);
+
+
+
+PROCEDURE pr_invoice_validation
+(
+	p_job_id							IN 	NUMBER
+);
+
+FUNCTION fn_get_edi_cost_code
+(
+	p_cost_type_id		IN	NUMBER,
+	p_shiptype_id		IN	NUMBER
+) RETURN VARCHAR2;
+
+
+/*-----------------------------------------------------------------------------
+	NAME:       fn_tolerance_check
+	PURPOSE:    In this function is used to check the tolerance of invoice cost
+				and calculated cost
+	REVISIONS:
+	VER            DATE                   AUTHOR             DESCRIPTION
+------------------------------------------------------------------------------
+	1.0        10/DEC/2015               Naresh           Created this Package.
+-----------------------------------------------------------------------------*/
+FUNCTION fn_tolerance_check
+(
+	pi_actual_inv_cost					IN	NUMBER,
+	pi_calculated_inv_cost				IN	NUMBER,
+	pi_shiptype_id						IN	NUMBER,
+	pi_carrier_id						IN	NUMBER,
+	pi_currency_id						IN	NUMBER,
+	po_tolerance_val					OUT VARCHAR2
+) RETURN NUMBER;
+
+/*-----------------------------------------------------------------------------
+	NAME:       fn_currency_symbol
+	PURPOSE:    This function is used to return currency symbol or description
+				based on parameter type
+				S--Symbol
+				D--Description
+	REVISIONS:
+	VER            DATE                   AUTHOR             DESCRIPTION
+------------------------------------------------------------------------------
+	1.0        10/DEC/2015               Naresh           Created this Package.
+-----------------------------------------------------------------------------*/
+FUNCTION fn_currency_symbol
+(
+	pi_currency_id				IN	NUMBER,
+	pi_type						IN	VARCHAR2 DEFAULT 'S'    --SYMBOL D--Description
+) RETURN VARCHAR2;
+
+/*-----------------------------------------------------------------------------
+	NAME:       fn_cost_types_matching_chk
+	PURPOSE:    This function is used to return 0 or 1 or 2
+				0 Means all cost types have auto approval status
+				1 Means some of cost types have manual approval status
+				2 Problem inside the function (Ultimately we are treated as manual approval
+	REVISIONS:
+	VER            DATE                   AUTHOR             DESCRIPTION
+------------------------------------------------------------------------------
+	1.0        10/DEC/2015               Naresh           Created this Package.
+-----------------------------------------------------------------------------*/
+FUNCTION fn_cost_types_matching_chk
+(
+		pi_shiptype_id					IN	t_inb_invoice.shiptype_id%TYPE,
+		pi_invoice_no					IN	t_inb_invoice.invoice_no%TYPE,
+		pi_carrier_id					IN	t_inb_invoice.carrier_id%TYPE,
+		pi_approval_costtype_check		IN  VARCHAR2 DEFAULT 'N',
+		pi_inv_id						IN  t_inb_invoice.inv_id%TYPE
+) RETURN NUMBER;
+
+/*-----------------------------------------------------------------------------
+	NAME:       fn_inb_pipelined
+	PURPOSE:    This function is used to return one row at a time. Improves the
+				Performance of Query.
+	REVISIONS:
+	VER            DATE                   AUTHOR             DESCRIPTION
+------------------------------------------------------------------------------
+	1.0        10/DEC/2015               Naresh           Created this Package.
+-----------------------------------------------------------------------------*/
+FUNCTION fn_inb_pipelined
+(
+	pr_invoice_det					IN	pkg_inb_inv_matching.gfc_inv_match_rec
+) RETURN gntt_inv_match_rec PIPELINED;
+
+FUNCTION fn_get_override_approval
+(
+	pi_inv_id						IN NUMBER,
+	pi_invoiced_cost				IN NUMBER,
+	pi_currency_id					IN NUMBER,
+	pi_carrier_id					IN NUMBER,
+	pi_shiptype_id					IN NUMBER,
+	pi_invoice_no					IN VARCHAR2,
+	po_notes_message				OUT VARCHAR2
+) RETURN NUMBER;
+
+--RFC 80
+FUNCTION fn_autoapproval_exp
+(
+    pi_inv_id						t_inb_invoice.inv_id%TYPE
+)RETURN NUMBER;
+
+END pkg_inb_inv_matching;

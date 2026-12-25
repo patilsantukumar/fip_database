@@ -1,0 +1,39 @@
+create or replace PACKAGE pkg_inb_report_posting
+IS
+	gv_job_id				NUMBER:=31;--This value should populate from common utility
+	gv_process_id			NUMBER;
+	gv_interface_name		VARCHAR2(30):='PKG_INB_REPORT_POSTING';
+
+PROCEDURE sp_inb_report_post_controller;
+
+PROCEDURE sp_inb_report_micro_strategy
+(
+	pi_start_date_time				DATE DEFAULT NULL,
+	pi_end_date_time				DATE DEFAULT NULL,
+	pi_inv_id						NUMBER DEFAULT NULL,
+	pi_invoked_by					VARCHAR2
+);
+
+--RFC 47
+PROCEDURE sp_inb_rate_report_mstr
+(
+	pi_start_date_time				DATE DEFAULT NULL,
+	pi_end_date_time				DATE DEFAULT NULL,
+	pi_invoked_by					VARCHAR2
+);
+
+--RFC 178
+FUNCTION fn_get_chargeable_days
+(
+	p_cost_type_id       INTEGER,
+	p_ship_mode_id		 INTEGER,
+	p_shiptype_id        INTEGER,
+	p_inv_id             INTEGER,
+	p_inv_cont_no		 VARCHAR2,
+	p_inv_bl_no			 VARCHAR2,
+	p_inv_so_no		 	 VARCHAR2,
+	p_shipment_date		 DATE
+)
+RETURN VARCHAR2;
+
+END pkg_inb_report_posting;

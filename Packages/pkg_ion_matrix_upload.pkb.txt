@@ -1,0 +1,182 @@
+create or replace PACKAGE BODY PKG_ION_MATRIX_UPLOAD
+IS 
+
+PROCEDURE SP_UPLOAD_MAIN
+
+IS
+lr_count				NUMBER;
+lr_err_count			NUMBER;
+lv_error_message		VARCHAR2(1000);
+BEGIN 
+    dbms_output.put_line('PKG_ION_MATRIX_UPLOAD.SP_UPLOAD_MAIN Enter');
+
+    SP_UPLOAD_VALIDATIONS;
+
+	FOR i IN (SELECT * FROM t_temp_ion_matrix_upload order by row_num)
+	LOOP
+	BEGIN
+	lv_error_message:=NULL;
+	lr_count:=NULL;
+    BEGIN
+		EXECUTE IMMEDIATE 'SELECT NVL(COUNT(distinct ion_matrix_id),0) FROM t_ion_matrix s WHERE s.warehouse_code=:1 AND NVL(s.customer_nbr,-1)=:2 AND NVL(s.rule_id,-1)=:3 AND ion=:4 AND NVL(sales_office,-1)=:5 AND NVL(sales_org,-1)=:6 AND active_status =''Y'''
+							  INTO lr_count USING TRIM(i.warehouse_code),NVL(TRIM(i.customer_nbr),-1), NVL(TRIM(i.rule_id),-1), TRIM(i.ion),NVL(TRIM(i.sales_office),-1),NVL(TRIM(i.sales_org),-1);
+            dbms_output.put_line('lr_count:'||lr_count);
+				EXCEPTION
+					WHEN OTHERS THEN
+					 NULL;		
+    END;
+dbms_output.put_line('lr_count:'||lr_count);
+	IF lr_count<>0 THEN
+
+		lv_error_message:='ION already exists in database with same combination at rownum: '||i.row_num;
+        dbms_output.put_line('lv_error_message:'||lv_error_message);
+		UPDATE  t_temp_ion_matrix_upload temp SET error_message = error_message ||' | '||lv_error_message WHERE temp.row_num = i.row_num;
+		COMMIT;
+	END IF;
+    dbms_output.put_line('begin end:');
+    END;
+
+	END LOOP;
+BEGIN
+    BEGIN
+	EXECUTE IMMEDIATE 'SELECT NVL(COUNT(distinct error_message),0) FROM t_temp_ion_matrix_upload s WHERE s.error_message IS NOT NULL'
+							  INTO lr_err_count;
+        dbms_output.put_line('lr_err_count::'||lr_err_count);
+    EXCEPTION
+		WHEN OTHERS THEN
+                dbms_output.put_line('exception::'||sqlerrm);
+                 NULL;
+    END;
+
+	IF lr_err_count=0 THEN
+        dbms_output.put_line('insertion start::');
+		FOR ion_matrix IN (SELECT * FROM t_temp_ion_matrix_upload order by row_num)
+		LOOP
+		BEGIN
+        lv_error_message:=NULL;
+			INSERT INTO t_ion_matrix(ion_matrix_id,warehouse_code, warehouse_id, dest_country_code, dest_country_id, customer_nbr, ion, rule_id, sales_office, sales_org, description_text, misc1_ship_to_name, misc2_channel, active_status, creation_date, last_modified_by, modification_date)
+			VALUES ((SELECT MAX(ION_MATRIX_ID)+1 FROM T_ION_MATRIX),TRIM(ion_matrix.warehouse_code),(SELECT WAREHOUSE_ID FROM T_WAREHOUSE WHERE WAREHOUSE_CODE=TRIM(ion_matrix.warehouse_code)),TRIM(ion_matrix.dest_country_code),(SELECT COUNTRY_ID FROM T_COUNTRY WHERE COUNTRY_CODE=TRIM(ion_matrix.dest_country_code) AND ROWNUM=1),TRIM(ion_matrix.customer_nbr),TRIM(ion_matrix.ion),TRIM(ion_matrix.rule_id),TRIM(ion_matrix.sales_office),TRIM(ion_matrix.sales_org),TRIM(ion_matrix.description_text),TRIM(ion_matrix.misc1_ship_to_name),TRIM(ion_matrix.misc2_channel),'Y',SYSDATE,ion_matrix.last_modified_by,NULL);
+			COMMIT;
+
+            EXCEPTION
+                WHEN OTHERS THEN                
+                lv_error_message:=SUBSTR(SQLERRM,1,200)||' at rowNum: '||ion_matrix.row_num;
+                UPDATE  t_temp_ion_matrix_upload temp SET error_message = error_message ||' | '||'Error: '||lv_error_message WHERE temp.row_num = ion_matrix.row_num;
+                COMMIT;
+
+
+		END;
+		END LOOP;
+        dbms_output.put_line('insertion end::');
+	END IF;
+
+END;
+dbms_output.put_line('PKG_ION_MATRIX_UPLOAD.SP_UPLOAD_MAIN End');
+END SP_UPLOAD_MAIN;
+
+PROCEDURE SP_UPLOAD_VALIDATIONS
+IS
+lr_count				NUMBER;
+lv_error_message		VARCHAR2(1000);
+BEGIN 
+    FOR i IN (SELECT * FROM t_temp_ion_matrix_upload order by row_num)
+        LOOP
+        BEGIN
+            lv_error_message:=NULL;
+            lr_count:=NULL;
+            BEGIN        
+
+                --Check if warehouse code is valid
+                IF i.warehouse_code IS NOT NULL THEN
+                    BEGIN
+                        EXECUTE IMMEDIATE 'SELECT NVL(COUNT(distinct warehouse_id),0) FROM t_warehouse s WHERE s.warehouse_code=:1 AND active_status =''Y'''
+                                              INTO lr_count USING TRIM(i.warehouse_code);
+                                EXCEPTION
+                                    WHEN OTHERS THEN
+                                     NULL;		
+                    END;
+
+                    IF lr_count<>1 THEN
+                        lv_error_message:='Warehouse code is not present in master data at rownum: '||i.row_num;
+                        dbms_output.put_line('lv_error_message:'||lv_error_message);
+                        UPDATE  t_temp_ion_matrix_upload temp SET error_message = error_message ||' | '||lv_error_message WHERE temp.row_num = i.row_num;
+                        COMMIT;
+                    END IF;
+                END IF;
+
+                --Check if country code is valid
+                IF i.dest_country_code IS NOT NULL THEN
+                    BEGIN
+                        EXECUTE IMMEDIATE 'SELECT NVL(COUNT(distinct country_id),0) FROM t_country c WHERE c.country_code=:1 AND active_status =''Y'''
+                                              INTO lr_count USING TRIM(i.dest_country_code);
+                                EXCEPTION
+                                    WHEN OTHERS THEN
+                                     NULL;		
+                    END;
+
+                    IF lr_count<>1 THEN
+                        lv_error_message:='Destination Country code is not present in master data at rownum: '||i.row_num;
+                        dbms_output.put_line('lv_error_message:'||lv_error_message);
+                        UPDATE  t_temp_ion_matrix_upload temp SET error_message = error_message ||' | '||lv_error_message WHERE temp.row_num = i.row_num;
+                        COMMIT;
+                    END IF;
+                END IF;
+
+                 --Check if Warehouse is null
+                IF i.warehouse_code IS NULL THEN
+                     lv_error_message:='Warehouse Code should not be Empty at rownum: '||i.row_num;
+                     UPDATE  t_temp_ion_matrix_upload temp SET error_message = error_message ||' | '||lv_error_message WHERE temp.row_num = i.row_num;
+                     COMMIT;
+                END IF;   
+
+                --Check if ION is null
+                IF i.ion IS NULL THEN
+                     lv_error_message:='ION should not be Empty at rownum: '||i.row_num;
+                     UPDATE  t_temp_ion_matrix_upload temp SET error_message = error_message ||' | '||lv_error_message WHERE temp.row_num = i.row_num;
+                     COMMIT;
+                END IF;   
+
+                --Check if ION length greater than 10
+                IF i.ion IS NOT NULL AND LENGTH(i.ion)>10 THEN
+                     lv_error_message:='ION length should not be greater than 10 characters at rownum: '||i.row_num;
+                     UPDATE  t_temp_ion_matrix_upload temp SET error_message = error_message ||' | '||lv_error_message WHERE temp.row_num = i.row_num;
+                     COMMIT;
+                END IF;
+
+                 --Check if Customer Nbr is null
+                IF i.customer_nbr IS NULL THEN
+                     lv_error_message:='Customer Number should not be Empty at rownum: '||i.row_num;
+                     UPDATE  t_temp_ion_matrix_upload temp SET error_message = error_message ||' | '||lv_error_message WHERE temp.row_num = i.row_num;
+                     COMMIT;
+                END IF;   
+
+                --Check if ION length greater than 14
+                IF i.customer_nbr IS NOT NULL AND LENGTH(i.customer_nbr)>14 THEN
+                     lv_error_message:='Customer Number length should not be greater than 14 characters at rownum: '||i.row_num;
+                     UPDATE  t_temp_ion_matrix_upload temp SET error_message = error_message ||' | '||lv_error_message WHERE temp.row_num = i.row_num;
+                     COMMIT;
+                END IF;
+
+                --Check if Sales Office length greater than 10
+                IF i.sales_office IS NOT NULL AND LENGTH(i.sales_office)>10 THEN
+                     lv_error_message:='Sales Office length should not be greater than 10 characters at rownum: '||i.row_num;
+                     UPDATE  t_temp_ion_matrix_upload temp SET error_message = error_message ||' | '||lv_error_message WHERE temp.row_num = i.row_num;
+                     COMMIT;
+                END IF;
+
+                 --Check if Sales Org length greater than 15
+                IF i.sales_org IS NOT NULL AND LENGTH(i.sales_org)>15 THEN
+                     lv_error_message:='Sales Org length should not be greater than 15 characters at rownum: '||i.row_num;
+                     UPDATE  t_temp_ion_matrix_upload temp SET error_message = error_message ||' | '||lv_error_message WHERE temp.row_num = i.row_num;
+                     COMMIT;
+                END IF;
+
+            END;
+
+        END;
+
+        END LOOP;
+END SP_UPLOAD_VALIDATIONS;
+
+
+END PKG_ION_MATRIX_UPLOAD;

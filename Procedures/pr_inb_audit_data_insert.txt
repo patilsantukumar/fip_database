@@ -1,0 +1,79 @@
+create or replace PROCEDURE pr_inb_audit_data_insert (
+   p_tolerance_id       NUMBER DEFAULT NULL,
+   p_rates_id           NUMBER DEFAULT NULL,
+   p_rates_det_id       NUMBER DEFAULT NULL,
+   p_customer_id        NUMBER DEFAULT NULL,
+   p_inv_id             NUMBER DEFAULT NULL,
+   p_inv_po_id          NUMBER DEFAULT NULL,
+   p_po_lne_itm_id      NUMBER DEFAULT NULL,
+   p_cont_lne_itm_id    NUMBER DEFAULT NULL,
+   p_bl_lne_itm_id      NUMBER DEFAULT NULL,
+   p_factory_id         NUMBER DEFAULT NULL,
+   p_old_val            VARCHAR2 DEFAULT NULL,
+   p_new_val            VARCHAR2 DEFAULT NULL,
+   p_column             VARCHAR2 DEFAULT NULL,
+   p_user               VARCHAR2,
+   p_notes              VARCHAR2,
+   p_action             VARCHAR2,
+   p_tbl_name           VARCHAR2,
+   p_vendor_map_id		NUMBER DEFAULT NULL,
+   p_podely_ion_map_id	NUMBER DEFAULT NULL,
+   p_loc_map_id			NUMBER DEFAULT NULL,
+   p_ion_usergrp_id 	NUMBER DEFAULT NULL
+   )
+IS
+
+BEGIN
+   IF NVL (p_old_val, 'Nodata') != NVL (p_new_val, 'Nodata')
+   THEN
+      INSERT INTO T_INB_AUDIT_MST_DATA (history_id,
+                                        tolerance_id,
+                                        rates_id,
+                                        rates_det_id,
+                                        customer_id,
+                                        inv_id,
+                                        inv_po_id,
+                                        po_lne_itm_id,
+                                        cont_lne_itm_id,
+                                        bl_lne_itm_id,
+                                        factory_id,
+                                        column_name,
+                                        old_val,
+                                        new_val,
+                                        tbl_name,
+                                        created_date,
+                                        action,
+                                        notes,
+                                        created_by,
+										vendor_map_id,
+										podely_ion_map_id,
+										loc_map_id,
+										ion_usergrp_id)
+           VALUES (T_INB_AUDIT_MST_DATA_SEQ.NEXTVAL,
+                   p_tolerance_id,
+                   p_rates_id,
+                   p_rates_det_id,
+                   p_customer_id,
+                   p_inv_id,
+                   p_inv_po_id,
+                   p_po_lne_itm_id,
+                   p_cont_lne_itm_id,
+                   p_bl_lne_itm_id,
+                   p_factory_id,
+                   p_column,
+                   p_old_val,
+                   p_new_val,
+                   p_tbl_name,
+                   SYSDATE,
+                   p_action,
+                   p_notes,
+                   p_user,
+				   p_vendor_map_id,
+				   p_podely_ion_map_id,
+				   p_loc_map_id,
+				   p_ion_usergrp_id
+				   );
+
+
+   END IF;
+END pr_inb_audit_data_insert;

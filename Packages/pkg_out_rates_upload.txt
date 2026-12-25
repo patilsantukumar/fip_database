@@ -1,0 +1,188 @@
+create or replace PACKAGE pkg_out_rates_upload
+IS
+
+	TYPE gv_nt_master_data IS TABLE OF NUMBER INDEX BY VARCHAR2(200);
+	gv_nt_channel						gv_nt_master_data;
+	gv_nt_warehouse						gv_nt_master_data;
+	gv_nt_country						gv_nt_master_data;
+	gv_nt_currency						gv_nt_master_data;
+	gv_nt_carrier						gv_nt_master_data;
+	gv_nt_service_id					gv_nt_master_data;
+
+	TYPE gv_nt_master_data_str IS TABLE OF VARCHAR2(200) INDEX BY VARCHAR2(200);
+
+	gv_nt_carrier_names					gv_nt_master_data_str;
+
+	TYPE gv_nt_rates_id IS TABLE OF NUMBER;
+	gv_nt_rates_id_val					gv_nt_rates_id;
+
+	gv_loading_completed				NUMBER:=100;
+	gv_inprocess_status					NUMBER:=110;
+	gv_process_completed				NUMBER:=200;
+	gv_error_status						NUMBER:=150;
+
+	v_process_id						NUMBER;
+	v_job_id							NUMBER:=30;
+	v_interface_name					VARCHAR2(30):='PKG_OUT_RATES_UPLOAD';
+
+	gv_pallet_duplicate_record			VARCHAR2(400):='supplier,channel,origin_dc,origin_country,dest_country,valid_from,valid_to,dest_zip,key_surc_key_cit';
+	gv_exp_duplicate_record				VARCHAR2(400):='supplier,channel,origin_dc,origin_country,to_country,valid_from,valid_to,dest_zip,key_surc_key_cit';
+	gv_ftl_duplicate_record				VARCHAR2(400):='supplier,channel,origin_dc,origin_country,dest_country,valid_from,valid_to,dest_zip,key_surc_key_cit';
+	gv_inj_par_duplicate_record			VARCHAR2(400):='supplier,channel,origin_country,dest_country,valid_from,valid_to,dest_zip,key_surc_key_cit';
+	gv_parcle_duplicate_record			VARCHAR2(400):='supplier,channel,origin_dc,origin_country,dest_country,valid_from,valid_to,dest_zip,key_surc_key_cit';
+    gv_eCom_duplicate_record          VARCHAR2(400):='supplier,channel,origin_dc,origin_country,to_country,valid_from,valid_to,dest_zip';
+
+	--cost type codes
+	--pallet
+	gv_pallet_normal_1_30				NUMBER:=1009; --	Rate per Pallet (1 to 30)
+	gv_pallet_ftl_rate					NUMBER:=1010; --	Rate per FTL
+	gv_pallet_dsc_0600_0800				NUMBER:=1011; --    DSCNT/SRCHRG - time window 0600-0800
+	gv_pallet_dsc_0800_0930				NUMBER:=1012; --    DSCNT/SRCHRG - time window 0800-0930
+	gv_pallet_dsc_0801_1000				NUMBER:=1013; --    DSCNT/SRCHRG - time window 0801-1000
+	gv_pallet_dsc_1001_1200				NUMBER:=1014; --    DSCNT/SRCHRG - time window 1001-1200
+	gv_pallet_dsc_1801_2000				NUMBER:=1015; --    DSCNT/SRCHRG - time window 1801-2000
+	gv_pallet_dsc_2001_2200				NUMBER:=1016; --    DSCNT/SRCHRG - time window 2001-2200
+	gv_pallet_dsc_2201_0600				NUMBER:=1017; --    DSCNT/SRCHRG - time window 2201-0600
+	gv_pallet_dsc_same_day				NUMBER:=1018; --    DSCNT/SRCHRG - Same Day delivery
+	gv_pallet_dsc_saturday_del			NUMBER:=1019; --    DSCNT/SRCHRG - Saturday delivery
+	gv_pallet_dsc_date_specific			NUMBER:=1020; --    DSCNT/SRCHRG - date specific delivery
+	gv_pallet_dsc_2nd_del				NUMBER:=1021; --    DSCNT/SRCHRG - 2nd Delivery
+	gv_pallet_dsc_tail_lifi				NUMBER:=1022; --    DSCNT/SRCHRG - Tail Lift (>10 pallets)
+	gv_pallet_dsc_storage_day			NUMBER:=1023; --    DSCNT/SRCHRG - Storage per day (above free time)
+	gv_pallet_dsc_freight_cal			NUMBER:=1024; --    DSCNT/SRCHRG - Freight Cancellation
+	gv_pallet_dsc_co2_neu_del			NUMBER:=1025; --    DSCNT/SRCHRG - Co2 neutral delivery
+	gv_pallet_return_1_30				NUMBER:=1026; --    Return Rate per Pallet (1 to 30)
+
+	--Express
+	gv_exp_per_kg_range					NUMBER:=1059; --    price per kg RANGE	perKGrange
+	gv_exp_fuel_surc					NUMBER:=1060; --    Fuel Surcharge	per Shipment
+	gv_exp_dsc_pudo_del					NUMBER:=1061; --    DSCNT/SRCHRG - PUDO delivery (per parcel)	perParcel
+	gv_exp_dsc_0800_0930				NUMBER:=1062; --    DSCNT/SRCHRG - Time Window 0800 - 0930	per Shipment
+	gv_exp_dsc_before_0700				NUMBER:=1063; --    DSCNT/SRCHRG - Time Window before 0700	per Shipment
+	gv_exp_dsc_0700_1000				NUMBER:=1064; --    DSCNT/SRCHRG - Time Window 0700 - 1000	per Shipment
+	gv_exp_dsc_1001_1200				NUMBER:=1065; --	DSCNT/SRCHRG - Time Window 1001 - 1200	per Shipment
+	gv_exp_dsc_1801_2100				NUMBER:=1066; --    DSCNT/SRCHRG - Time Window 1801 - 2100	per Shipment
+	gv_exp_dsc_2101_0700				NUMBER:=1067; --    DSCNT/SRCHRG - Time Window 2101 - 0700	per Shipment
+	gv_exp_dsc_same_day_del				NUMBER:=1068; --    DSCNT/SRCHRG - Same Day delivery	perParcel
+	gv_exp_dsc_saturday_del				NUMBER:=1069; --    DSCNT/SRCHRG - Saturday delivery	perParcel
+	gv_exp_dsc_sunday_del				NUMBER:=1070; --    DSCNT/SRCHRG - Sunday delivery	perParcel
+	gv_exp_dsc_sel_window				NUMBER:=1071; --    DSCNT/SRCHRG - selective delivery window	perParcel
+	gv_exp_dsc_date_specific			NUMBER:=1072; --    DSCNT/SRCHRG - date specific delivery	perParcel
+	gv_exp_dsc_co2_neu_del				NUMBER:=1073; --    DSCNT/SRCHRG - Co2 neutral delivery	perParcel
+	gv_exp_return_max_300				NUMBER:=1074; --    Return Rate on kg rate for PUDO - in % (max. 300%)	perParcel
+	gv_exp_return_home_pick_300			NUMBER:=1075; --    Return Rate on kg rate for Home Pick-Up - in % (max. 300%)	perParcel
+
+	--FTL
+	gv_ftl_3_5_truck					NUMBER:=1001; -- 	Price per FTL 3,5t truck (incl. Toll/Maut)
+	gv_ftl_7_5_truck					NUMBER:=1002; --	Price per FTL 7,5t truck (incl. Toll/Maut)
+	gv_ftl_12_truck						NUMBER:=1003; --	Price per FTL 12t truck (incl. Toll/Maut)
+	gv_ftl_40_truck						NUMBER:=1004; --	Price per FTL 40t truck (incl. Toll/Maut)
+	gv_ftl_add_waiting_time				NUMBER:=1005; --	Additional Waiting Time - charge per hour
+	gv_ftl_surcharge_store				NUMBER:=1006; --	Surcharge for storage - charge per day
+	gv_ftl_2nd_del_sur					NUMBER:=1007; --	2nd Delivery Surcharge
+	gv_ftl_freight_cancel				NUMBER:=1008; --	Freight Cancellation Charge
+
+	--inject parcle cost types
+	gv_inj_parcle_ppp_costtype					NUMBER:=1043;
+	gv_inj_parcle_ppp_pud						NUMBER:=1044; --DSCNT/SRCHRG - PUDO delivery (PpP)
+	gv_inj_parcle_dsc_0800_0930					NUMBER:=1045; -- DSCNT/SRCHRG - Time Window 0800 - 0930
+	gv_inj_parcle_dsc_before_0700				NUMBER:=1046; -- DSCNT/SRCHRG - Time Window before 0700
+	gv_inj_parcle_dsc_0700_1000					NUMBER:=1047; --DSCNT/SRCHRG - Time Window 0700 - 1000
+	gv_inj_parcel_dsc_1001_1200					NUMBER:=1048; --DSCNT/SRCHRG - Time Window 1001 - 1200
+	gv_inj_parcle_dsc_1801_2100					NUMBER:=1049; --DSCNT/SRCHRG - Time Window 1801 - 2100
+	gv_inj_parcle_dsc_2101_0700					NUMBER:=1050; --DSCNT/SRCHRG - Time Window 2101 - 0700
+	gv_inj_parcle_dsc_same_day_del				NUMBER:=1051; --DSCNT/SRCHRG - Same Day delivery
+	gv_inj_parcle_dsc_saturday_del				NUMBER:=1052; -- DSCNT/SRCHRG - Saturday delivery
+	gv_inj_parcle_dsc_sunday_del				NUMBER:=1053; --DSCNT/SRCHRG - Sunday delivery
+	gv_inj_parcle_dsc_sel_window				NUMBER:=1054; -- DSCNT/SRCHRG - selective delivery window
+	gv_inj_parcle_dsc_specif_del				NUMBER:=1055; -- DSCNT/SRCHRG - date specific delivery
+    gv_inj_parcle_dsc_co2_neu_del				NUMBER:=1056; -- DSCNT/SRCHRG - Co2 neutral delivery
+	gv_inj_parcle_dsc_ppp_dc					NUMBER:=1057; --  Return PpP for PUDO/Store to DC (door-to-door)
+	gv_inj_parcle_dsc_pick_dc					NUMBER:=1058; -- Return PpP for home pick-up to DC (door-to-door)
+
+	--parcle
+	gv_parcle_ppp_costtype						NUMBER:=1027;
+	gv_parcle_ppp_pud							NUMBER:=1028; --DSCNT/SRCHRG - PUDO delivery (PpP)
+	gv_parcle_dsc_0800_0930						NUMBER:=1029; -- DSCNT/SRCHRG - Time Window 0800 - 0930
+	gv_parcle_dsc_before_0700					NUMBER:=1030; -- DSCNT/SRCHRG - Time Window before 0700
+	gv_parcle_dsc_0700_1000						NUMBER:=1031; --DSCNT/SRCHRG - Time Window 0700 - 1000
+	gv_parcel_dsc_1001_1200						NUMBER:=1032; --DSCNT/SRCHRG - Time Window 1001 - 1200
+	gv_parcle_dsc_1801_2100						NUMBER:=1033; --DSCNT/SRCHRG - Time Window 1801 - 2100
+	gv_parcle_dsc_2101_0700						NUMBER:=1034; --DSCNT/SRCHRG - Time Window 2101 - 0700
+	gv_parcle_dsc_same_day_del					NUMBER:=1035; --DSCNT/SRCHRG - Same Day delivery
+	gv_parcle_dsc_saturday_del					NUMBER:=1036; -- DSCNT/SRCHRG - Saturday delivery
+	gv_parcle_dsc_sunday_del					NUMBER:=1037; --DSCNT/SRCHRG - Sunday delivery
+	gv_parcle_dsc_sel_window					NUMBER:=1038; -- DSCNT/SRCHRG - selective delivery window
+	gv_parcle_dsc_specif_del					NUMBER:=1039; -- DSCNT/SRCHRG - date specific delivery
+    gv_parcle_dsc_co2_neu_del					NUMBER:=1040; -- DSCNT/SRCHRG - Co2 neutral delivery
+	gv_parcle_dsc_ppp_dc						NUMBER:=1041; --  Return PpP for PUDO/Store to DC (door-to-door)
+	gv_parcle_dsc_pick_dc						NUMBER:=1042; -- Return PpP for home pick-up to DC (door-to-door)
+    gv_parcle_cod_surcharge 					NUMBER:=1095; -- COD Surcharges -- CR 2.9 COD Integration
+    gv_parcle_store_charge   					NUMBER:=1097; -- CR 4.8 Ship from store Integration
+
+    --eCom
+    gv_eCom_per_kg_range						NUMBER:=1059;-- price per kg RANGE	perKGrange
+    gv_eCom_dsc_same_day_del					NUMBER:=1035; --DSCNT/SRCHRG - Same Day delivery
+    gv_eCom_dsc_sunday_del					    NUMBER:=1037; --DSCNT/SRCHRG - Sunday delivery
+    gv_eCom_dsc_evening_del					    NUMBER:=1093; --DSCNT/SRCHRG - Evening delivery
+    gv_eCom_cod_surcharge 					    NUMBER:=1095; -- COD Surcharges -- CR 2.9 COD Integration
+
+	TYPE rates_notification_rec IS RECORD
+	(
+		batch_id				VARCHAR2(50),
+		ship_type				VARCHAR2(40),
+		file_name				VARCHAR2(200),
+		status					VARCHAR2(20),
+		problem_at				VARCHAR2(50)
+	);
+
+	TYPE nt_rates_notification_rec IS TABLE OF rates_notification_rec;
+	nt_rates_notification_rec_val   nt_rates_notification_rec:=nt_rates_notification_rec();
+
+	gv_no_notifications				NUMBER;
+
+PROCEDURE sp_out_rates_upload_main;
+
+PROCEDURE sp_master_data;
+
+PROCEDURE sp_out_rate_pallet
+(
+	pi_batch_id						IN VARCHAR2,
+	pi_file_name					IN VARCHAR2
+);
+
+PROCEDURE sp_out_rate_exp
+(
+	pi_batch_id						IN VARCHAR2,
+	pi_file_name					IN VARCHAR2
+);
+
+PROCEDURE sp_out_rate_ftl
+(
+	pi_batch_id						IN VARCHAR2,
+	pi_file_name					IN VARCHAR2
+);
+
+PROCEDURE sp_out_rate_inj_parcle
+(
+	pi_batch_id						IN VARCHAR2,
+	pi_file_name					IN VARCHAR2
+);
+
+PROCEDURE sp_out_rate_parcle
+(
+	pi_batch_id						IN VARCHAR2,
+	pi_file_name					IN VARCHAR2
+);
+
+PROCEDURE sp_out_rate_eCom
+(
+	pi_batch_id						IN VARCHAR2,
+	pi_file_name					IN VARCHAR2
+);
+
+PROCEDURE sp_out_rates_upload_controller;
+
+PROCEDURE sp_mail_sending;
+
+END pkg_out_rates_upload;

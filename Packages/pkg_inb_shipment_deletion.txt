@@ -1,0 +1,15 @@
+create or replace PACKAGE PKG_INB_SHIPMENT_DELETION
+AS
+   /*-------------------------------------------------------------------------------------------------
+      NAME:       PKG_INB_SHIPMENT_DELETION
+      PURPOSE:
+      1. All linked Containers, POs and Milestones will be inactivated accordingly.
+      2. The consolContainer , consolBL entities will be updated to remove the weight, volume, quantity from this deleted shipment
+      REVISIONS:
+      Ver        Date        Author           Description
+      ---------  ----------  ---------------  ------------------------------------
+      1.0        11/19/2015      suneeja_ankana       1. Created this package.
+   -------------------------------------------------------------------------------------------------*/
+
+   PROCEDURE PR_CONTROLLER;
+END PKG_INB_SHIPMENT_DELETION;

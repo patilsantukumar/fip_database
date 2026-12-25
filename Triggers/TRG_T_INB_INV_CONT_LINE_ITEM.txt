@@ -1,0 +1,121 @@
+create or replace TRIGGER TRG_T_INB_INV_CONT_LINE_ITEM
+   AFTER INSERT OR
+         DELETE OR
+         UPDATE OF RATES_ID, CALCULATED_RATE, CALCULATED_COST, STATUS, ERROR_STATUS, ERROR_MESSAGE
+   ON T_INB_INV_CONT_LINE_ITEM
+   FOR EACH ROW
+DECLARE
+   l_action        VARCHAR2 (1);
+   l_notes         VARCHAR2 (250);
+   l_audit_check   INTEGER;
+BEGIN
+  /* SELECT COUNT (1)
+     INTO l_audit_check
+     FROM T_USER
+    WHERE USER_LOGIN = :NEW.LAST_MODIFIED_BY;*/
+    l_audit_check:=1;
+   IF l_audit_check <> 0
+   THEN
+      IF DELETING
+      THEN
+         l_action := 'D';
+         l_notes := 'Record is Deleted ';
+      ELSIF INSERTING
+      THEN
+         l_action := 'I';
+         l_notes := 'Record is Inserted ';
+      ELSIF UPDATING
+      THEN
+         l_action := 'U';
+         l_notes := 'Record is Updated';
+      END IF;
+
+      IF ( (l_action = 'D') OR (l_action = 'I'))
+      THEN
+         BEGIN
+            pr_inb_audit_data_insert (
+               p_cont_lne_itm_id   => CASE l_action
+                                        WHEN 'D' THEN :old.CONT_LNE_ITM_ID
+                                        ELSE :new.CONT_LNE_ITM_ID
+                                     END,
+               p_user              => CASE l_action
+                                        WHEN 'D' THEN :old.LAST_MODIFIED_BY
+                                        ELSE :new.LAST_MODIFIED_BY
+                                     END,
+               p_notes             => l_notes,
+               p_action            => l_action,
+               p_tbl_name          => 'T_INB_INV_CONT_LINE_ITEM');
+
+
+            RETURN;
+         END;
+      ELSIF l_action = 'U'
+      THEN
+         pr_inb_audit_data_insert (
+            p_cont_lne_itm_id   => :NEW.CONT_LNE_ITM_ID,
+            p_old_val           => :OLD.RATES_ID,
+            p_new_val           => :NEW.RATES_ID,
+            p_column            => 'RATES_ID',
+            p_user              => :new.LAST_MODIFIED_BY,
+            p_notes             => l_notes,
+            p_action            => l_action,
+            p_tbl_name          => 'T_INB_INV_CONT_LINE_ITEM');
+
+         pr_inb_audit_data_insert (
+            p_cont_lne_itm_id   => :NEW.CONT_LNE_ITM_ID,
+            p_old_val           => :OLD.CALCULATED_RATE,
+            p_new_val           => :NEW.CALCULATED_RATE,
+            p_column            => 'CALCULATED_RATE',
+            p_user              => :new.LAST_MODIFIED_BY,
+            p_notes             => l_notes,
+            p_action            => l_action,
+            p_tbl_name          => 'T_INB_INV_CONT_LINE_ITEM');
+
+
+         pr_inb_audit_data_insert (
+            p_cont_lne_itm_id   => :NEW.CONT_LNE_ITM_ID,
+            p_old_val           => :OLD.CALCULATED_COST,
+            p_new_val           => :NEW.CALCULATED_COST,
+            p_column            => 'CALCULATED_COST',
+            p_user              => :new.LAST_MODIFIED_BY,
+            p_notes             => l_notes,
+            p_action            => l_action,
+            p_tbl_name          => 'T_INB_INV_CONT_LINE_ITEM');
+
+         pr_inb_audit_data_insert (
+            p_cont_lne_itm_id => :NEW.CONT_LNE_ITM_ID,
+            p_old_val         => :OLD.ERROR_STATUS,
+            p_new_val         => :NEW.ERROR_STATUS,
+            p_column          => 'ERROR_STATUS',
+            p_user            => :new.LAST_MODIFIED_BY,
+            p_notes           => l_notes,
+            p_action          => l_action,
+            p_tbl_name        => 'T_INB_INV_CONT_LINE_ITEM');
+
+        pr_inb_audit_data_insert (
+            p_cont_lne_itm_id => :NEW.CONT_LNE_ITM_ID,
+            p_old_val         => :OLD.ERROR_MESSAGE,
+            p_new_val         => :NEW.ERROR_MESSAGE,
+            p_column          => 'ERROR_MESSAGE',
+            p_user            => :new.LAST_MODIFIED_BY,
+            p_notes           => l_notes,
+            p_action          => l_action,
+            p_tbl_name        => 'T_INB_INV_CONT_LINE_ITEM');
+
+         pr_inb_audit_data_insert (
+            p_cont_lne_itm_id   => :NEW.CONT_LNE_ITM_ID,
+            p_old_val           => fn_get_column_descriptions('T_INB_INVOICE','STATUS',:OLD.STATUS),
+            p_new_val           => fn_get_column_descriptions('T_INB_INVOICE','STATUS',:NEW.STATUS),
+            p_column            => 'STATUS',
+            p_user              => :new.LAST_MODIFIED_BY,
+            p_notes             => l_notes,
+            p_action            => l_action,
+            p_tbl_name          => 'T_INB_INV_CONT_LINE_ITEM');
+      END IF;
+   END IF;
+EXCEPTION
+   WHEN OTHERS
+   THEN
+      Raise_Application_Error (-20020, SUBSTR (SQLERRM, 1, 80));
+END;
+

@@ -1,0 +1,3726 @@
+create or replace PACKAGE BODY pkg_cost_split_across_po
+IS
+
+/*-------------------------------------------------------------------------------------------------
+	 NAME:          sp_cost_spliting_po
+	 PURPOSE:     Cost split Process Main Flow
+	 REVISIONS:
+	 VER            DATE                     AUTHOR                       DESCRIPTION
+	 ---------  ----------                  ---------------       ------------------------------------
+	 1.0        DEC/01/2015                 NARESH               Procedure is created
+  -------------------------------------------------------------------------------------------------*/
+	lt_default_po_det1				lntt_default_po_det:=lntt_default_po_det();
+	lv_config_error_codes			VARCHAR2(120);
+	lv_costtypes_code_val			VARCHAR2(200);
+	--START RFC149
+	lv_default_gl_air_collect		VARCHAR2(20);
+	lv_default_gl_air_prepaid		VARCHAR2(20);
+	lv_default_gl_air_prepaid_asl	VARCHAR2(20);
+	lv_default_gl_truck_collect		VARCHAR2(20);
+	lv_default_gl_truck_prepaid		VARCHAR2(20);
+	lv_default_gl_truck_prepaidasl	VARCHAR2(20);
+	--END RFC149
+	lv_rounding_po_gl_acct			VARCHAR2(20);
+	lv_default_gl_acct_ocean		VARCHAR2(20);
+	lv_s4_default_gl_acct	        VARCHAR2(40);
+	lv_cnt							NUMBER;
+    v_count                         NUMBER;
+
+--RFC 220 ION mapping change based on leagal entity
+FUNCTION fn_ion_legal_entity(p_customer_code  number,P_MOT_ID  number , P_SAIL_TYPE_ID  number ,p_legal_entity  varchar2)
+return varchar2
+is
+ion varchar2(40) :=null;
+l_customer_code number :=p_customer_code;
+L_MOT_ID number :=P_MOT_ID;
+L_SAIL_TYPE_ID number :=P_SAIL_TYPE_ID;
+l_legal_entity varchar2(255):=p_legal_entity;
+BEGIN
+dbms_output.put_line('l_legal_entity :'||l_legal_entity||', l_customer_code : '||l_customer_code||' L_MOT_ID '||L_MOT_ID||' L_SAIL_TYPE_ID '||L_SAIL_TYPE_ID  );
+begin
+SELECT cg.ion into ION
+					 FROM t_customer c,
+					      t_customer_ion_group cg
+					WHERE customer_code = to_char(l_customer_code)
+					AND  c.customer_id = cg.customer_id
+					AND  cg.mot_id = to_char(L_MOT_ID)
+					AND  NVL(cg.sail_type_id,-1) = nvl(L_SAIL_TYPE_ID,-1)
+					AND upper(cg.legal_entity) like '%'||upper(l_legal_entity)||'%'
+                   and rownum<=1;
+EXCEPTION
+WHEN OTHERS THEN
+dbms_output.put_line('Line 50:  Error : '||dbms_utility.format_error_backtrace||sqlerrm);
+ION:=NULL;
+END;
+
+return ION;
+END fn_ion_legal_entity;
+
+PROCEDURE sp_cost_spliting_po
+(
+	pi_job_id					IN	 NUMBER
+)
+IS
+	--For Handling Bulk Collect Exceptions
+	le_dml_errors					EXCEPTION;
+	PRAGMA exception_init(le_dml_errors, -24381);
+
+	lt_invoice_det				lntt_invoice_det:=lntt_invoice_det();
+
+	lv_error_count				NUMBER;
+	lv_failed_count				NUMBER;
+	lv_error_idx				NUMBER;
+
+	lv_err_msg					VARCHAR2(2000);
+	lv_count					NUMBER;
+	lv_gl_acct_up				ltrec_invoice_split1:=ltrec_invoice_split1();
+
+	lv_proc_name				VARCHAR2(100):='SP_COST_SPLITING_PO';
+	lv_no_of_rec_proces     	NUMBER:= 0;
+	--lv_event_id             	NUMBER:= sq_event_id.NEXTVAL;
+	lv_last_modified_by 		VARCHAR2(100):= gv_proc_name;
+	lv_process_id 				NUMBER:= pi_job_id ;
+
+	lv_default_po_no			VARCHAR2(40);
+
+	lntt_ion_notification  		ltnn_notification_det:=ltnn_notification_det();
+
+	lv_status					NUMBER;
+	lv_shipment_days_min		NUMBER;
+	lv_shipment_days_max		NUMBER;
+	lr_fia_conf_rec				t_fia_config%ROWTYPE;
+
+	lv_ion_miss_user_grp		NUMBER;
+
+BEGIN
+
+	gv_event_id:=null;
+	gv_event_id:=sq_event_id.NEXTVAL;
+	--lt_default_po_det1	:=NULL;
+
+	--Event Logging
+	pkg_common_util.pr_event_log
+	(
+		p_event_id           => gv_event_id,
+		p_process_id         => lv_process_id,
+		p_proc_name          => lv_proc_name,
+		p_no_of_rec_proce    => lv_no_of_rec_proces,
+		p_status             => pkg_common_util.v_status_start,
+		p_process_name       => gv_proc_name,
+		p_last_modified_by   => lv_last_modified_by
+	);
+
+	lt_invoice_det.DELETE;
+	lt_invoice_det1.DELETE;
+	lt_default_po_det1.DELETE;
+	ltn_notiification_det.DELETE;
+	lv_gl_acct_up.DELETE;
+
+	--RFC 319 Shipment tolerance limit change for min_value: -45 and max_value: +75
+	lv_status:=pkg_common_util.fn_get_fia_config_det
+				(
+					pi_key_category		=> 'SHIP_DATE_TOLERANCE_MIN',
+					pi_key_name			=> 'SHIP_DATE',
+					po_config_rec		=> lr_fia_conf_rec
+				);
+	lv_shipment_days_min:=NVL(lr_fia_conf_rec.key_value,30);
+
+	lv_status:=pkg_common_util.fn_get_fia_config_det
+				(
+					pi_key_category		=> 'SHIP_DATE_TOLERANCE_MAX',
+					pi_key_name			=> 'SHIP_DATE',
+					po_config_rec		=> lr_fia_conf_rec
+				);
+	lv_shipment_days_max:=NVL(lr_fia_conf_rec.key_value,30);
+
+	--Configured error codes fetching
+	lv_status:=pkg_common_util.fn_get_fia_config_det
+			(
+				pi_key_category		=> 'INVOICE_LOADING_ERROR',
+				pi_key_name			=> 'LOADING_ERROR',
+				po_config_rec		=> lr_fia_conf_rec
+			);
+	lv_config_error_codes:=lr_fia_conf_rec.key_value;
+
+	lv_status:=pkg_common_util.fn_get_fia_config_det
+			(
+				pi_key_category		=> 'DEMURRAGE_COSTTYPES',
+				pi_key_name			=> 'DEMURRAGE_COSTTYPES',
+				po_config_rec		=> lr_fia_conf_rec
+			);
+	lv_costtypes_code_val:=lr_fia_conf_rec.key_value;
+
+	--START RFC149
+	lv_status:=pkg_common_util.fn_get_fia_config_det
+			(
+				pi_key_category		=> 'DEFAULT_AIR_COLLECT',
+				pi_key_name			=> 'GL_ACCT',
+				po_config_rec		=> lr_fia_conf_rec
+			);
+	lv_default_gl_air_collect	:=lr_fia_conf_rec.key_value;
+
+	lv_status:=pkg_common_util.fn_get_fia_config_det
+			(
+				pi_key_category		=> 'DEFAULT_AIR_PREPAID',
+				pi_key_name			=> 'GL_ACCT',
+				po_config_rec		=> lr_fia_conf_rec
+			);
+	lv_default_gl_air_prepaid	:=lr_fia_conf_rec.key_value;
+
+	lv_status:=pkg_common_util.fn_get_fia_config_det
+			(
+				pi_key_category		=> 'DEFAULT_AIR_PREPAID_ASL',
+				pi_key_name			=> 'GL_ACCT',
+				po_config_rec		=> lr_fia_conf_rec
+			);
+	lv_default_gl_air_prepaid_asl	:=lr_fia_conf_rec.key_value;
+
+	lv_status:=pkg_common_util.fn_get_fia_config_det
+			(
+				pi_key_category		=> 'DEFAULT_TRUCK_COLLECT',
+				pi_key_name			=> 'GL_ACCT',
+				po_config_rec		=> lr_fia_conf_rec
+			);
+	lv_default_gl_truck_collect	:=lr_fia_conf_rec.key_value;
+
+	lv_status:=pkg_common_util.fn_get_fia_config_det
+			(
+				pi_key_category		=> 'DEFAULT_TRUCK_PREPAID',
+				pi_key_name			=> 'GL_ACCT',
+				po_config_rec		=> lr_fia_conf_rec
+			);
+	lv_default_gl_truck_prepaid	:=lr_fia_conf_rec.key_value;
+
+	lv_status:=pkg_common_util.fn_get_fia_config_det
+			(
+				pi_key_category		=> 'DEFAULT_TRUCK_PREPAID_ASL',
+				pi_key_name			=> 'GL_ACCT',
+				po_config_rec		=> lr_fia_conf_rec
+			);
+	lv_default_gl_truck_prepaidasl	:=lr_fia_conf_rec.key_value;
+	--END RFC149
+
+	lv_status:=pkg_common_util.fn_get_fia_config_det
+			(
+				pi_key_category		=> pkg_common_util.v_key_catg_dflt,
+				pi_key_name			=> pkg_common_util.v_key_name_dflt,
+				po_config_rec		=> lr_fia_conf_rec
+			);
+	lv_rounding_po_gl_acct:=lr_fia_conf_rec.key_value;
+
+	lv_status:=pkg_common_util.fn_get_fia_config_det
+			(
+				pi_key_category		=> pkg_common_util.v_key_catg_dflt,
+				pi_key_name			=> pkg_common_util.v_key_name_missing,
+				po_config_rec		=> lr_fia_conf_rec
+			);
+	lv_default_gl_acct_ocean:=lr_fia_conf_rec.key_value;
+
+	lv_status:=pkg_common_util.fn_get_fia_config_det
+			(
+				pi_key_category		=> 'GL_S4_DEFAULT_ACCT',
+				pi_key_name			=> 'GL_ACCT',
+				po_config_rec		=> lr_fia_conf_rec
+			);
+	lv_s4_default_gl_acct	:=lr_fia_conf_rec.key_value;
+
+
+
+	--No of Default PODEF exists in INB_INV_PO table
+	--Intermediate Process purpose we are using Global Temporary Table
+	EXECUTE IMMEDIATE 'TRUNCATE TABLE t_global_inv_cost_split_temp';
+
+	EXECUTE IMMEDIATE 'TRUNCATE TABLE t_global_inv_cost_split_temp1';
+
+	--When ever we are using Pipelined function better to keep this for better performance
+	EXECUTE IMMEDIATE 'ALTER SESSION ENABLE PARALLEL DML';
+
+	--Temporary Tables
+	EXECUTE IMMEDIATE 'TRUNCATE TABLE t_inb_po_temp';
+
+	EXECUTE IMMEDIATE 'TRUNCATE TABLE t_inb_po_temp1';
+
+
+
+
+	--Collecting all the invoices which are in 220 status for cost split process
+	--Destination country to final destination country value has been changed
+	SELECT  invoice_no,inv_id,shiptype_id,carrier_id,shipment_date,currency_id,is_material_country,final_dest_ctry_id,  --<<WAVE2 Requirement >>----
+			--Phase II
+			ship_mode_id,truck_invoice_identifier,sail_type_id,receiver_name
+			BULK COLLECT INTO lt_invoice_det
+	FROM 	t_inb_invoice
+	WHERE	(status = pkg_common_util.v_inb_inv_received_pdf)
+			AND inv_version = pkg_common_util.v_inb_inv_version_def
+			AND job_id = pi_job_id
+			--PRB0053005 Excluding the invoices which are not having PDF from revalidation
+			AND invoice_file_name IS NOT NULL AND invoice_file_path IS NOT NULL;
+   dbms_output.put_line('Count of invoices -->> '||lt_invoice_det.COUNT);            
+	/*
+		Getting all relevant container and bl information from PO table and insert into temp table for further process
+		If corresponding container related shipment information is not found
+		then we will insert default bl no and default PO per invoice and in this case we will get the volume from invoice container table.
+		Similarly Bl also.
+		--//6.7.1 Changes to the Shipment Feed from GTNexus
+		--By using dest country id to fetch container details (To remove duplicate container issues)
+	*/
+
+
+	-- pkg_common_util.pr_error_log
+	-- (
+		-- p_event_id        => NULL,
+		-- p_error_type      => pkg_common_util.v_technical_error,
+		-- p_error_process   => 'INB_INVVFY',
+		-- p_log_level       => pkg_common_util.v_error_5,
+		-- p_log_message     => 'BULK COLLECT',
+		-- p_created_by      => 'COST_SPLIT'
+	-- );
+
+    BEGIN
+	FORALL i IN 1..lt_invoice_det.COUNT SAVE EXCEPTIONS
+
+		INSERT INTO t_inb_po_temp
+		(
+			invoice_no,carrier_id,container_no,bl_no,po_no,inv_id,ion,volume,weight,
+			customer_order_no,customer_code,container_id,bl_id,is_material_country,dest_ctry_id,  --<<WAVE2 Requirement >>----
+			--,forwarder_code
+			--Phase II
+			ship_mode_id,truck_invoice_identifier,so_no,so_inv_id,
+            source_system       --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+		)
+		SELECT invoice_no,carrier_id,NVL(NVL(inv_container_no,po_container_no),new_cont_no),
+				   NVL(NVL(inv_bl_no,po_bl_no),new_bl_no),
+				   NVL(po_no,('PODEF'||DENSE_RANK() OVER(PARTITION BY invoice_no,carrier_id ORDER BY invoice_no,carrier_id))) po_no,
+				   inv_id,
+                 nvl(fn_ion_legal_entity(p_customer_code=>customer_code,P_MOT_ID=>lt_invoice_det(i).lr_ship_mode_id,P_SAIL_TYPE_ID=>lt_invoice_det(i).lr_sailtype_id,p_legal_entity=>lt_invoice_det(i).receiver_name),ion)
+                ,volume volume,
+				   weight weight,
+				   customer_order_no,customer_code,cont_inv_id,bl_inv_id,
+				   lt_invoice_det(i).lr_is_material_ctry,  --<<WAVE2 Requirement >>----
+				   lt_invoice_det(i).lr_dest_ctry_id,
+				   lt_invoice_det(i).lr_ship_mode_id,
+				   lt_invoice_det(i).lr_truck_invoice_identifier,
+				   NVL(NVL(inv_so_no,po_so_no),so_no_new),
+				   so_inv_id,
+                   source_system       --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+			FROM
+		   (
+
+			SELECT  lt_invoice_det(i).lr_invoice_no invoice_no,
+					tiic.carrier_id  				carrier_id,
+					tiic.container_no 				inv_container_no,
+					tip.container_no  				po_container_no,
+					tip.bl_no 						po_bl_no,
+					null 							inv_bl_no,
+					tip.po_no						po_no,
+					lt_invoice_det(i).lr_inv_id 	inv_id,
+					tip.ion							ion,
+					tip.volume						volume,
+					tip.weight						weight,
+					tip.customer_order_no			customer_order_no,
+					tip.customer_code				customer_code,
+					tiic.inv_cont_id				cont_inv_id,
+					null							bl_inv_id,
+					null							so_inv_id,
+					--,tis.forwarder_code
+					CASE WHEN tip.container_no IS NULL THEN 'BLDEF'||ROW_NUMBER() OVER
+					(PARTITION BY tiic.invoice_no,tiic.inv_version,tiic.carrier_id
+					ORDER BY tiic.invoice_no,tiic.inv_version,tiic.carrier_id) END  new_bl_no,
+					null 															new_cont_no,
+					tiic.cont_shpmt_volume 											invoice_volume,
+					tiic.cont_shpmt_weight 											invoice_weight,
+					tiic.inv_version												inv_version,
+					CASE WHEN tip.container_no IS NULL THEN 'SODEF'||ROW_NUMBER() OVER
+					(PARTITION BY tiic.invoice_no,tiic.inv_version,tiic.carrier_id ORDER BY tiic.invoice_no,tiic.inv_version,tiic.carrier_id) END	so_no_new,
+					null															inv_so_no,
+					tip.so_no														po_so_no,
+                    tip.source_system                                               source_system       --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+			FROM
+					t_inb_inv_container tiic,
+					(
+					 SELECT tip.*
+					 FROM   t_inb_po tip,
+							t_inb_shipment tis
+					 WHERE  tip.shipment_id       = tis.shipment_id
+							AND tip.shpt_id		  = tis.shpt_id
+							AND lt_invoice_det(i).lr_shipment_date BETWEEN (CASE WHEN pkg_load_inbound_invoices.fn_costtypes_check_for_estpod(null,lt_invoice_det(i).lr_inv_id,null,'COST_SPLIT',lv_costtypes_code_val)=0 THEN tis.est_pod_date - lv_shipment_days_min ELSE tis.shipped_date  - lv_shipment_days_min END)
+																	AND  (CASE WHEN pkg_load_inbound_invoices.fn_costtypes_check_for_estpod(null,lt_invoice_det(i).lr_inv_id,null,'COST_SPLIT',lv_costtypes_code_val)=0 THEN tis.est_pod_date + lv_shipment_days_max ELSE   tis.shipped_date + lv_shipment_days_max END)
+							AND tis.pod_ctry_id	IN (SELECT ss.dest_ctry_id FROM t_inb_invoice ss WHERE ss.inv_id = 	lt_invoice_det(i).lr_inv_id )
+							AND tis.active_status = pkg_common_util.g_active_sts
+							AND tip.active_status = pkg_common_util.g_active_sts
+							AND lt_invoice_det(i).lr_ship_mode_id in (pkg_common_util.v_ocean_shipmode_1,pkg_common_util.v_truck_shipmode_2) --Only Ocean mode having containers
+					) tip
+			WHERE	tiic.inv_id = lt_invoice_det(i).lr_inv_id
+					AND tiic.invoice_no = lt_invoice_det(i).lr_invoice_no
+					AND tiic.carrier_id = lt_invoice_det(i).lr_carrier_id
+					AND tiic.inv_version = pkg_common_util.v_inb_inv_version_def
+					AND tiic.container_no = tip.container_no(+)
+					AND tiic.active_status = pkg_common_util.g_active_sts
+					AND lt_invoice_det(i).lr_ship_mode_id in (pkg_common_util.v_ocean_shipmode_1,pkg_common_util.v_truck_shipmode_2)
+
+			UNION ALL
+			SELECT  lt_invoice_det(i).lr_invoice_no,
+					tiic.carrier_id,
+					tip.container_no,
+					null,
+					tip.bl_no,
+					tiic.bl_no,
+					tip.po_no,
+					lt_invoice_det(i).lr_inv_id,
+                    nvl(fn_ion_legal_entity(p_customer_code=>customer_code,P_MOT_ID=>lt_invoice_det(i).lr_ship_mode_id,P_SAIL_TYPE_ID=>lt_invoice_det(i).lr_sailtype_id,p_legal_entity=>lt_invoice_det(i).receiver_name),tip.ion),
+					tip.volume,
+					tip.weight,
+					tip.customer_order_no,
+					tip.customer_code,
+					null,
+					tiic.inv_bl_id,
+					null,
+					null,
+					--,tis.forwarder_code,
+					CASE WHEN tip.bl_no IS NULL THEN 'CONDEF'||ROW_NUMBER() OVER
+					(PARTITION BY tiic.invoice_no,tiic.inv_version,tiic.carrier_id
+					ORDER BY tiic.invoice_no,tiic.inv_version,tiic.carrier_id) END,
+					tiic.bl_shpmt_volume,
+					tiic.bl_shpmt_weight,
+					tiic.inv_version,
+					CASE WHEN tip.bl_no IS NULL THEN 'SODEF'||ROW_NUMBER() OVER
+					(PARTITION BY tiic.invoice_no,tiic.inv_version,tiic.carrier_id
+					ORDER BY tiic.invoice_no,tiic.inv_version,tiic.carrier_id) END	so_no_new,
+					null															inv_so_no,
+					tip.so_no 														po_so_no,
+                    TIP.source_system                                               source_system       --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+			FROM 	(
+					 SELECT * FROM t_inb_po WHERE active_status = pkg_common_util.g_active_sts
+					 AND (
+							lt_invoice_det(i).lr_ship_mode_id IN (pkg_common_util.v_ocean_shipmode_1 ,pkg_common_util.v_air_shipmode_3)
+							OR
+							( lt_invoice_det(i).lr_ship_mode_id = pkg_common_util.v_truck_shipmode_2 AND lt_invoice_det(i).lr_truck_invoice_identifier =pkg_common_util.v_truck_mainhaulage_mode
+							)
+						)
+					 ) tip,
+					t_inb_inv_bl tiic
+			WHERE	tiic.inv_id = lt_invoice_det(i).lr_inv_id
+					AND tiic.invoice_no = lt_invoice_det(i).lr_invoice_no
+					AND tiic.carrier_id = lt_invoice_det(i).lr_carrier_id
+					AND tiic.inv_version = pkg_common_util.v_inb_inv_version_def
+					AND tiic.bl_no = tip.bl_no(+)
+					AND tiic.active_status = pkg_common_util.g_active_sts
+
+					AND (
+							lt_invoice_det(i).lr_ship_mode_id IN (pkg_common_util.v_ocean_shipmode_1 ,pkg_common_util.v_air_shipmode_3)
+							OR
+							( lt_invoice_det(i).lr_ship_mode_id = pkg_common_util.v_truck_shipmode_2 AND lt_invoice_det(i).lr_truck_invoice_identifier =pkg_common_util.v_truck_mainhaulage_mode
+							)
+						)
+			--SO
+			UNION ALL
+			SELECT  lt_invoice_det(i).lr_invoice_no,
+					tiic.carrier_id,
+					tip.container_no,
+					null,
+					tip.bl_no,
+					null,
+					tip.po_no,
+					lt_invoice_det(i).lr_inv_id,
+                    nvl(fn_ion_legal_entity(p_customer_code=>customer_code,P_MOT_ID=>lt_invoice_det(i).lr_ship_mode_id,P_SAIL_TYPE_ID=>lt_invoice_det(i).lr_sailtype_id,p_legal_entity=>lt_invoice_det(i).receiver_name),tip.ion),
+					tip.volume,
+					tip.weight,
+					tip.customer_order_no,
+					tip.customer_code,
+					null,
+					null,
+					tiic.inv_so_id,
+					CASE WHEN tip.so_no IS NULL THEN 'BLDEF'||ROW_NUMBER() OVER
+					(PARTITION BY tiic.invoice_no,tiic.inv_version,tiic.carrier_id
+					ORDER BY tiic.invoice_no,tiic.inv_version,tiic.carrier_id) END				,
+					--,tis.forwarder_code,
+					CASE WHEN tip.so_no IS NULL THEN 'CONDEF'||ROW_NUMBER() OVER
+					(PARTITION BY tiic.invoice_no,tiic.inv_version,tiic.carrier_id
+					ORDER BY tiic.invoice_no,tiic.inv_version,tiic.carrier_id) END,
+					null bl_shpmt_volume,
+					null bl_shpmt_weight,
+					tiic.inv_version,
+					null 									new_so_no,
+					tiic.so_no								inv_so_no,
+					tip.so_no								po_so_no,
+                    tip.source_system                                               source_system       --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+			FROM 	(
+					 SELECT * FROM t_inb_po WHERE active_status = pkg_common_util.g_active_sts
+					 AND  lt_invoice_det(i).lr_ship_mode_id = pkg_common_util.v_truck_shipmode_2
+					 AND lt_invoice_det(i).lr_truck_invoice_identifier =pkg_common_util.v_truck_pickup_mode
+					 ) tip,
+					t_inb_inv_so tiic
+			WHERE	tiic.inv_id = lt_invoice_det(i).lr_inv_id
+					AND tiic.invoice_no = lt_invoice_det(i).lr_invoice_no
+					AND tiic.carrier_id = lt_invoice_det(i).lr_carrier_id
+					AND tiic.inv_version = pkg_common_util.v_inb_inv_version_def
+					AND tiic.so_no = tip.so_no(+)
+					AND tiic.active_status = pkg_common_util.g_active_sts
+					AND lt_invoice_det(i).lr_ship_mode_id = pkg_common_util.v_truck_shipmode_2
+					AND lt_invoice_det(i).lr_truck_invoice_identifier =pkg_common_util.v_truck_pickup_mode
+				);
+        EXCEPTION
+		WHEN le_dml_errors THEN
+			 lv_error_count := SQL%BULK_EXCEPTIONS.count;
+			 lv_failed_count:=lt_invoice_det1.COUNT;
+             DBMS_OUTPUT.PUT_LINE('Error count '||lv_error_count);
+			 FOR i IN 1..lv_error_count
+			 LOOP
+					lv_failed_count:=lv_failed_count+1;
+					lt_invoice_det1.EXTEND;
+					lv_error_idx:=SQL%BULK_EXCEPTIONS(i).error_index;
+					lt_invoice_det1(lv_failed_count).lr_invoice_no 	:= lt_invoice_det(lv_error_idx).lr_invoice_no;
+					lt_invoice_det1(lv_failed_count).lr_inv_id 		:= lt_invoice_det(lv_error_idx).lr_inv_id;
+					lt_invoice_det1(lv_failed_count).lr_shiptype_id := lt_invoice_det(lv_error_idx).lr_shiptype_id;
+					lt_invoice_det1(lv_failed_count).lr_carrier_id 	:= lt_invoice_det(lv_error_idx).lr_carrier_id;
+					lt_invoice_det1(lv_failed_count).lr_shipment_date := lt_invoice_det(lv_error_idx).lr_shipment_date;
+
+					lt_invoice_det.DELETE(lv_error_idx);
+
+					lv_err_msg:='Problem During Inb Inv PO table Insertion t_inb_po_temp  For Invoice Number:'||lt_invoice_det1(lv_failed_count).lr_invoice_no||
+					            ' Invoice Id:'||lt_invoice_det1(lv_failed_count).lr_inv_id ||
+								' Carrier Id:'||lt_invoice_det1(lv_failed_count).lr_carrier_id||
+								' Shiptype Id:'|| lt_invoice_det1(lv_failed_count).lr_shiptype_id||
+								' Shipment Date:'||lt_invoice_det1(lv_failed_count).lr_shipment_date ||
+								' Error Message: ' || SQLERRM(-SQL%BULK_EXCEPTIONS(i).error_code)||dbms_utility.format_error_backtrace;
+
+					 pkg_common_util.pr_error_log
+					(
+						p_event_id        => gv_event_id,
+						p_invoice_no      => lt_invoice_det1(lv_failed_count).lr_invoice_no,
+                        p_carrier_id      => lt_invoice_det1(lv_failed_count).lr_carrier_id,
+						p_error_type      => pkg_common_util.v_technical_error,
+						p_error_process   => gv_invoice_logging,
+						p_log_level       => pkg_common_util.v_error_5,
+						p_log_message     => lv_err_msg,
+						p_created_by      => gv_proc_name||'.SP_COST_SPLITING_PO'
+					);
+			 END LOOP;
+
+
+        END;
+		COMMIT;
+
+        dbms_output.put_line('Line no: 437 Data inserted in to t_inb_po_temp.');
+		--Insert the data from temp to temp1 for further process and getting container id and bl ids
+			   --dest_ctry_id contains final_dest_ctry_id value
+		INSERT INTO t_inb_po_temp1
+		(
+			invoice_no,carrier_id,container_no,bl_no,po_no,inv_id,ion,volume,weight,
+			customer_order_no,customer_code,container_id,bl_id--,forwarder_code
+			,is_material_country,dest_ctry_id,so_inv_id,ship_mode_id,truck_invoice_identifier,so_no
+		)
+		SELECT  /*+parallel(4)*/
+				invoice_no,carrier_id,container_no,bl_no,po_no,inv_id,ion,volume,weight,
+				customer_order_no,customer_code,Max(container_id),Max(bl_id)--,forwarder_code
+				,is_material_country,dest_ctry_id,
+				MAX(so_inv_id),ship_mode_id,truck_invoice_identifier,so_no
+		FROM 	t_inb_po_temp
+		GROUP BY invoice_no,carrier_id,container_no,bl_no,po_no,inv_id,ion,volume,weight,
+				customer_order_no,customer_code--,forwarder_code
+				,is_material_country,dest_ctry_id,ship_mode_id,truck_invoice_identifier,so_no
+				;
+		COMMIT;
+
+        dbms_output.put_line('Line no: 458 Data inserted in to t_inb_po_temp1 without source_system.');
+
+        select COUNT(1) into v_count
+        from t_inb_po_temp1;
+
+        dbms_output.put_line('v_count before source_system==================>>'||v_count);
+
+        begin
+
+        --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+        update t_inb_po_temp1 a set
+        source_system = (select distinct source_system b from t_inb_po_temp b where a.invoice_no = b.invoice_no and a.po_no = b.po_no);
+
+        commit;
+        --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+
+
+        select COUNT(1) into v_count
+        from t_inb_po_temp1;
+
+        dbms_output.put_line('Line no: 458 Data inserted in to t_inb_po_temp1.');
+        dbms_output.put_line('v_count==================>>'||v_count);
+
+        exception when others then
+        dbms_output.put_line(sqlerrm);
+        end;
+	-- pkg_common_util.pr_error_log
+	-- (
+		-- p_event_id        => NULL,
+		-- p_error_type      => pkg_common_util.v_technical_error,
+		-- p_error_process   => 'INB_INVVFY',
+		-- p_log_level       => pkg_common_util.v_error_5,
+		-- p_log_message     => 'BULK COLLECT',
+		-- p_created_by      => 'COST_SPLIT'
+	-- );
+	--Assign Material Countries PO Missing Invoices
+	----<<WAVE2 Requirement >>----Dest ctry id contains final_dest_ctry_id value
+	FOR i IN (SELECT DISTINCT inv_id,invoice_no,carrier_id,dest_ctry_id FROM t_inb_po_temp1 WHERE is_material_country = pkg_common_util.g_active_sts AND (container_no LIKE 'CONDEF%' OR  bl_no LIKE 'BLDEF%'))
+	LOOP
+
+		lv_ion_miss_user_grp:=NULL;
+		BEGIN
+			SELECT /*+CACHE_RESULT*/ key_value INTO lv_ion_miss_user_grp
+			FROM   t_fia_config
+			WHERE  key_category ='PO_MISSING_USERS'
+				   AND key_name = (SELECT country_code FROM t_country WHERE country_id = i.dest_ctry_id);
+		EXCEPTION
+			WHEN OTHERS THEN
+				lv_ion_miss_user_grp:=gv_fip_team_group_id;
+		END ;
+		--Mapping is required for assigning invoices to market user group.
+		UPDATE  t_inb_invoice
+		SET	    status = pkg_common_util.g_po_missing_material_ctry,
+				invoice_status = pkg_common_util.v_assigned_status,
+				po_missing_date = SYSDATE,
+				modification_date = SYSDATE,
+				notify_retry_cnt = 0,
+				last_modified_by  = gv_proc_name,
+				market_user_grp_id = lv_ion_miss_user_grp,
+				invoice_owner_group = lv_ion_miss_user_grp
+		WHERE   inv_id = i.inv_id
+			    AND status = pkg_common_util.v_inb_inv_received_pdf
+			    AND job_id = pi_job_id;
+
+				COMMIT;
+dbms_output.put_line('512'||lv_ion_miss_user_grp);
+				--gv_fip_team_group_id
+				IF lv_ion_miss_user_grp <> gv_fip_team_group_id THEN
+					pkg_load_inbound_invoices.sp_notification_rec_insertion
+					(
+						pi_invoice_no				=> i.invoice_no,
+						pi_carrier_id				=> i.carrier_id,
+						pi_notification_category	=> pkg_common_util.v_inv_po_missing_material_ctry,
+						pi_notification_reason		=> 'PO Missing for Material Countries',
+						pi_market_user_id			=> lv_ion_miss_user_grp
+					);
+				END IF;
+				DELETE 	t_inb_po_temp1 WHERE inv_id = i.inv_id AND carrier_id = i.carrier_id;
+                --commented for testing purpose
+				COMMIT;
+	END LOOP;
+	lv_ion_miss_user_grp:=NULL;
+
+	--Getting the invoice related container information into inb_inv_po table
+
+	BEGIN
+		FORALL i IN 1..lt_invoice_det.COUNT SAVE EXCEPTIONS
+		--INSERT /*+APPEND_VALUES*/ INTO t_inb_inv_po
+		INSERT INTO t_inb_inv_po
+		(
+			inv_po_id, invoice_no, carrier_id, container_no, bl_no,
+			po_no, inv_id, ion, active_status, creation_date, volume,
+			weight, customer_order_no,customer_code,inv_version,
+			last_modified_by,modification_date,--,total_volume
+			--Phase II
+			so_no,
+            source_system        --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+		)
+		SELECT  /*+ALL_ROWS*/seq_inb_inv_po_id.nextval,lt_invoice_det(i).lr_invoice_no,tiic.carrier_id,
+				tiic.container_no,	tiic.bl_no,	tiic.po_no,lt_invoice_det(i).lr_inv_id,	tiic.ion,
+				pkg_common_util.g_active_sts,SYSDATE,tiic.volume,tiic.weight,
+				NVL(tiic.customer_order_no,gv_customer_order_no),NVL(tiic.customer_code,gv_customer_no),pkg_common_util.v_inb_inv_version_def,
+				gv_proc_name,SYSDATE--,
+				--SUM(tiic.volume) OVER (PARTITION BY tiic.container_no) total_volume
+				,
+				tiic.so_no,
+                source_system        --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+		FROM 	t_inb_po_temp1 tiic
+		WHERE	tiic.inv_id = lt_invoice_det(i).lr_inv_id
+				AND tiic.invoice_no = lt_invoice_det(i).lr_invoice_no
+				AND tiic.carrier_id = lt_invoice_det(i).lr_carrier_id;
+		COMMIT;
+    EXCEPTION
+		WHEN le_dml_errors THEN
+			 lv_error_count := SQL%BULK_EXCEPTIONS.count;
+			 lv_failed_count:=lt_invoice_det1.COUNT;
+
+			 FOR i IN 1..lv_error_count
+			 LOOP
+					lv_failed_count:=lv_failed_count+1;
+					lt_invoice_det1.EXTEND;
+					lv_error_idx:=SQL%BULK_EXCEPTIONS(i).error_index;
+                    dbms_output.put_line('Error in insert inv inb '||lt_invoice_det(lv_error_idx).lr_invoice_no);
+					lt_invoice_det1(lv_failed_count).lr_invoice_no 	:= lt_invoice_det(lv_error_idx).lr_invoice_no;
+					lt_invoice_det1(lv_failed_count).lr_inv_id 		:= lt_invoice_det(lv_error_idx).lr_inv_id;
+					lt_invoice_det1(lv_failed_count).lr_shiptype_id := lt_invoice_det(lv_error_idx).lr_shiptype_id;
+					lt_invoice_det1(lv_failed_count).lr_carrier_id 	:= lt_invoice_det(lv_error_idx).lr_carrier_id;
+					lt_invoice_det1(lv_failed_count).lr_shipment_date := lt_invoice_det(lv_error_idx).lr_shipment_date;
+
+					lt_invoice_det.DELETE(lv_error_idx);
+
+					lv_err_msg:='Problem During Inb Inv PO table Insertion  For Invoice Number:'||lt_invoice_det1(lv_failed_count).lr_invoice_no||
+					            ' Invoice Id:'||lt_invoice_det1(lv_failed_count).lr_inv_id ||
+								' Carrier Id:'||lt_invoice_det1(lv_failed_count).lr_carrier_id||
+								' Shiptype Id:'|| lt_invoice_det1(lv_failed_count).lr_shiptype_id||
+								' Shipment Date:'||lt_invoice_det1(lv_failed_count).lr_shipment_date ||
+								' Error Message: ' || SQLERRM(-SQL%BULK_EXCEPTIONS(i).error_code)||dbms_utility.format_error_backtrace;
+
+					 pkg_common_util.pr_error_log
+					(
+						p_event_id        => gv_event_id,
+						p_invoice_no      => lt_invoice_det1(lv_failed_count).lr_invoice_no,
+                        p_carrier_id      => lt_invoice_det1(lv_failed_count).lr_carrier_id,
+						p_error_type      => pkg_common_util.v_technical_error,
+						p_error_process   => gv_invoice_logging,
+						p_log_level       => pkg_common_util.v_error_5,
+						p_log_message     => lv_err_msg,
+						p_created_by      => gv_proc_name||'.SP_COST_SPLITING_PO'
+					);
+			 END LOOP;
+
+	END;
+	COMMIT;
+	----Getting the invoice related container line items information from container line table into inb_inv_po_line table
+	--CR98
+	BEGIN
+		FORALL i IN INDICES OF lt_invoice_det SAVE EXCEPTIONS
+		--INSERT /*+APPEND_VALUES*/ INTO t_inb_inv_po_line_item
+		INSERT INTO t_inb_inv_po_line_item
+		(
+			po_lne_itm_id, 			invoice_no, 			carrier_id,
+			bl_no, 					container_no, 			po_no,
+			cost_type_id, 			invoiced_cost, 			creation_date,
+			active_status,			inv_version,			inv_id,
+			currency_id,			inv_container_id,		oncarriage_trans_mode,
+			last_modified_by,		modification_date,		inv_po_id,material_tax_code,
+			so_no,
+            source_system        --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+		)
+		SELECT
+			seq_inb_inv_po_lne_itm_id.nextval inb_seq
+		 	,invoice_no,carrier_id,bl_no,container_no,po_no,
+			cost_type_id,CASE WHEN volume IS NULL THEN invoiced_cost ELSE  ROUND(((invoiced_cost)*(po_volume/volume)),2) END,sysdate,
+			pkg_common_util.g_active_sts,pkg_common_util.v_inb_inv_version_def,
+			lt_invoice_det(i).lr_inv_id,lt_invoice_det(i).lr_currency_id,
+			inv_cont_id,oncarriage_trans_mode,
+			gv_proc_name,SYSDATE,inv_po_id,material_tax_code,
+			so_no,
+            source_system        --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+		FROM
+		(
+		SELECT  tiic.invoice_no,tiic.carrier_id,
+				tip.bl_no,			tip.container_no,		tip.po_no,
+				tiic.cont_shpmt_volume,tip.volume po_volume,tiicli.invoiced_cost,
+				tiicli.cost_type_id,tiic.inv_cont_id,tiicli.oncarriage_trans_mode,
+				(select sum(volume) from t_inb_inv_po tips where tips.invoice_no = tip.invoice_no
+                AND tips.inv_version= pkg_common_util.v_inb_inv_version_def
+				AND tips.inv_version=tips.inv_version and tips.active_status=pkg_common_util.g_active_sts
+                AND tips.container_no = tip.container_no
+				AND tips.inv_id = tip.inv_id) volume,
+				tip.inv_po_id,
+				tiicli.material_tax_code,
+				tip.so_no,
+                tip.source_system        --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+		FROM 	t_inb_inv_po tip,
+				t_inb_inv_container tiic,
+				t_inb_inv_cont_line_item tiicli
+		WHERE	tiic.active_status = pkg_common_util.g_active_sts
+				AND tiic.inv_id = lt_invoice_det(i).lr_inv_id
+				AND tip.inv_id	  = lt_invoice_det(i).lr_inv_id
+				AND tiic.invoice_no = lt_invoice_det(i).lr_invoice_no
+				AND tiic.carrier_id = lt_invoice_det(i).lr_carrier_id
+				AND tip.invoice_no = lt_invoice_det(i).lr_invoice_no
+				AND tip.carrier_id = lt_invoice_det(i).lr_carrier_id
+                AND tiic.invoice_no = tip.invoice_no
+                AND tiic.carrier_id = tip.carrier_id
+				AND tiic.container_no = tip.container_no
+				AND tiic.inv_cont_id	= tiicli.inv_cont_id
+				AND tip.inv_id			= tiic.inv_id
+				AND tiic.inv_id			= tiicli.inv_id
+				AND	tiic.invoice_no		= tiicli.invoice_no
+				AND tiic.carrier_id		= tiicli.carrier_id
+				AND tip.active_status 	= pkg_common_util.g_active_sts
+				AND tiicli.active_status = pkg_common_util.g_active_sts
+				AND tiic.inv_version = pkg_common_util.v_inb_inv_version_def
+				AND tiicli.inv_version = pkg_common_util.v_inb_inv_version_def
+		)
+		COMMIT;
+    EXCEPTION
+		WHEN le_dml_errors THEN
+			 lv_error_count := SQL%BULK_EXCEPTIONS.count;
+			 lv_failed_count:= lt_invoice_det1.COUNT;
+
+			 FOR i IN 1..lv_error_count
+			 LOOP
+					lv_failed_count:=lv_failed_count+1;
+					lt_invoice_det1.EXTEND;
+					lv_error_idx:=SQL%BULK_EXCEPTIONS(i).error_index;
+					lt_invoice_det1(lv_failed_count).lr_invoice_no 	:= lt_invoice_det(lv_error_idx).lr_invoice_no;
+					lt_invoice_det1(lv_failed_count).lr_inv_id 		:= lt_invoice_det(lv_error_idx).lr_inv_id;
+					lt_invoice_det1(lv_failed_count).lr_shiptype_id := lt_invoice_det(lv_error_idx).lr_shiptype_id;
+					lt_invoice_det1(lv_failed_count).lr_carrier_id 	:= lt_invoice_det(lv_error_idx).lr_carrier_id;
+					lt_invoice_det1(lv_failed_count).lr_shipment_date := lt_invoice_det(lv_error_idx).lr_shipment_date;
+
+					lt_invoice_det.DELETE(lv_error_idx);
+
+					lv_err_msg:='Problem During Inb Inv PO table Insertion  FROM Container Line Invoice Number:'||lt_invoice_det1(lv_failed_count).lr_invoice_no||
+					            ' Invoice Id:'||lt_invoice_det1(lv_failed_count).lr_inv_id ||
+								' Carrier Id:'||lt_invoice_det1(lv_failed_count).lr_carrier_id||
+								' Shiptype Id:'||lt_invoice_det1(lv_failed_count).lr_shiptype_id  ||
+								' Shipment Date:'||lt_invoice_det1(lv_failed_count).lr_shipment_date ||
+								' Error Message: ' || SQLERRM(-SQL%BULK_EXCEPTIONS(i).error_code);
+					 pkg_common_util.pr_error_log
+					(
+						p_event_id        => gv_event_id,
+						p_invoice_no      => lt_invoice_det1(lv_failed_count).lr_invoice_no,
+                        p_carrier_id      => lt_invoice_det1(lv_failed_count).lr_carrier_id,
+						p_error_type      => pkg_common_util.v_technical_error,
+						p_error_process   => gv_invoice_logging,
+						p_log_level       => pkg_common_util.v_error_5,
+						p_log_message     => lv_err_msg,
+						p_created_by      => gv_proc_name||'.SP_COST_SPLITING_PO'
+					);
+			 END LOOP;
+	END;
+
+	----Getting the invoice related bl line items information from bl line table into inb_inv_po_line table
+	--Ship mode is air then use weight instead of volumn
+	--Ocean,Truck use volume and Air use weight
+	--CR98
+    --PRB0056230 : Added inv_id check in weight query. Also v_truck_shipmode_2 is added in weight query. It was v_air_shipmode_3 and v_truck_mainhaulage_mode which was wrong
+	BEGIN
+		FORALL i IN INDICES OF lt_invoice_det SAVE EXCEPTIONS
+		INSERT INTO t_inb_inv_po_line_item
+		(
+			po_lne_itm_id, 			invoice_no, 			carrier_id,
+			bl_no, 					container_no, 			po_no,
+			cost_type_id, 			invoiced_cost, 			creation_date,
+			active_status,			inv_version,			inv_id,
+			currency_id,			inv_bl_id,				oncarriage_trans_mode,
+			last_modified_by,		modification_date,		inv_po_id,
+			material_tax_code,		so_no,
+            source_system        --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+		)
+		SELECT
+			seq_inb_inv_po_lne_itm_id.nextval inb_seq
+		 	,invoice_no,carrier_id,bl_no,container_no,po_no,
+			cost_type_id,
+			--Shipmode is Air
+			CASE WHEN lt_invoice_det(i).lr_ship_mode_id = pkg_common_util.v_air_shipmode_3 THEN
+				CASE WHEN weight IS NULL THEN invoiced_cost ELSE  ROUND(((invoiced_cost)*(po_weight/weight)),2) END
+			--Ship mode is Truck and type is ST Second Leg (Main Hulage)
+            --PRB0057624 - Volume not null condition is added for Trunc main leg invoices
+			    WHEN lt_invoice_det(i).lr_ship_mode_id = pkg_common_util.v_truck_shipmode_2
+                     AND lt_invoice_det(i).lr_truck_invoice_identifier = pkg_common_util.v_truck_mainhaulage_mode
+                     AND volume IS NOT NULL
+				THEN ROUND(((invoiced_cost)*(po_volume/po_sum)),2)
+
+			ELSE
+				CASE WHEN volume IS NULL THEN invoiced_cost ELSE  ROUND(((invoiced_cost)*(po_volume/volume)),2) END
+			END
+			,sysdate,
+			pkg_common_util.g_active_sts,pkg_common_util.v_inb_inv_version_def,
+			lt_invoice_det(i).lr_inv_id,
+			lt_invoice_det(i).lr_currency_id,
+			inv_bl_id,oncarriage_trans_mode,gv_proc_name,SYSDATE,inv_po_id,
+			material_tax_code,
+			so_no,
+            source_system        --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+		FROM
+		(
+		SELECT  /*+PARALLEL(3)*/ tiic.invoice_no,tiic.carrier_id,
+				tip.bl_no,			tip.container_no,		tip.po_no,
+				tiic.bl_shpmt_volume,tip.volume po_volume,tiicli.invoiced_cost,
+				tiicli.cost_type_id,tiic.inv_bl_id,tiicli.oncarriage_trans_mode,
+				(select sum(volume) from t_inb_inv_po tips where tips.invoice_no = tip.invoice_no
+                AND tips.inv_version= pkg_common_util.v_inb_inv_version_def AND tips.inv_version=tip.inv_version and tips.active_status=pkg_common_util.g_active_sts
+                AND tips.bl_no = tip.bl_no
+				AND tips.inv_id = tip.inv_id) volume,
+				tip.inv_po_id,
+				tiicli.material_tax_code,
+				so_no,
+				(
+					select sum(weight) from t_inb_inv_po tips where tips.invoice_no = tip.invoice_no
+					AND tips.inv_version= pkg_common_util.v_inb_inv_version_def AND tips.inv_version=tip.inv_version and tips.active_status=pkg_common_util.g_active_sts
+					AND tips.bl_no = tip.bl_no
+                    AND tips.inv_id = tip.inv_id
+				) weight,
+				tip.weight po_weight,
+				tiicli.volume line_item_volumn,
+				(SELECT sum(inb_po.volume) FROM t_inb_po inb_po where inb_po.bl_no = tip.bl_no and inb_po.active_status = pkg_common_util.g_active_sts) po_sum,
+                tip.source_system        --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+		FROM 	t_inb_inv_po tip,
+				t_inb_inv_bl tiic,
+				t_inb_inv_bl_line_item tiicli
+		WHERE	tiicli.inv_id = lt_invoice_det(i).lr_inv_id
+		        AND tiic.inv_id = lt_invoice_det(i).lr_inv_id
+				AND tip.inv_id	  = lt_invoice_det(i).lr_inv_id
+				AND tiic.active_status = pkg_common_util.g_active_sts
+				AND tiic.invoice_no = lt_invoice_det(i).lr_invoice_no
+				AND tiic.carrier_id = lt_invoice_det(i).lr_carrier_id
+				AND tip.invoice_no = lt_invoice_det(i).lr_invoice_no
+				AND tip.carrier_id = lt_invoice_det(i).lr_carrier_id
+				AND tiic.bl_no = tip.bl_no
+                AND tiic.invoice_no = tip.invoice_no
+                AND tiic.carrier_id = tip.carrier_id
+				AND tiic.inv_bl_id		= tiicli.inv_bl_id
+				AND tiic.inv_id			= tiicli.inv_id
+				AND tiic.inv_id			= tip.inv_id
+				AND	tiic.invoice_no		= tiicli.invoice_no
+				AND tiic.carrier_id		= tiicli.carrier_id
+				AND tip.active_status = pkg_common_util.g_active_sts
+				AND tiicli.active_status = pkg_common_util.g_active_sts
+				AND tiic.inv_version = pkg_common_util.v_inb_inv_version_def
+				AND tiicli.inv_version = pkg_common_util.v_inb_inv_version_def
+		);
+		COMMIT;
+    EXCEPTION
+		WHEN le_dml_errors THEN
+			 lv_error_count := SQL%BULK_EXCEPTIONS.count;
+			 lv_failed_count:= lt_invoice_det1.COUNT;
+
+			 FOR i IN 1..lv_error_count
+			 LOOP
+					lv_failed_count:=lv_failed_count+1;
+					lt_invoice_det1.EXTEND;
+					lv_error_idx:=SQL%BULK_EXCEPTIONS(i).error_index;
+					lt_invoice_det1(lv_failed_count).lr_invoice_no 	:= lt_invoice_det(lv_error_idx).lr_invoice_no;
+					lt_invoice_det1(lv_failed_count).lr_inv_id 		:= lt_invoice_det(lv_error_idx).lr_inv_id;
+					lt_invoice_det1(lv_failed_count).lr_shiptype_id := lt_invoice_det(lv_error_idx).lr_shiptype_id;
+					lt_invoice_det1(lv_failed_count).lr_carrier_id 	:= lt_invoice_det(lv_error_idx).lr_carrier_id;
+					lt_invoice_det1(lv_failed_count).lr_shipment_date := lt_invoice_det(lv_error_idx).lr_shipment_date;
+
+					lt_invoice_det.DELETE(lv_error_idx);
+
+					lv_err_msg:='Problem During Inb Inv PO table Insertion  FROM BL Line Invoice Number:'||lt_invoice_det1(lv_failed_count).lr_invoice_no||
+					            ' Invoice Id:'||lt_invoice_det1(lv_failed_count).lr_inv_id ||
+								' Carrier Id:'||lt_invoice_det1(lv_failed_count).lr_carrier_id||
+								' Shiptype Id:'||lt_invoice_det1(lv_failed_count).lr_shiptype_id||
+								' Shipment Date:'||lt_invoice_det1(lv_failed_count).lr_shipment_date ||
+								' Error Message: ' || SQLERRM(-SQL%BULK_EXCEPTIONS(i).error_code);
+					 pkg_common_util.pr_error_log
+					(
+						p_event_id        => gv_event_id,
+						p_invoice_no      => lt_invoice_det1(lv_failed_count).lr_invoice_no,
+                        p_carrier_id      => lt_invoice_det1(lv_failed_count).lr_carrier_id,
+						p_error_type      => pkg_common_util.v_technical_error,
+						p_error_process   => gv_invoice_logging,
+						p_log_level       => pkg_common_util.v_error_5,
+						p_log_message     => lv_err_msg,
+						p_created_by      => gv_proc_name||'.SP_COST_SPLITING_PO'
+					);
+			 END LOOP;
+	END;
+
+	----Getting the invoice related bl line items information from bl line table into inb_inv_po_line table
+	--Ship mode is air then use weight instead of volumn
+	--Ocean,Truck use volume and Air use weight
+	--CR98
+	BEGIN
+		FORALL i IN INDICES OF lt_invoice_det SAVE EXCEPTIONS
+		INSERT INTO t_inb_inv_po_line_item
+		(
+			po_lne_itm_id, 			invoice_no, 			carrier_id,
+			bl_no, 					container_no, 			po_no,
+			cost_type_id, 			invoiced_cost, 			creation_date,
+			active_status,			inv_version,			inv_id,
+			currency_id,			inv_bl_id,				oncarriage_trans_mode,
+			last_modified_by,		modification_date,		inv_po_id,
+			material_tax_code,		so_no,
+            source_system        --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+		)
+		SELECT
+			seq_inb_inv_po_lne_itm_id.nextval inb_seq
+		 	,invoice_no,carrier_id,bl_no,container_no,po_no,
+			cost_type_id,
+			--SO Line item Volume to split cost of POs
+			CASE WHEN volume IS NULL THEN invoiced_cost ELSE  ROUND(((invoiced_cost)*(po_volume/volume)),2) END
+			,sysdate,
+			pkg_common_util.g_active_sts,pkg_common_util.v_inb_inv_version_def,
+			lt_invoice_det(i).lr_inv_id,
+			lt_invoice_det(i).lr_currency_id,
+			inv_bl_id,oncarriage_trans_mode,gv_proc_name,SYSDATE,inv_po_id,
+			material_tax_code,
+			so_no,
+            source_system        --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+		FROM
+		(
+		SELECT  /*+PARALLEL(3)*/ tiic.invoice_no,tiic.carrier_id,
+				tip.bl_no,			tip.container_no,		tip.po_no,
+				null bl_shpmt_volume,tip.volume po_volume,tiicli.invoiced_cost,
+				tiicli.cost_type_id,null inv_bl_id,null oncarriage_trans_mode,
+             (select sum(volume) from t_inb_inv_po tips where tips.invoice_no = tip.invoice_no
+                AND tips.inv_version= pkg_common_util.v_inb_inv_version_def AND tips.inv_version=tips.inv_version and tips.active_status=pkg_common_util.g_active_sts
+                AND tips.so_no = tip.so_no
+				AND tips.inv_id = tip.inv_id ) volume,
+				tip.inv_po_id,
+				tiicli.material_tax_code,
+				tip.so_no,
+				tip.weight po_weight,
+				tiic.inv_so_id,
+				tiicli.volume line_item_volumn,
+                tip.source_system source_system            --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+		FROM 	t_inb_inv_po tip,
+				t_inb_inv_so tiic,
+				t_inb_inv_so_line_item tiicli
+		WHERE	tiicli.inv_id = lt_invoice_det(i).lr_inv_id
+		        AND tiic.active_status = pkg_common_util.g_active_sts
+				AND tiic.invoice_no = lt_invoice_det(i).lr_invoice_no
+				AND tiic.inv_id = lt_invoice_det(i).lr_inv_id
+				AND tiic.carrier_id = lt_invoice_det(i).lr_carrier_id
+				AND tip.inv_id	  = lt_invoice_det(i).lr_inv_id
+				AND tip.invoice_no = lt_invoice_det(i).lr_invoice_no
+				AND tip.carrier_id = lt_invoice_det(i).lr_carrier_id
+				AND tiic.so_no = tip.so_no
+                AND tiic.invoice_no = tip.invoice_no
+                AND tiic.carrier_id = tip.carrier_id
+				AND tiic.inv_so_id		= tiicli.inv_so_id
+				AND tiic.inv_id			= tiicli.inv_id
+				AND tiic.inv_id			= tip.inv_id
+				AND	tiic.invoice_no		= tiicli.invoice_no
+				AND tiic.carrier_id		= tiicli.carrier_id
+				AND tip.active_status = pkg_common_util.g_active_sts
+				AND tiicli.active_status = pkg_common_util.g_active_sts
+				AND tiic.inv_version = pkg_common_util.v_inb_inv_version_def
+				AND tiicli.inv_version = pkg_common_util.v_inb_inv_version_def
+		);
+		COMMIT;
+    EXCEPTION
+		WHEN le_dml_errors THEN
+			 lv_error_count := SQL%BULK_EXCEPTIONS.count;
+			 lv_failed_count:= lt_invoice_det1.COUNT;
+
+			 FOR i IN 1..lv_error_count
+			 LOOP
+					lv_failed_count:=lv_failed_count+1;
+					lt_invoice_det1.EXTEND;
+					lv_error_idx:=SQL%BULK_EXCEPTIONS(i).error_index;
+					lt_invoice_det1(lv_failed_count).lr_invoice_no 	:= lt_invoice_det(lv_error_idx).lr_invoice_no;
+					lt_invoice_det1(lv_failed_count).lr_inv_id 		:= lt_invoice_det(lv_error_idx).lr_inv_id;
+					lt_invoice_det1(lv_failed_count).lr_shiptype_id := lt_invoice_det(lv_error_idx).lr_shiptype_id;
+					lt_invoice_det1(lv_failed_count).lr_carrier_id 	:= lt_invoice_det(lv_error_idx).lr_carrier_id;
+					lt_invoice_det1(lv_failed_count).lr_shipment_date := lt_invoice_det(lv_error_idx).lr_shipment_date;
+
+					lt_invoice_det.DELETE(lv_error_idx);
+
+					lv_err_msg:='Problem During Inb Inv PO table Insertion  FROM BL Line Invoice Number:'||lt_invoice_det1(lv_failed_count).lr_invoice_no||
+					            ' Invoice Id:'||lt_invoice_det1(lv_failed_count).lr_inv_id ||
+								' Carrier Id:'||lt_invoice_det1(lv_failed_count).lr_carrier_id||
+								' Shiptype Id:'||lt_invoice_det1(lv_failed_count).lr_shiptype_id||
+								' Shipment Date:'||lt_invoice_det1(lv_failed_count).lr_shipment_date ||
+								' Error Message: ' || SQLERRM(-SQL%BULK_EXCEPTIONS(i).error_code);
+					 pkg_common_util.pr_error_log
+					(
+						p_event_id        => gv_event_id,
+						p_invoice_no      => lt_invoice_det1(lv_failed_count).lr_invoice_no,
+                        p_carrier_id      => lt_invoice_det1(lv_failed_count).lr_carrier_id,
+						p_error_type      => pkg_common_util.v_technical_error,
+						p_error_process   => gv_invoice_logging,
+						p_log_level       => pkg_common_util.v_error_5,
+						p_log_message     => lv_err_msg,
+						p_created_by      => gv_proc_name||'.SP_COST_SPLITING_PO'
+					);
+			 END LOOP;
+	END;
+	--Default Rounding PO Generation Process started
+	--If there is deviation in invoiced cost and po cost then we will create default po for this deviated value
+	/*
+		Instead of creating new columns in global temporary table we are using below columns for further purpose
+		customer_no -- is used for container id
+		final_dest_ctry_id -- is used for currency id
+		notify_party_name  -- is oncarriage trans mode
+	*/
+
+	FORALL i IN INDICES OF lt_invoice_det
+	INSERT INTO t_global_inv_cost_split_temp
+	(
+		invoice_no,carrier_id,container_no,cost,cost_type_id,invoice_id,customer_no,
+		final_dest_ctry_id,notify_party_name,bl_no,po_no,inv_po_id,
+		material_tax_code,
+		--Phase II
+		ship_mode_id,
+		truck_invoice_identifier,
+		so_no
+	)
+	SELECT indet.invoice_no,indet.carrier_id,indet.container_no,tiili.invoiced_cost-indet.po_cost,indet.cost_type_id,
+		   lt_invoice_det(i).lr_inv_id,tiili.inv_cont_id,
+		   lt_invoice_det(i).lr_currency_id,tiili.oncarriage_trans_mode,indet.bl_no,
+		   pkg_common_util.g_dflt_po||ROW_NUMBER() OVER (PARTITION BY indet.invoice_no,indet.carrier_id ORDER BY indet.invoice_no,indet.carrier_id),
+		   seq_inb_inv_po_id.nextval,
+		   tiili.material_tax_code,
+		   lt_invoice_det(i).lr_ship_mode_id,
+		   lt_invoice_det(i).lr_truck_invoice_identifier,
+		   indet.so_no
+	FROM
+	(
+		SELECT
+		       inv_id,invoice_no,carrier_id,cost_type_id,container_no,SUM(NVL(invoiced_cost,0)) po_cost,
+			   MAX(bl_no) bl_no,
+			   MAX(so_no) so_no
+		FROM	t_inb_inv_po_line_item
+		WHERE   inv_id = lt_invoice_det(i).lr_inv_id
+		        AND invoice_no = lt_invoice_det(i).lr_invoice_no
+				AND carrier_id = lt_invoice_det(i).lr_carrier_id
+				AND active_status = pkg_common_util.g_active_sts
+		GROUP BY inv_id,invoice_no,carrier_id,cost_type_id,container_no
+	) indet,t_inb_inv_cont_line_item tiili
+	WHERE indet.inv_id = tiili.inv_id
+		  AND tiili.inv_id = lt_invoice_det(i).lr_inv_id
+	      AND indet.invoice_no = tiili.invoice_no
+		  AND indet.carrier_id = tiili.carrier_id
+		  AND indet.cost_type_id = tiili.cost_type_id
+		  AND indet.container_no = tiili.container_no
+		  AND tiili.invoiced_cost<>indet.po_cost
+		  AND tiili.inv_version = pkg_common_util.v_inb_inv_version_def
+		  ;
+
+	COMMIT;
+
+    --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+    update t_global_inv_cost_split_temp a set
+    a.source_system = (select b.source_system from t_inb_inv_po_line_item b where b.invoice_no = a.invoice_no and b.inv_po_id = a.inv_po_id);
+    --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+    commit;
+
+	gv_po_cnt:=0;
+
+	EXECUTE IMMEDIATE 'TRUNCATE TABLE t_global_inv_cost_split_temp1';
+	--Default PO Rounding Generation per Container
+
+	SELECT	invoice_no, carrier_id,invoice_id inv_id,null  gl_acct_no, pkg_common_util.g_rounding_costtype_id,
+			container_no, bl_no, po_no, ion,null process_type, cost,
+			shiptype_id, notify_party_name, notify_city, final_dest_ctry_id,customer_no role_id,
+			inv_po_id,material_tax_code,
+			ship_mode_id,truck_invoice_identifier,so_no,NULL sail_type_id,null legal_entity,
+            source_system            --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+			BULK COLLECT INTO lv_gl_acct_up
+    FROM 	t_global_inv_cost_split_temp;
+
+	--Container
+	--Rounding PO Record insert into Invoice PO Level, in order to solve the problem in SAP
+	--CR98
+	BEGIN
+		FORALL i IN 1..lv_gl_acct_up.COUNT SAVE EXCEPTIONS
+		--INSERT /*+APPEND_VALUES*/ INTO t_inb_inv_po
+		INSERT INTO t_inb_inv_po
+		(
+			inv_po_id, inv_id, invoice_no, carrier_id, inv_version,
+			container_no, bl_no, po_no, ion, customer_order_no, customer_code,
+			weight, volume, total_volume, total_volume_percent,
+			active_status, creation_date, modification_date, last_modified_by,
+			so_no
+            --source_system            --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+		)
+		VALUES
+		(
+			lv_gl_acct_up(i).gv_inv_po_id,lv_gl_acct_up(i).gv_inv_id,lv_gl_acct_up(i).gv_invoice_no,
+			lv_gl_acct_up(i).gv_carrier_id,pkg_common_util.v_inb_inv_version_def,
+			lv_gl_acct_up(i).gv_container_no,lv_gl_acct_up(i).gv_bl_no,
+			lv_gl_acct_up(i).gv_po_no,
+			(
+			 SELECT MAX(tt.ion) FROM t_inb_inv_po tt WHERE tt.invoice_no=lv_gl_acct_up(i).gv_invoice_no
+			 AND tt.carrier_id =lv_gl_acct_up(i).gv_carrier_id AND tt.inv_version=pkg_common_util.v_inb_inv_version_def
+			 AND tt.active_status= pkg_common_util.g_active_sts
+			 AND tt.inv_id = lv_gl_acct_up(i).gv_inv_id
+			),	gv_customer_order_no,gv_customer_no,0,0,null,null,
+			pkg_common_util.g_active_sts,SYSDATE,SYSDATE,gv_proc_name,
+			lv_gl_acct_up(i).gv_so_no
+            --lv_gl_acct_up(i).source_system            --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+		);
+		COMMIT;
+
+	EXCEPTION
+		WHEN le_dml_errors THEN
+			 lv_error_count := SQL%BULK_EXCEPTIONS.count;
+			 lv_failed_count:= lt_invoice_det1.COUNT;
+
+			 FOR i IN 1..lv_error_count
+			 LOOP
+					lv_failed_count:=lv_failed_count+1;
+					lt_invoice_det1.EXTEND;
+					lv_error_idx:=SQL%BULK_EXCEPTIONS(i).error_index;
+					lt_invoice_det1(lv_failed_count).lr_invoice_no 	:= lv_gl_acct_up(lv_error_idx).gv_invoice_no;
+
+					lt_invoice_det1(lv_failed_count).lr_carrier_id 	:= lv_gl_acct_up(lv_error_idx).gv_carrier_id;
+
+					lt_invoice_det1(lv_failed_count).lr_inv_id 	:= lv_gl_acct_up(lv_error_idx).gv_inv_id;
+
+					lv_err_msg:='Problem During Inb Inv PO table Insertion  FROM Container related PO Rounding Invoice Number:'||lt_invoice_det1(lv_failed_count).lr_invoice_no||
+								' Carrier Id:'||lt_invoice_det1(lv_failed_count).lr_carrier_id ||
+								' Error Message: ' || SQLERRM(-SQL%BULK_EXCEPTIONS(i).error_code);
+					 pkg_common_util.pr_error_log
+					(
+						p_event_id        => gv_event_id,
+						p_error_type      => pkg_common_util.v_technical_error,
+						p_error_process   => gv_invoice_logging,
+						p_log_level       => pkg_common_util.v_error_5,
+						p_log_message     => lv_err_msg,
+						p_created_by      => gv_proc_name||'.SP_COST_SPLITING_PO'
+					);
+			 END LOOP;
+	END;
+    COMMIT;
+	--CR98
+	BEGIN
+		FORALL i IN 1..lv_gl_acct_up.COUNT SAVE EXCEPTIONS
+		INSERT INTO t_inb_inv_po_line_item
+		(
+			po_lne_itm_id, invoice_no, carrier_id, bl_no, container_no, po_no,cost_type_id ,
+			invoiced_cost, creation_date, active_status,inv_version,inv_id,inv_container_id,
+			currency_id,oncarriage_trans_mode,last_modified_by,modification_date,
+			inv_po_id, material_tax_code,so_no
+		)
+		values(SEQ_INB_INV_PO_LNE_ITM_ID.NEXTVAL,lv_gl_acct_up(i).gv_invoice_no,lv_gl_acct_up(i).gv_carrier_id,
+				lv_gl_acct_up(i).gv_bl_no,lv_gl_acct_up(i).gv_container_no,lv_gl_acct_up(i).gv_po_no,
+				lv_gl_acct_up(i).gv_cost_type_id,lv_gl_acct_up(i).gv_cost,sysdate,pkg_common_util.g_active_sts,
+				pkg_common_util.v_inb_inv_version_def,lv_gl_acct_up(i).gv_inv_id,lv_gl_acct_up(i).gv_role_id,
+				lv_gl_acct_up(i).gv_final_dest_ctry_id,lv_gl_acct_up(i).gv_notify_party_name,
+				gv_proc_name,SYSDATE,lv_gl_acct_up(i).gv_inv_po_id,
+				lv_gl_acct_up(i).gv_material_tax_code,
+				lv_gl_acct_up(i).gv_so_no
+		);
+		COMMIT;
+	EXCEPTION
+		WHEN le_dml_errors THEN
+			 lv_error_count := SQL%BULK_EXCEPTIONS.count;
+			 lv_failed_count:= lt_invoice_det1.COUNT;
+
+			 FOR i IN 1..lv_error_count
+			 LOOP
+					lv_failed_count:=lv_failed_count+1;
+					lt_invoice_det1.EXTEND;
+					lv_error_idx:=SQL%BULK_EXCEPTIONS(i).error_index;
+					lt_invoice_det1(lv_failed_count).lr_invoice_no 	:= lv_gl_acct_up(lv_error_idx).gv_invoice_no;
+					lt_invoice_det1(lv_failed_count).lr_carrier_id 	:= lv_gl_acct_up(lv_error_idx).gv_carrier_id;
+					lt_invoice_det1(lv_failed_count).lr_inv_id 		:= lv_gl_acct_up(lv_error_idx).gv_inv_id;
+
+					lv_err_msg:='Problem During Inb Inv PO Line table Insertion  FROM Container Line table for po rounding Invoice Number:'||lt_invoice_det1(lv_failed_count).lr_invoice_no||
+								' Carrier Id:'||lt_invoice_det1(lv_failed_count).lr_carrier_id ||
+								' Error Message: ' || SQLERRM(-SQL%BULK_EXCEPTIONS(i).error_code);
+					 pkg_common_util.pr_error_log
+					(
+						p_event_id        => gv_event_id,
+						p_invoice_no      => lt_invoice_det1(lv_failed_count).lr_invoice_no,
+                        p_carrier_id      => lt_invoice_det1(lv_failed_count).lr_carrier_id,
+						p_error_type      => pkg_common_util.v_technical_error,
+						p_error_process   => gv_invoice_logging,
+						p_log_level       => pkg_common_util.v_error_5,
+						p_log_message     => lv_err_msg,
+						p_created_by      => gv_proc_name||'.SP_COST_SPLITING_PO'
+					);
+			 END LOOP;
+
+	END;
+
+	EXECUTE IMMEDIATE 'TRUNCATE TABLE t_global_inv_cost_split_temp';
+
+	--BL Level PO record rounding
+	--If there is deviation in invoiced cost and po cost then we will create default po for this deviated value
+	FORALL i IN INDICES OF  lt_invoice_det
+	INSERT INTO t_global_inv_cost_split_temp
+	(
+		invoice_no,carrier_id,bl_no,cost,cost_type_id,customer_no,
+		final_dest_ctry_id,notify_party_name,container_no,po_no,
+		invoice_id,inv_po_id,material_tax_code,
+		--Phase II
+		ship_mode_id,
+		truck_invoice_identifier,
+		so_no
+	)
+	SELECT indet.invoice_no,indet.carrier_id,indet.bl_no,tiili.invoiced_cost-indet.po_cost,indet.cost_type_id,
+		   tiili.inv_bl_id,
+		   lt_invoice_det(i).lr_currency_id,tiili.oncarriage_trans_mode,
+		   indet.container_no,
+		   pkg_common_util.g_dflt_po||ROW_NUMBER() OVER (PARTITION BY indet.invoice_no,indet.carrier_id ORDER BY indet.invoice_no,indet.carrier_id)||'0',
+		   lt_invoice_det(i).lr_inv_id,
+		   seq_inb_inv_po_id.nextval,
+		   tiili.material_tax_code,
+		   lt_invoice_det(i).lr_ship_mode_id,
+		   lt_invoice_det(i).lr_truck_invoice_identifier,
+		   indet.so_no
+    FROM
+	(
+		SELECT
+		       inv_id,invoice_no,carrier_id,cost_type_id,bl_no,SUM(NVL(invoiced_cost,0)) po_cost,
+			   MAX(container_no) container_no,
+			   MAX(so_no)		 so_no
+		FROM	t_inb_inv_po_line_item
+		WHERE	inv_id = lt_invoice_det(i).lr_inv_id
+		        AND invoice_no = lt_invoice_det(i).lr_invoice_no
+				AND carrier_id = lt_invoice_det(i).lr_carrier_id
+				AND active_status = pkg_common_util.g_active_sts
+		GROUP BY inv_id,invoice_no,carrier_id,cost_type_id,bl_no
+	) indet,t_inb_inv_bl_line_item tiili
+	WHERE indet.inv_id = tiili.inv_id
+		  AND tiili.inv_id = lt_invoice_det(i).lr_inv_id
+	      AND indet.invoice_no = tiili.invoice_no
+		  AND indet.carrier_id = tiili.carrier_id
+		  AND indet.cost_type_id = tiili.cost_type_id
+		  AND indet.bl_no = tiili.bl_no
+		  AND tiili.invoiced_cost<>indet.po_cost
+		  AND tiili.inv_version = pkg_common_util.v_inb_inv_version_def;
+
+	COMMIT;
+
+	lv_gl_acct_up.DELETE;
+
+	SELECT	invoice_no, carrier_id,invoice_id inv_id,null  gl_acct_no, pkg_common_util.g_rounding_costtype_id,
+			container_no, bl_no, po_no, ion,null process_type, cost,
+			shiptype_id, notify_party_name, notify_city, final_dest_ctry_id,customer_no role_id,
+			inv_po_id,material_tax_code,ship_mode_id,truck_invoice_identifier,so_no,NULL sail_type_id,null legal_entity,
+            source_system            --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+			BULK COLLECT INTO lv_gl_acct_up
+    FROM 	t_global_inv_cost_split_temp;
+
+	--Default PO Generation per BL if deviation exists
+	--BL
+	--Rounding PO Record insert into Invoice PO Level, in order to solve the problem in SAP
+	--CR98
+	BEGIN
+		FORALL i IN 1..lv_gl_acct_up.COUNT SAVE EXCEPTIONS
+		INSERT /*+APPEND_VALUES*/ INTO t_inb_inv_po
+		--INSERT  INTO t_inb_inv_po
+		(
+			inv_po_id, inv_id, invoice_no, carrier_id, inv_version,
+			container_no, bl_no, po_no, ion, customer_order_no, customer_code,
+			weight, volume, total_volume, total_volume_percent,
+			active_status, creation_date, modification_date, last_modified_by,
+			so_no,
+            source_system            --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+		)
+		VALUES
+		(
+			lv_gl_acct_up(i).gv_inv_po_id,lv_gl_acct_up(i).gv_inv_id,lv_gl_acct_up(i).gv_invoice_no,
+			lv_gl_acct_up(i).gv_carrier_id,pkg_common_util.v_inb_inv_version_def,
+			lv_gl_acct_up(i).gv_container_no,lv_gl_acct_up(i).gv_bl_no,
+			lv_gl_acct_up(i).gv_po_no,
+			(
+			 SELECT MAX(ion) FROM t_inb_inv_po tt WHERE tt.invoice_no=lv_gl_acct_up(i).gv_invoice_no
+			 AND tt.carrier_id =lv_gl_acct_up(i).gv_carrier_id AND tt.inv_version=pkg_common_util.v_inb_inv_version_def
+			 AND tt.active_status= pkg_common_util.g_active_sts
+			 AND tt.inv_id = lv_gl_acct_up(i).gv_inv_id
+			),	gv_customer_order_no,gv_customer_no,0,0,null,null,
+			pkg_common_util.g_active_sts,SYSDATE,SYSDATE,gv_proc_name,
+			lv_gl_acct_up(i).gv_so_no,
+            lv_gl_acct_up(i).source_system            --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+		);
+
+	EXCEPTION
+		WHEN le_dml_errors THEN
+			 lv_error_count := SQL%BULK_EXCEPTIONS.count;
+			 lv_failed_count:= lt_invoice_det1.COUNT;
+
+			 FOR i IN 1..lv_error_count
+			 LOOP
+					lv_failed_count:=lv_failed_count+1;
+					lt_invoice_det1.EXTEND;
+					lv_error_idx:=SQL%BULK_EXCEPTIONS(i).error_index;
+					lt_invoice_det1(lv_failed_count).lr_invoice_no 	:= lv_gl_acct_up(lv_error_idx).gv_invoice_no;
+
+					lt_invoice_det1(lv_failed_count).lr_carrier_id 	:= lv_gl_acct_up(lv_error_idx).gv_carrier_id;
+					lt_invoice_det1(lv_failed_count).lr_inv_id 		:= lv_gl_acct_up(lv_error_idx).gv_inv_id;
+
+					lv_err_msg:='Problem During Inb Inv PO table Insertion  FROM BL related PO Rounding Invoice Number:'||lt_invoice_det1(lv_failed_count).lr_invoice_no||
+								' Carrier Id:'||lt_invoice_det1(lv_failed_count).lr_carrier_id ||
+								' Error Message: ' || SQLERRM(-SQL%BULK_EXCEPTIONS(i).error_code);
+					 pkg_common_util.pr_error_log
+					(
+						p_event_id        => gv_event_id,
+						p_error_type      => pkg_common_util.v_technical_error,
+						p_error_process   => gv_invoice_logging,
+						p_log_level       => pkg_common_util.v_error_5,
+						p_log_message     => lv_err_msg,
+						p_created_by      => gv_proc_name||'.SP_COST_SPLITING_PO'
+					);
+			 END LOOP;
+	END;
+    COMMIT;
+	--CR98
+	BEGIN
+		FORALL i IN 1..lv_gl_acct_up.COUNT SAVE EXCEPTIONS
+		--INSERT /*+APPEND_VALUES*/ INTO t_inb_inv_po_line_item
+		INSERT INTO t_inb_inv_po_line_item
+		(
+			po_lne_itm_id, invoice_no, carrier_id, bl_no, container_no, po_no,cost_type_id ,
+			invoiced_cost, creation_date, active_status,inv_version,currency_id,inv_bl_id,
+			oncarriage_trans_mode,last_modified_by,modification_date,
+			inv_id,inv_po_id,material_tax_code,so_no
+		)
+		values(SEQ_INB_INV_PO_LNE_ITM_ID.NEXTVAL,lv_gl_acct_up(i).gv_invoice_no,lv_gl_acct_up(i).gv_carrier_id,
+				lv_gl_acct_up(i).gv_bl_no,lv_gl_acct_up(i).gv_container_no,lv_gl_acct_up(i).gv_po_no,
+				lv_gl_acct_up(i).gv_cost_type_id,lv_gl_acct_up(i).gv_cost,sysdate,pkg_common_util.g_active_sts,
+				pkg_common_util.v_inb_inv_version_def,lv_gl_acct_up(i).gv_final_dest_ctry_id,lv_gl_acct_up(i).gv_role_id,
+				lv_gl_acct_up(i).gv_notify_party_name,gv_proc_name,SYSDATE,lv_gl_acct_up(i).gv_inv_id,
+				lv_gl_acct_up(i).gv_inv_po_id,
+				lv_gl_acct_up(i).gv_material_tax_code,
+				lv_gl_acct_up(i).gv_so_no
+		);
+
+	EXCEPTION
+		WHEN le_dml_errors THEN
+			 lv_error_count := SQL%BULK_EXCEPTIONS.count;
+			 lv_failed_count:= lt_invoice_det1.COUNT;
+
+			 FOR i IN 1..lv_error_count
+			 LOOP
+					lv_failed_count:=lv_failed_count+1;
+					lt_invoice_det1.EXTEND;
+					lv_error_idx:=SQL%BULK_EXCEPTIONS(i).error_index;
+					lt_invoice_det1(lv_failed_count).lr_invoice_no 	:= lv_gl_acct_up(lv_error_idx).gv_invoice_no;
+
+					lt_invoice_det1(lv_failed_count).lr_carrier_id 	:= lv_gl_acct_up(lv_error_idx).gv_carrier_id;
+
+					lt_invoice_det1(lv_failed_count).lr_inv_id 		:= lv_gl_acct_up(lv_error_idx).gv_inv_id;
+
+
+
+
+
+
+
+					lv_err_msg:='Problem During Inb Inv PO line table Insertion  FROM BL related PO Rounding Invoice Number:'||lt_invoice_det1(lv_failed_count).lr_invoice_no||
+								' Carrier Id:'||lt_invoice_det1(lv_failed_count).lr_carrier_id ||
+								' Error Message: ' || SQLERRM(-SQL%BULK_EXCEPTIONS(i).error_code);
+					 pkg_common_util.pr_error_log
+					(
+						p_event_id        => gv_event_id,
+						p_invoice_no      => lt_invoice_det1(lv_failed_count).lr_invoice_no,
+                        p_carrier_id      => lt_invoice_det1(lv_failed_count).lr_carrier_id,
+						p_error_type      => pkg_common_util.v_technical_error,
+						p_error_process   => gv_invoice_logging,
+						p_log_level       => pkg_common_util.v_error_5,
+						p_log_message     => lv_err_msg,
+						p_created_by      => gv_proc_name||'.SP_COST_SPLITING_PO'
+					);
+			 END LOOP;
+
+	END;
+    COMMIT;
+
+	--SO Rounding POs
+	EXECUTE IMMEDIATE 'TRUNCATE TABLE t_global_inv_cost_split_temp';
+
+	--BL Level PO record rounding
+	--If there is deviation in invoiced cost and po cost then we will create default po for this deviated value
+	--CR98
+	FORALL i IN INDICES OF  lt_invoice_det
+	INSERT INTO t_global_inv_cost_split_temp
+	(
+		invoice_no,carrier_id,bl_no,cost,cost_type_id,customer_no,
+		final_dest_ctry_id,notify_party_name,container_no,po_no,
+		invoice_id,inv_po_id,material_tax_code,
+		--Phase II
+		ship_mode_id,
+		truck_invoice_identifier,
+		so_no
+	)
+	SELECT indet.invoice_no,indet.carrier_id,indet.bl_no,tiili.invoiced_cost-indet.po_cost,indet.cost_type_id,
+		   null inv_bl_id,
+		   lt_invoice_det(i).lr_currency_id,null oncarriage_trans_mode,
+		   indet.container_no,
+		   pkg_common_util.g_dflt_po||ROW_NUMBER() OVER (PARTITION BY indet.invoice_no,indet.carrier_id ORDER BY indet.invoice_no,indet.carrier_id)||'0',
+		   lt_invoice_det(i).lr_inv_id,
+		   seq_inb_inv_po_id.nextval,
+		   tiili.material_tax_code,
+		   lt_invoice_det(i).lr_ship_mode_id,
+		   lt_invoice_det(i).lr_truck_invoice_identifier,
+		   indet.so_no--,
+		  -- tiili.inv_so_id
+    FROM
+	(
+		SELECT inv_id,
+		       invoice_no,carrier_id,cost_type_id,so_no,SUM(NVL(invoiced_cost,0)) po_cost,
+			   MAX(container_no) container_no,
+			   MAX(bl_no)		 bl_no
+		FROM	t_inb_inv_po_line_item
+		WHERE	inv_id = lt_invoice_det(i).lr_inv_id
+		        AND invoice_no = lt_invoice_det(i).lr_invoice_no
+				AND carrier_id = lt_invoice_det(i).lr_carrier_id
+				AND active_status = pkg_common_util.g_active_sts
+		GROUP BY inv_id,invoice_no,carrier_id,cost_type_id,so_no
+	) indet,t_inb_inv_so_line_item tiili
+	WHERE indet.inv_id = tiili.inv_id
+		  AND tiili.inv_id = lt_invoice_det(i).lr_inv_id
+	      AND indet.invoice_no = tiili.invoice_no
+		  AND indet.carrier_id = tiili.carrier_id
+		  AND indet.cost_type_id = tiili.cost_type_id
+		  AND indet.so_no = tiili.so_no
+		  AND tiili.invoiced_cost<>indet.po_cost
+		  AND tiili.inv_version = pkg_common_util.v_inb_inv_version_def;
+
+	COMMIT;
+
+	lv_gl_acct_up.DELETE;
+
+	SELECT	invoice_no, carrier_id,invoice_id inv_id,null  gl_acct_no, pkg_common_util.g_rounding_costtype_id,
+			container_no, bl_no, po_no, ion,null process_type, cost,
+			shiptype_id, notify_party_name, notify_city, final_dest_ctry_id,customer_no role_id,
+			inv_po_id,material_tax_code,ship_mode_id,truck_invoice_identifier,so_no,NULL sail_type_id, null legal_entity,
+            source_system            --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+			BULK COLLECT INTO lv_gl_acct_up
+    FROM 	t_global_inv_cost_split_temp;
+
+	--Default PO Generation per SO if deviation exists
+	--BL
+	--Rounding PO Record insert into Invoice PO Level, in order to solve the problem in SAP
+	--CR98
+	BEGIN
+		FORALL i IN 1..lv_gl_acct_up.COUNT SAVE EXCEPTIONS
+		INSERT /*+APPEND_VALUES*/ INTO t_inb_inv_po
+		--INSERT  INTO t_inb_inv_po
+		(
+			inv_po_id, inv_id, invoice_no, carrier_id, inv_version,
+			container_no, bl_no, po_no, ion, customer_order_no, customer_code,
+			weight, volume, total_volume, total_volume_percent,
+			active_status, creation_date, modification_date, last_modified_by,
+			so_no,
+            source_system            --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+		)
+		VALUES
+		(
+			lv_gl_acct_up(i).gv_inv_po_id,lv_gl_acct_up(i).gv_inv_id,lv_gl_acct_up(i).gv_invoice_no,
+			lv_gl_acct_up(i).gv_carrier_id,pkg_common_util.v_inb_inv_version_def,
+			lv_gl_acct_up(i).gv_container_no,lv_gl_acct_up(i).gv_bl_no,
+			lv_gl_acct_up(i).gv_po_no,
+			(
+			 SELECT MAX(ion) FROM t_inb_inv_po tt WHERE tt.invoice_no=lv_gl_acct_up(i).gv_invoice_no
+			 AND tt.carrier_id =lv_gl_acct_up(i).gv_carrier_id AND tt.inv_version=pkg_common_util.v_inb_inv_version_def
+			 AND tt.active_status= pkg_common_util.g_active_sts
+			 AND tt.inv_id = lv_gl_acct_up(i).gv_inv_id
+			),	gv_customer_order_no,gv_customer_no,0,0,null,null,
+			pkg_common_util.g_active_sts,SYSDATE,SYSDATE,gv_proc_name,
+			lv_gl_acct_up(i).gv_so_no,
+            lv_gl_acct_up(i).source_system            --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+		);
+
+	EXCEPTION
+		WHEN le_dml_errors THEN
+			 lv_error_count := SQL%BULK_EXCEPTIONS.count;
+			 lv_failed_count:= lt_invoice_det1.COUNT;
+
+			 FOR i IN 1..lv_error_count
+			 LOOP
+					lv_failed_count:=lv_failed_count+1;
+					lt_invoice_det1.EXTEND;
+					lv_error_idx:=SQL%BULK_EXCEPTIONS(i).error_index;
+					lt_invoice_det1(lv_failed_count).lr_invoice_no 	:= lv_gl_acct_up(lv_error_idx).gv_invoice_no;
+
+					lt_invoice_det1(lv_failed_count).lr_carrier_id 	:= lv_gl_acct_up(lv_error_idx).gv_carrier_id;
+
+					lt_invoice_det1(lv_failed_count).lr_inv_id 		:= lv_gl_acct_up(lv_error_idx).gv_inv_id;
+
+					lv_err_msg:='Problem During Inb Inv PO table Insertion  FROM SO related PO Rounding Invoice Number:'||lt_invoice_det1(lv_failed_count).lr_invoice_no||
+								' Carrier Id:'||lt_invoice_det1(lv_failed_count).lr_carrier_id ||
+								' Error Message: ' || SQLERRM(-SQL%BULK_EXCEPTIONS(i).error_code);
+					 pkg_common_util.pr_error_log
+					(
+						p_event_id        => gv_event_id,
+						p_error_type      => pkg_common_util.v_technical_error,
+						p_error_process   => gv_invoice_logging,
+						p_log_level       => pkg_common_util.v_error_5,
+						p_log_message     => lv_err_msg,
+						p_created_by      => gv_proc_name||'.SP_COST_SPLITING_PO'
+					);
+			 END LOOP;
+	END;
+    COMMIT;
+	--CR98
+	BEGIN
+		FORALL i IN 1..lv_gl_acct_up.COUNT SAVE EXCEPTIONS
+		--INSERT /*+APPEND_VALUES*/ INTO t_inb_inv_po_line_item
+		INSERT INTO t_inb_inv_po_line_item
+		(
+			po_lne_itm_id, invoice_no, carrier_id, bl_no, container_no, po_no,cost_type_id ,
+			invoiced_cost, creation_date, active_status,inv_version,currency_id,inv_bl_id,
+			oncarriage_trans_mode,last_modified_by,modification_date,
+			inv_id,inv_po_id,material_tax_code,so_no,
+            source_system            --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+		)
+		values(SEQ_INB_INV_PO_LNE_ITM_ID.NEXTVAL,lv_gl_acct_up(i).gv_invoice_no,lv_gl_acct_up(i).gv_carrier_id,
+				lv_gl_acct_up(i).gv_bl_no,lv_gl_acct_up(i).gv_container_no,lv_gl_acct_up(i).gv_po_no,
+				lv_gl_acct_up(i).gv_cost_type_id,lv_gl_acct_up(i).gv_cost,sysdate,pkg_common_util.g_active_sts,
+				pkg_common_util.v_inb_inv_version_def,lv_gl_acct_up(i).gv_final_dest_ctry_id,lv_gl_acct_up(i).gv_role_id,
+				lv_gl_acct_up(i).gv_notify_party_name,gv_proc_name,SYSDATE,lv_gl_acct_up(i).gv_inv_id,
+				lv_gl_acct_up(i).gv_inv_po_id,
+				lv_gl_acct_up(i).gv_material_tax_code,
+				lv_gl_acct_up(i).gv_so_no,
+                lv_gl_acct_up(i).source_system            --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+		);
+
+	EXCEPTION
+		WHEN le_dml_errors THEN
+			 lv_error_count := SQL%BULK_EXCEPTIONS.count;
+			 lv_failed_count:= lt_invoice_det1.COUNT;
+
+			 FOR i IN 1..lv_error_count
+			 LOOP
+					lv_failed_count:=lv_failed_count+1;
+					lt_invoice_det1.EXTEND;
+					lv_error_idx:=SQL%BULK_EXCEPTIONS(i).error_index;
+					lt_invoice_det1(lv_failed_count).lr_invoice_no 	:= lv_gl_acct_up(lv_error_idx).gv_invoice_no;
+
+					lt_invoice_det1(lv_failed_count).lr_carrier_id 	:= lv_gl_acct_up(lv_error_idx).gv_carrier_id;
+
+					lt_invoice_det1(lv_failed_count).lr_inv_id 		:= lv_gl_acct_up(lv_error_idx).gv_inv_id;
+
+					lv_err_msg:='Problem During Inb Inv PO line table Insertion  FROM SO related PO Rounding Invoice Number:'||lt_invoice_det1(lv_failed_count).lr_invoice_no||
+								' Carrier Id:'||lt_invoice_det1(lv_failed_count).lr_carrier_id ||
+								' Error Message: ' || SQLERRM(-SQL%BULK_EXCEPTIONS(i).error_code);
+					 pkg_common_util.pr_error_log
+					(
+						p_event_id        => gv_event_id,
+						p_invoice_no      => lt_invoice_det1(lv_failed_count).lr_invoice_no,
+                        p_carrier_id      => lt_invoice_det1(lv_failed_count).lr_carrier_id,
+						p_error_type      => pkg_common_util.v_technical_error,
+						p_error_process   => gv_invoice_logging,
+						p_log_level       => pkg_common_util.v_error_5,
+						p_log_message     => lv_err_msg,
+						p_created_by      => gv_proc_name||'.SP_COST_SPLITING_PO'
+					);
+			 END LOOP;
+
+	END;
+    COMMIT;
+
+
+	EXECUTE IMMEDIATE 'TRUNCATE TABLE t_global_inv_cost_split_temp';
+	EXECUTE IMMEDIATE 'TRUNCATE TABLE t_global_inv_cost_split_temp1';
+
+	--GL Account Updation Process start
+	--Getting the records didn't have gl account number
+	--CR98
+	FORALL i IN INDICES OF lt_invoice_det
+	INSERT INTO t_global_inv_cost_split_temp1
+	(
+		invoice_no,  carrier_id, container_no,  cost_type_id,
+		shiptype_id,bl_no,po_no,ship_mode_id,sail_type_id,cost,invoice_id,legal_entity,
+        source_system            --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+	)
+	SELECT	/*+PARALLEL(2)*/ b.invoice_no,a.carrier_id,a.container_no,a.cost_type_id, b.shiptype_id,a.bl_no,a.po_no,
+			lt_invoice_det(i).lr_ship_mode_id,b.sail_type_id, a.po_lne_itm_id, --Used this value in cost field
+			a.inv_id,b.receiver_name,
+            a.source_system            --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+	FROM	t_inb_inv_po_line_item a,
+			t_inb_invoice b
+    WHERE  b.inv_id = lt_invoice_det(i).lr_inv_id
+		   AND a.inv_id = b.inv_id
+	       AND a.invoice_no = b.invoice_no
+		   AND a.carrier_id = b.carrier_id
+		   AND a.invoice_no = lt_invoice_det(i).lr_invoice_no
+		   AND a.carrier_id = lt_invoice_det(i).lr_carrier_id
+		   AND a.active_status =  pkg_common_util.g_active_sts
+		   AND a.gl_acct_no IS NULL
+		   AND b.inv_version = pkg_common_util.v_inb_inv_version_def;
+		   --AND a.inv_version = pkg_common_util.v_inb_inv_version_def;
+
+    COMMIT;
+
+	lv_gl_acct_up.DELETE;
+ 	--Getting gl account information
+	--Dont Consider shiptype for Air and Truck Shipmode records
+	--CR98
+	SELECT
+			gv_invoice_no, gv_carrier_id, gv_inv_id, gv_gl_acct_no, gv_cost_type_id,
+			gv_container_no, gv_bl_no, gv_po_no, gv_ion, gv_process_type, gv_cost,
+			gv_shiptype_id, gv_notify_party_name, gv_notify_city, gv_final_dest_ctry_id,gv_role_id,
+			gv_inv_po_id,NULL Material_tax_code,gv_ship_mode_id ,NULL,NULL,NULL sail_type_id,legal_entity,
+            gv_source_system            --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+			BULK COLLECT INTO lv_gl_acct_up
+	FROM TABLE(fn_generic_pipeline(CURSOR(SELECT /*+PARALLEL(4)*/ invoice_no,
+												 carrier_id,
+												 invoice_id, --Related to Inv id
+												 NULL gl_acctno,
+												 cost_type_id,
+												 container_no,
+												 bl_no,
+												 po_no,
+												 NULL ion,
+												 'GL_ACCT_UPDATION',
+												 cost cost,
+												 CASE WHEN ship_mode_id IN ( pkg_common_util.v_air_shipmode_3) THEN 11 ELSE shiptype_id END,
+												 NULL,
+												 NULL,
+												 NULL,
+												 NULL,
+												 NULL,
+												 NULL material_tax_code,
+												 ship_mode_id,
+												 NULL truck_invoice_identifier,
+												 NULL so_no,
+												 sail_type_id,
+                                                 legal_entity,
+                                                 source_system            --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+										  FROM t_global_inv_cost_split_temp1
+										  )));
+
+	--Updating gl account no per po line items
+	--CR98
+	BEGIN
+		FORALL i IN 1..lv_gl_acct_up.COUNT SAVE EXCEPTIONS
+		UPDATE 	t_inb_inv_po_line_item
+		SET		gl_acct_no = lv_gl_acct_up(i).gv_gl_acct_no
+		WHERE	po_lne_itm_id = lv_gl_acct_up(i).gv_cost
+					-- carrier_id = lv_gl_acct_up(i).gv_carrier_id
+					-- AND inv_version = pkg_common_util.v_inb_inv_version_def
+					-- AND container_no = lv_gl_acct_up(i).gv_container_no
+					-- AND bl_no = lv_gl_acct_up(i).gv_bl_no
+					-- AND po_no = lv_gl_acct_up(i).gv_po_no
+					-- AND cost_type_id = lv_gl_acct_up(i).gv_cost_type_id
+					-- AND invoice_no = lv_gl_acct_up(i).gv_invoice_no
+					-- AND active_status = pkg_common_util.g_active_sts
+					AND gl_acct_no IS NULL;
+
+	EXCEPTION
+		WHEN le_dml_errors THEN
+			 lv_error_count := SQL%BULK_EXCEPTIONS.count;
+			 lv_failed_count:= lt_invoice_det1.COUNT;
+
+			 FOR i IN 1..lv_error_count
+			 LOOP
+					lv_failed_count:=lv_failed_count+1;
+					lt_invoice_det1.EXTEND;
+					lv_error_idx:=SQL%BULK_EXCEPTIONS(i).error_index;
+					lt_invoice_det1(lv_failed_count).lr_invoice_no 	:= lv_gl_acct_up(lv_error_idx).gv_invoice_no;
+					lt_invoice_det1(lv_failed_count).lr_carrier_id 	:= lv_gl_acct_up(lv_error_idx).gv_carrier_id;
+					lt_invoice_det1(lv_failed_count).lr_inv_id 		:= lv_gl_acct_up(lv_error_idx).gv_inv_id;
+
+					lv_err_msg:='Problem During Gl Account Updation:'||lt_invoice_det1(lv_failed_count).lr_invoice_no||
+								' Carrier Id:'||lt_invoice_det1(lv_failed_count).lr_carrier_id ||
+								' Error Message: ' || SQLERRM(-SQL%BULK_EXCEPTIONS(i).error_code);
+					 pkg_common_util.pr_error_log
+					(
+						p_event_id        => gv_event_id,
+						p_invoice_no      => lt_invoice_det1(lv_failed_count).lr_invoice_no,
+                        p_carrier_id      => lt_invoice_det1(lv_failed_count).lr_carrier_id,
+						p_error_type      => pkg_common_util.v_technical_error,
+						p_error_process   => gv_invoice_logging,
+						p_log_level       => pkg_common_util.v_error_5,
+						p_log_message     => lv_err_msg,
+						p_created_by      => gv_proc_name||'.SP_COST_SPLITING_PO'
+					);
+			 END LOOP;
+
+	END;
+
+	COMMIT;
+	EXECUTE IMMEDIATE 'TRUNCATE TABLE t_global_inv_cost_split_temp1';
+
+	--ION Updation For Default PO Records
+	--Actually we are using notify_city column for final_dest_city_id
+	FORALL i IN INDICES OF lt_invoice_det
+	INSERT INTO t_global_inv_cost_split_temp1
+	(
+			shiptype_id, notify_party_name, notify_city,  invoice_no,
+			final_dest_ctry_id, cost_type_id, cost, container_no, carrier_id, bl_no,po_no,ship_mode_id,
+			so_no,invoice_id,sail_type_id,legal_entity,
+            source_system            --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+	)
+	SELECT  /*+PARALLEL(2)*/ b.shiptype_id,b.notify_party_name,b.final_dest_city_id,b.invoice_no,
+			b.final_dest_ctry_id,NULL,NULL,a.container_no,a.carrier_id,a.bl_no,a.po_no,
+			lt_invoice_det(i).lr_ship_mode_id,
+			so_no,b.inv_id,b.sail_type_id,b.receiver_name,
+            a.source_system            --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+	FROM 	t_inb_inv_po a,
+			t_inb_invoice b
+	WHERE 	b.inv_id = lt_invoice_det(i).lr_inv_id
+			AND a.inv_id = b.inv_id
+	        AND a.invoice_no = b.invoice_no
+			AND b.status = pkg_common_util.v_inb_inv_received_pdf
+			AND b.job_id = pi_job_id
+			AND b.invoice_no = lt_invoice_det(i).lr_invoice_no
+			AND b.carrier_id = lt_invoice_det(i).lr_carrier_id
+			AND a.carrier_id = b.carrier_id
+			AND (a.po_no LIKE 'PODEF%')
+			AND a.active_status = pkg_common_util.g_active_sts
+			AND b.inv_version = pkg_common_util.v_inb_inv_version_def
+	;
+
+	COMMIT;
+
+	lv_gl_acct_up.DELETE;
+	--Getting ION Information
+	SELECT
+			gv_invoice_no, gv_carrier_id, gv_inv_id, gv_gl_acct_no, gv_cost_type_id,
+			gv_container_no, gv_bl_no, gv_po_no, gv_ion, gv_process_type, gv_cost,
+			gv_shiptype_id, gv_notify_party_name, gv_notify_city, gv_final_dest_ctry_id, gv_role_id,
+			gv_inv_po_id,NULL material_tax_code,gv_ship_mode_id,NULL truck_invoice_identifier,gv_so_no so_no,gv_sail_type_id,
+            legal_entity,
+            gv_source_system            --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+            BULK COLLECT INTO lv_gl_acct_up
+	FROM TABLE(fn_generic_pipeline(CURSOR(SELECT /*+PARALLEL(4)*/ invoice_no,
+												 carrier_id,
+												 invoice_id invoice_id,
+												 NULL gl_acctno,
+												 cost_type_id,
+												 container_no,
+												 bl_no,
+												 po_no,
+												 NULL ion,
+												 'ION_UPDATION',
+												 NULL cost,
+												 shiptype_id,
+												 notify_party_name,
+												 notify_city,
+												 final_dest_ctry_id,
+												 NULL,
+												 NULL,
+												 NULL material_tax_code,
+												 ship_mode_id,
+												 NULL truck_invoice_identifier,
+												 so_no,
+												 sail_type_id,
+                                                 legal_entity,
+                                                 source_system            --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+										  FROM t_global_inv_cost_split_temp1
+										  )));
+
+	--Updating ION information in inv po table
+	--CR98
+	BEGIN
+		FORALL i IN 1..lv_gl_acct_up.COUNT SAVE EXCEPTIONS
+		UPDATE  t_inb_inv_po
+		SET     ion = lv_gl_acct_up(i).gv_ion
+		WHERE
+            inv_id = lv_gl_acct_up(i).gv_inv_id
+		    AND invoice_no = lv_gl_acct_up(i).gv_invoice_no
+			AND carrier_id = lv_gl_acct_up(i).gv_carrier_id
+			AND container_no = lv_gl_acct_up(i).gv_container_no
+			AND bl_no = lv_gl_acct_up(i).gv_bl_no
+			AND po_no = lv_gl_acct_up(i).gv_po_no
+			AND active_status = pkg_common_util.g_active_sts
+			AND so_no = lv_gl_acct_up(i).gv_so_no
+			AND inv_version = pkg_common_util.v_inb_inv_version_def
+			;
+		COMMIT;
+
+	EXCEPTION
+		WHEN le_dml_errors THEN
+			 lv_error_count := SQL%BULK_EXCEPTIONS.count;
+			 lv_failed_count:= lt_invoice_det1.COUNT;
+
+			 FOR i IN 1..lv_error_count
+			 LOOP
+					lv_failed_count:=lv_failed_count+1;
+					lt_invoice_det1.EXTEND;
+					lv_error_idx:=SQL%BULK_EXCEPTIONS(i).error_index;
+					lt_invoice_det1(lv_failed_count).lr_invoice_no 	:= lv_gl_acct_up(lv_error_idx).gv_invoice_no;
+					lt_invoice_det1(lv_failed_count).lr_carrier_id 	:= lv_gl_acct_up(lv_error_idx).gv_carrier_id;
+					lt_invoice_det1(lv_failed_count).lr_inv_id 		:= lv_gl_acct_up(lv_error_idx).gv_inv_id;
+
+					lv_err_msg:='Problem during invoice Status Updation Invoice No:'||lt_invoice_det1(lv_failed_count).lr_invoice_no||
+								' Carrier Id:'||lt_invoice_det1(lv_failed_count).lr_carrier_id ||
+								' Error Message: ' || SQLERRM(-SQL%BULK_EXCEPTIONS(i).error_code);
+					 pkg_common_util.pr_error_log
+					(
+						p_event_id        => gv_event_id,
+						p_invoice_no      => lt_invoice_det1(lv_failed_count).lr_invoice_no,
+                        p_carrier_id      => lt_invoice_det1(lv_failed_count).lr_carrier_id,
+						p_error_type      => pkg_common_util.v_technical_error,
+						p_error_process   => gv_invoice_logging,
+						p_log_level       => pkg_common_util.v_error_5,
+						p_log_message     => lv_err_msg,
+						p_created_by      => gv_proc_name||'.SP_COST_SPLITING_PO'
+					);
+			 END LOOP;
+
+	END;
+	--Updating the status as AWAITING ION STATUS WHERE ion is missed or having default ion
+	EXECUTE IMMEDIATE 'TRUNCATE TABLE t_global_inv_cost_split_temp1';
+
+	--Default ION po records or missing ION records notification and status updation to awaiting for ion updation
+	--CR98
+	FORALL i IN INDICES OF lt_invoice_det
+	INSERT INTO t_global_inv_cost_split_temp1
+	(
+			shiptype_id,  invoice_no,
+			container_no, carrier_id, bl_no,po_no,customer_no,
+			so_no,invoice_id,
+            source_system            --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+	)
+	SELECT b.shiptype_id,b.invoice_no,
+		   a.container_no,a.carrier_id,a.bl_no,a.po_no,a.customer_code,so_no,b.inv_id,
+           a.source_system            --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+	FROM 	t_inb_inv_po a,
+			t_inb_invoice b
+	WHERE 	b.inv_id = lt_invoice_det(i).lr_inv_id
+			AND a.inv_id = lt_invoice_det(i).lr_inv_id
+	        AND b.inv_id = a.inv_id
+	        AND a.invoice_no = b.invoice_no
+			AND b.status = pkg_common_util.v_inb_inv_received_pdf
+			AND b.inv_version = a.inv_version
+			AND b.invoice_no = lt_invoice_det(i).lr_invoice_no
+			AND b.carrier_id = lt_invoice_det(i).lr_carrier_id
+			AND a.carrier_id = b.carrier_id
+			AND (a.ion IS NULL OR a.ion= pkg_common_util.v_inb_shipment_default_ion)
+			AND a.active_status = pkg_common_util.g_active_sts;
+	COMMIT;
+
+	--If invoice is awaiting ion invoice then assign to controlling Amsterdam team (ControllingAmsterdam)
+	lv_ion_miss_user_grp:=8;
+	--Updating the status of invoice as Awaiting ION update from invoice loading is completed
+	--CR98
+	UPDATE	t_inb_invoice tii
+	SET		status = pkg_common_util.g_awaiting_ion_sts,
+			failed_reason = pkg_common_util.v_awaitingion_failed_reason,
+			error_message = pkg_common_util.v_awaitingion_failed_reason,
+			error_status = pkg_common_util.v_y_status,--PRB0052468
+			modification_date = SYSDATE,
+			last_modified_by  = gv_proc_name,
+			invoice_status    = pkg_common_util.v_assigned_status,
+			market_user_grp_id = lv_ion_miss_user_grp
+	WHERE   (inv_id,invoice_no,carrier_id)
+	IN
+	(
+		SELECT DISTINCT invoice_id,invoice_no,carrier_id
+		FROM t_global_inv_cost_split_temp1
+	) AND status = pkg_common_util.v_inb_inv_received_pdf
+	AND inv_version = pkg_common_util.v_inb_inv_version_def
+	AND job_id = pi_job_id;
+
+	COMMIT;
+
+	--Notification for ion missing records or having default ion po records
+	INSERT /*+APPEND*/ INTO t_inb_notifications
+	(
+		msg_id, notification_category, customer_no,  container_no,
+		bl_no, po_no, invoice_no,  carrier, created_date, notification_reason,
+		email_flag,market_user_grp_id,so_no
+	)
+	SELECT  seq_inb_notifications.NEXTVAL,pkg_common_util.v_inb_ion_missing,
+			customer_no,container_no,bl_no,po_no,invoice_no,
+			fn_get_common_description(carrier_id,'CARRIER'),sysdate,'ION is missing',
+			'N',lv_ion_miss_user_grp,so_no
+	FROM	t_global_inv_cost_split_temp1;
+	COMMIT;
+
+	--Notification for GL Account Missing records
+	--Customer no filed is used to insert po no
+	FORALL i IN 1..ltn_notiification_det.COUNT SAVE EXCEPTIONS
+	INSERT INTO t_inb_notifications
+	(
+		msg_id, notification_category, customer_no,  container_no,
+		bl_no,  invoice_no,  carrier, created_date, notification_reason,
+		email_flag,cost_type,po_no,so_no
+	)
+	VALUES(seq_inb_notifications.NEXTVAL,ltn_notiification_det(i).lr_notification_category,
+		   null,ltn_notiification_det(i).lr_container_no,ltn_notiification_det(i).lr_bl_no,
+		   ltn_notiification_det(i).lr_invoice_no,
+		   fn_get_common_description(ltn_notiification_det(i).lr_carrier_id,'CARRIER'),SYSDATE,
+		   ltn_notiification_det(i).lr_notification_msg,'N',
+		   fn_get_common_description(ltn_notiification_det(i).lr_cost_type_id,'COST_TYPE'),
+		   ltn_notiification_det(i).lr_customer_no,
+		   ltn_notiification_det(i).lr_so_no
+		   );
+	COMMIT;
+
+	lv_gl_acct_up.DELETE;
+	--User Group Assignment
+	SELECT  s.invoice_no,
+			s.carrier_id,
+			s.inv_id,
+			NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,
+			(SELECT (role_id)
+			 FROM   t_ion_usergrp_map ions
+			 WHERE  ions.ion=s.ion
+					AND ROWNUM=1
+					AND ions.mot_id = invoice.ship_mode_id
+					AND NVL(ions.sail_type_id,-1) = NVL(invoice.sail_type_id,-1)
+					AND active_status='Y'
+			 ) role_id,NULL,NULL material_tax_code,
+			 NULL ship_mode_id,
+			 NULL truck_invoice_identifier,
+			 NULL so_no
+			 ,NULL sail_type_id, invoice.receiver_name legal_entity,
+             s.source_system            --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+			 BULK COLLECT INTO lv_gl_acct_up
+	FROM    t_inb_inv_po s,
+			t_inb_invoice invoice
+	WHERE   s.invoice_no    = invoice.invoice_no
+			AND s.carrier_id = invoice.carrier_id
+			AND s.inv_id     = invoice.inv_id
+			AND s.inv_version = invoice.inv_version
+			AND s.active_status = pkg_common_util.g_active_sts
+			AND s.inv_version = pkg_common_util.v_inb_inv_version_def
+			AND invoice.job_id = pi_job_id
+			AND invoice.inv_version = pkg_common_util.v_inb_inv_version_def
+			AND s.ion IS NOT NULL
+			AND s.ion<>pkg_common_util.v_inb_shipment_default_ion
+			AND invoice.market_user_grp_id IS NULL
+			--PRB0053005 Excluding the invoices which are not having PDF from revalidation
+			AND invoice.invoice_file_name IS NOT NULL AND invoice.invoice_file_path IS NOT NULL
+			--AND ROWNUM=1
+			;
+
+	--Assign Market Groups
+	--CR98
+	BEGIN
+		FORALL i IN 1..lv_gl_acct_up.COUNT SAVE EXCEPTIONS
+		UPDATE /*+ GATHER_PLAN_STATISTICS */ t_inb_invoice
+		SET 	market_user_grp_id =  lv_gl_acct_up(i).gv_role_id,
+				invoice_owner_group = CASE WHEN lv_gl_acct_up(i).gv_role_id IS NOT NULL THEN lv_gl_acct_up(i).gv_role_id ELSE '108' END,
+				modification_date = SYSDATE,
+				last_modified_by  = gv_proc_name
+		WHERE inv_id = lv_gl_acct_up(i).gv_inv_id
+		AND invoice_no = lv_gl_acct_up(i).gv_invoice_no
+		AND carrier_id = lv_gl_acct_up(i).gv_carrier_id
+		--AND inv_id	   = lv_gl_acct_up(i).gv_inv_id
+		AND job_id = pi_job_id
+		AND market_user_grp_id IS NULL;
+		COMMIT;
+
+	EXCEPTION
+	WHEN le_dml_errors THEN
+		 lv_error_count := SQL%BULK_EXCEPTIONS.count;
+		 lv_failed_count:= lt_invoice_det1.COUNT;
+
+		 FOR i IN 1..lv_error_count
+		 LOOP
+				lv_failed_count:=lv_failed_count+1;
+				lt_invoice_det1.EXTEND;
+				lv_error_idx:=SQL%BULK_EXCEPTIONS(i).error_index;
+				lt_invoice_det1(lv_failed_count).lr_invoice_no 	:= lv_gl_acct_up(lv_error_idx).gv_invoice_no;
+				lt_invoice_det1(lv_failed_count).lr_carrier_id 	:= lv_gl_acct_up(lv_error_idx).gv_carrier_id;
+				lt_invoice_det1(lv_failed_count).lr_inv_id 		:= lv_gl_acct_up(lv_error_idx).gv_inv_id;
+
+				lv_err_msg:='Problem During User group Updation Invoice Number:'||lt_invoice_det1(lv_failed_count).lr_invoice_no||
+							' Carrier Id:'||lt_invoice_det1(lv_failed_count).lr_carrier_id ||
+							' Error Message: ' || SQLERRM(-SQL%BULK_EXCEPTIONS(i).error_code);
+				 pkg_common_util.pr_error_log
+				(
+					p_event_id        => gv_event_id,
+					p_invoice_no      => lt_invoice_det1(lv_failed_count).lr_invoice_no,
+					p_carrier_id      => lt_invoice_det1(lv_failed_count).lr_carrier_id,
+					p_error_type      => pkg_common_util.v_technical_error,
+					p_error_process   => gv_invoice_logging,
+					p_log_level       => pkg_common_util.v_error_5,
+					p_log_message     => lv_err_msg,
+					p_created_by      => gv_proc_name||'.SP_COST_SPLITING_PO'
+				);
+		 END LOOP;
+	END;
+
+	--ION is existed and market user group is not found then log the information and assign to FIAINBOUBD group and send notification also
+	FOR i IN (SELECT rowid rowids,inv_id,invoice_no,carrier_id,inv_version
+			  FROM t_inb_invoice s where S.market_user_grp_id IS NULL AND job_id = pi_job_id
+										  --PRB0053005 Excluding the invoices which are not having PDF from revalidation
+											AND s.invoice_file_name IS NOT NULL AND s.invoice_file_path IS NOT NULL
+			  )
+	LOOP
+
+		BEGIN
+		INSERT INTO t_inb_notifications
+		(
+			msg_id, notification_category,  invoice_no,  carrier, created_date, notification_reason,
+			email_flag,market_user_grp_id
+		)
+		VALUES(
+			   SEQ_INB_NOTIFICATIONS.NEXTVAL,gv_user_group_notification,
+			   i.invoice_no,
+			   fn_get_common_description(i.carrier_id,'CARRIER'),SYSDATE,
+			   gv_user_group_notification,'N',gv_fip_team_group_id
+			   );
+		pkg_common_util.pr_error_log
+		(
+			p_event_id        => gv_event_id,
+			p_invoice_no      => i.invoice_no,
+			p_carrier_id      => i.carrier_id,
+			p_error_type      => pkg_common_util.v_technical_error,
+			p_error_process   => gv_invoice_logging,
+			p_log_level       => pkg_common_util.v_error_5,
+			p_log_message     => gv_user_group_notification||' Invoice No:'||i.invoice_no||' Carrier id:'||i.carrier_id,
+			p_created_by      => gv_proc_name||'.SP_COST_SPLITING_PO'
+		);
+
+		UPDATE t_inb_invoice
+		SET    market_user_grp_id = gv_fip_team_group_id
+		WHERE  market_user_grp_id IS NULL
+			   AND ROWID = i.rowids
+			   AND job_id = pi_job_id
+			   AND inv_id = i.inv_id
+			   AND invoice_no = i.invoice_no
+			   AND carrier_id = i.carrier_id
+			   AND inv_version = i.inv_version;
+		EXCEPTION
+			WHEN OTHERS THEN
+				ROLLBACK;
+
+		END;
+		COMMIT;
+	END LOOP;
+
+	--Updating Invoice Status to Cost Split is completed
+	--If the invoice is credit note invoice then no need to check cost split and matching directly legal requirement check only
+	--Above logic is moved to credit note check procedure
+	--CR98
+	BEGIN
+		FORALL i IN INDICES OF lt_invoice_det SAVE EXCEPTIONS
+		UPDATE	 t_inb_invoice tii
+		SET		--status = CASE WHEN inv_credit_note_indicator=pkg_common_util.v_credit_note_indicator THEN pkg_common_util.v_inb_inv_matching_completed ELSE pkg_common_util.g_cost_split_sts END,
+				status =  pkg_common_util.g_cost_split_sts,
+			    modification_date  = SYSDATE,
+				last_modified_by = gv_proc_name--,
+				--invoice_status   = CASE WHEN inv_credit_note_indicator=pkg_common_util.v_credit_note_indicator THEN
+				--						pkg_common_util.v_auto_approved_status ELSE invoice_status END
+		WHERE	inv_id = lt_invoice_det(i).lr_inv_id
+		        AND status = pkg_common_util.v_inb_inv_received_pdf
+				AND invoice_no = lt_invoice_det(i).lr_invoice_no
+				AND carrier_id = lt_invoice_det(i).lr_carrier_id
+				AND inv_version = pkg_common_util.v_inb_inv_version_def
+				AND job_id = pi_job_id
+				AND inv_credit_note_indicator=pkg_common_util.v_inv_indicator;
+		COMMIT;
+	EXCEPTION
+	WHEN le_dml_errors THEN
+		 lv_error_count := SQL%BULK_EXCEPTIONS.count;
+		 lv_failed_count:= lt_invoice_det1.COUNT;
+
+		 FOR i IN 1..lv_error_count
+		 LOOP
+				lv_failed_count:=lv_failed_count+1;
+				lt_invoice_det1.EXTEND;
+				lv_error_idx:=SQL%BULK_EXCEPTIONS(i).error_index;
+				lt_invoice_det1(lv_failed_count).lr_invoice_no 	:= lv_gl_acct_up(lv_error_idx).gv_invoice_no;
+				lt_invoice_det1(lv_failed_count).lr_carrier_id 	:= lv_gl_acct_up(lv_error_idx).gv_carrier_id;
+				lt_invoice_det1(lv_failed_count).lr_inv_id 		:= lv_gl_acct_up(lv_error_idx).gv_inv_id;
+
+				lv_err_msg:='Problem During Inb Inv PO table Insertion  FROM Container Invoice Number:'||lt_invoice_det1(lv_failed_count).lr_invoice_no||
+							' Carrier Id:'||lt_invoice_det1(lv_failed_count).lr_carrier_id ||
+							' Error Message: ' || SQLERRM(-SQL%BULK_EXCEPTIONS(i).error_code);
+				 pkg_common_util.pr_error_log
+				(
+					p_event_id        => gv_event_id,
+					p_invoice_no      => lt_invoice_det1(lv_failed_count).lr_invoice_no,
+					p_carrier_id      => lt_invoice_det1(lv_failed_count).lr_carrier_id,
+					p_error_type      => pkg_common_util.v_technical_error,
+					p_error_process   => gv_invoice_logging,
+					p_log_level       => pkg_common_util.v_error_5,
+					p_log_message     => lv_err_msg,
+					p_created_by      => gv_proc_name||'.SP_COST_SPLITING_PO'
+				);
+		 END LOOP;
+
+	END;
+
+	lv_no_of_rec_proces:=NVL(lt_invoice_det.COUNT,0);
+	--Modified ION checking and completion of Cost Split Process:
+	sp_ion_updation_check(pi_job_id);
+
+	--Credit note check invoices
+	--This calling is moved to invoice matching process...
+	--sp_credit_note_check(pi_job_id);
+
+	--Updating Awaiting ION Error Message
+	sp_awaiting_ions_error(pi_job_id);
+
+	--Failed Invoices deletion Process
+	sp_failed_cost_split_invoice();
+    sp_update_chargeable_days(pi_job_id);											   
+		pkg_common_util.pr_event_log
+		(
+			p_event_id           => gv_event_id,
+			p_process_id         => lv_process_id,
+			p_proc_name          => lv_proc_name,
+			p_no_of_rec_proce    => lv_no_of_rec_proces,
+			p_status             => pkg_common_util.v_status_end,
+			p_process_name       => gv_proc_name,
+			p_last_modified_by   => lv_last_modified_by
+		);
+
+
+
+EXCEPTION
+	WHEN OTHERS THEN
+		--Event Logging
+		pkg_common_util.pr_event_log
+		(
+			p_event_id           => gv_event_id,
+			p_process_id         => lv_process_id,
+			p_proc_name          => lv_proc_name,
+			p_no_of_rec_proce    => lv_no_of_rec_proces,
+			p_status             => pkg_common_util.v_status_error,
+			p_process_name       => gv_proc_name,
+			p_last_modified_by   => lv_last_modified_by,
+			p_error_message		 => DBMS_UTILITY.FORMAT_ERROR_BACKTRACE ()||sqlerrm
+		);
+
+		 pkg_common_util.pr_error_log
+		(
+			p_event_id        => gv_event_id,
+			p_error_type      => pkg_common_util.v_technical_error,
+			p_error_process   => gv_invoice_logging,
+			p_log_level       => pkg_common_util.v_error_5,
+			p_log_message     => 'Problem During Invoice Cost Split Error:'||Substr(sqlerrm,1,200)||DBMS_UTILITY.FORMAT_ERROR_BACKTRACE (),
+			p_created_by      => gv_proc_name||'.SP_COST_SPLITING_PO'
+		);
+END sp_cost_spliting_po;
+
+/*-------------------------------------------------------------------------------------------------
+	 NAME:          fn_generic_pipeline
+	 PURPOSE:     Pipelined function to get the required information
+	 REVISIONS:
+	 VER            DATE                     AUTHOR                       DESCRIPTION
+	 ---------  ----------                  ---------------       ------------------------------------
+	 1.0        DEC/01/2015                 NARESH               Function is created
+  -------------------------------------------------------------------------------------------------*/
+FUNCTION fn_generic_pipeline
+(
+	pr_data								IN 	ltrec_invoice_split
+) RETURN GVT_INVOICE_SPLIT PIPELINED
+IS
+	lt_pipeline					GV_INVOICE_SPLIT:=GV_INVOICE_SPLIT(NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,
+																	NULL,NULL,NULL,NULL,NULL,NULL);
+	ltrec_invoice_split_det		ltrec_invoice_split1;
+
+	lv_po_count					NUMBER;
+	lv_default_po				VARCHAR2(40);
+
+	lr_po_line_item				t_inb_inv_po_line_item%ROWTYPE;
+
+	lv_default_gl_acct			VARCHAR2(40);
+	lv_missing_gl_acct			VARCHAR2(40);
+	lv_gl_acct					VARCHAR2(40);
+
+	lr_ion_map					t_podely_ion_map%ROWTYPE;
+
+	lv_ion						VARCHAR2(40);
+	lv_role_id					VARCHAR2(40);
+
+	lv_notification_cnt			NUMBER;
+	lv_po_cnt					NUMBER;
+    v_s4_hana_count             NUMBER;
+BEGIN
+
+	LOOP
+		FETCH pr_data BULK COLLECT INTO ltrec_invoice_split_det LIMIT gv_limit;
+
+		FOR i IN 1..ltrec_invoice_split_det.COUNT
+		LOOP
+			BEGIN
+				lv_default_gl_acct:=NULL;
+				lv_po_count:=NULL;
+				lr_po_line_item:=NULL;
+				lv_gl_acct:=NULL;
+				lv_missing_gl_acct:=NULL;
+				lr_ion_map:=NULL;
+				lv_ion:=NULL;
+				lv_role_id:=NULL;
+
+
+			-- IF ltrec_invoice_split_det(i).gv_process_type IN ('DEFAULT_PO_CONTAINER','DEFAULT_PO_BL') THEN
+				-- SELECT COUNT (*)
+				-- INTO lv_po_count
+				-- FROM t_inb_inv_po_line_item
+				-- WHERE po_no LIKE 'PO_RD_%';
+
+				-- gv_po_cnt:=gv_po_cnt+1;
+				-- lv_po_cnt:=gv_po_cnt+lv_po_count;
+				-- lv_default_po := pkg_common_util.g_dflt_po||TO_CHAR(lv_po_cnt) ;
+			-- END IF;
+			-- IF ltrec_invoice_split_det(i).gv_process_type='DEFAULT_PO_CONTAINER' THEN
+
+				-- SELECT 	* INTO lr_po_line_item
+				-- FROM t_inb_inv_po_line_item WHERE po_lne_itm_id IN
+				-- (
+					-- SELECT MAX (PO_LNE_ITM_ID)
+					-- FROM	t_inb_inv_po_line_item
+					-- WHERE   invoice_no = ltrec_invoice_split_det(i).gv_invoice_no
+					-- AND carrier_id = ltrec_invoice_split_det(i).gv_carrier_id
+					-- AND container_no = ltrec_invoice_split_det(i).gv_container_no
+					-- AND cost_type_id = ltrec_invoice_split_det(i).gv_cost_type_id
+					-- AND active_status = pkg_common_util.g_active_sts
+				-- );
+			-- ELSIF ltrec_invoice_split_det(i).gv_process_type ='DEFAULT_PO_BL' THEN
+
+				-- SELECT 	* INTO lr_po_line_item
+				-- FROM t_inb_inv_po_line_item WHERE po_lne_itm_id IN
+				-- (
+					-- SELECT MAX (PO_LNE_ITM_ID)
+					-- FROM	t_inb_inv_po_line_item
+					-- WHERE   invoice_no = ltrec_invoice_split_det(i).gv_invoice_no
+					-- AND carrier_id = ltrec_invoice_split_det(i).gv_carrier_id
+					-- AND bl_no = ltrec_invoice_split_det(i).gv_bl_no
+					-- AND cost_type_id = ltrec_invoice_split_det(i).gv_cost_type_id
+					-- AND active_status = pkg_common_util.g_active_sts
+				-- );
+
+			IF ltrec_invoice_split_det(i).gv_process_type='GL_ACCT_UPDATION' THEN
+                DBMS_OUTPUT.PUT_LINE('In BEFORE GL ACCT');
+				--If Cost Type is Rounding Difference then use default gl acct no
+				IF pkg_common_util.g_rounding_costtype_id = ltrec_invoice_split_det(i).gv_cost_type_id THEN
+
+					BEGIN
+						lv_default_gl_acct:=lv_rounding_po_gl_acct;
+					EXCEPTION
+						WHEN OTHERS THEN
+							lv_default_gl_acct:=NULL;
+					END ;
+				END IF;
+
+				lv_gl_acct:=lv_default_gl_acct;
+
+				--If corresponding gl account no for given cost type id exists
+IF lv_gl_acct IS NULL THEN
+					BEGIN
+                        v_s4_hana_count := 0;
+
+                        SELECT COUNT(*) INTO v_s4_hana_count
+                          FROM t_inb_invoice inv
+                        WHERE /*inv.receiver_ctry_id IN (SELECT key_value
+                                                         FROM t_fia_config
+                                                        WHERE key_category = pkg_common_util.v_inv_posting_sap_hana_ctgry
+                                                          AND key_name = pkg_common_util.v_inv_posting_sap_hana_ctry_id_key)
+				          AND*/ nvl(final_dest_ctry_id,(SELECT DISTINCT final_dest_ctry_id
+                                                        FROM t_inb_inv_so
+                                                        WHERE inv_id=inv.inv_id)) in (SELECT key_value
+                                                                                       FROM t_fia_config
+                                                                                       WHERE key_category = pkg_common_util.v_inv_posting_sap_hana_ctgry
+                                                                                       AND key_name = pkg_common_util.v_inv_posting_sap_hana_ctry_id_key)
+                          AND inv.invoice_no = ltrec_invoice_split_det(i).gv_invoice_no;
+
+
+                    IF v_s4_hana_count = 0 THEN
+						SELECT /*+CACHE_RESULT*/ gl_acct_no
+						INTO  lv_gl_acct
+						FROM  t_gl_acct_master
+						WHERE      cost_type_id = ltrec_invoice_split_det(i).gv_cost_type_id
+							  AND  inb_outb_id = pkg_common_util.g_inb_outb_id
+							  AND  ship_mode_id = ltrec_invoice_split_det(i).gv_ship_mode_id
+							  AND  shiptype_id  = ltrec_invoice_split_det(i).gv_shipment_type
+							  AND  NVL(sail_type_id,-1) = NVL(ltrec_invoice_split_det(i).gv_sail_type_id,-1)
+							  ;
+                    ELSE
+
+                        BEGIN
+                            SELECT /*+CACHE_RESULT*/ gl_acct_no_s4
+                            INTO  lv_gl_acct
+                            FROM  t_gl_acct_master
+                            WHERE      cost_type_id = ltrec_invoice_split_det(i).gv_cost_type_id
+                                  AND  inb_outb_id = pkg_common_util.g_inb_outb_id
+                                  AND  ship_mode_id = ltrec_invoice_split_det(i).gv_ship_mode_id
+                                  AND  NVL(shiptype_id,1)  = NVL(ltrec_invoice_split_det(i).gv_shipment_type,1)
+                                  AND  NVL(sail_type_id,-1) = NVL(ltrec_invoice_split_det(i).gv_sail_type_id,-1)
+                                  ;
+                           IF   lv_gl_acct IS NULL THEN
+                            lv_gl_acct := lv_s4_default_gl_acct;
+                           END IF;
+                        EXCEPTION
+                            WHEN OTHERS THEN
+                            lv_gl_acct := lv_s4_default_gl_acct;
+                        END;
+                    END IF;
+					EXCEPTION
+						WHEN OTHERS THEN
+							lv_gl_acct:=NULL;
+					END;
+				END IF;
+
+				--No data exists for given cost type id in master table then go with missing gl acct no
+				--Different GL acct for Different Ship modes
+				--RFC149
+				IF lv_gl_acct IS NULL THEN
+					BEGIN
+						IF  ltrec_invoice_split_det(i).gv_ship_mode_id = pkg_common_util.v_ocean_shipmode_1 THEN
+							lv_missing_gl_acct:=lv_default_gl_acct_ocean;
+						ELSIF ltrec_invoice_split_det(i).gv_ship_mode_id = pkg_common_util.v_truck_shipmode_2 THEN
+							IF ltrec_invoice_split_det(i).gv_sail_type_id = pkg_common_util.v_sailtype_collect THEN
+								lv_missing_gl_acct := lv_default_gl_truck_collect;
+							ELSIF ltrec_invoice_split_det(i).gv_sail_type_id = pkg_common_util.v_sailtype_prepaid THEN
+								lv_missing_gl_acct := lv_default_gl_truck_prepaid;
+							ELSIF ltrec_invoice_split_det(i).gv_sail_type_id = pkg_common_util.v_sailtype_prepaid_asl THEN
+								lv_missing_gl_acct := lv_default_gl_truck_prepaidasl;
+							END IF;
+						ELSE
+							IF ltrec_invoice_split_det(i).gv_sail_type_id = pkg_common_util.v_sailtype_collect THEN
+								lv_missing_gl_acct := lv_default_gl_air_collect;
+							ELSIF ltrec_invoice_split_det(i).gv_sail_type_id = pkg_common_util.v_sailtype_prepaid THEN
+								lv_missing_gl_acct := lv_default_gl_air_prepaid;
+							ELSIF ltrec_invoice_split_det(i).gv_sail_type_id = pkg_common_util.v_sailtype_prepaid_asl THEN
+								lv_missing_gl_acct := lv_default_gl_air_prepaid_asl;
+							END IF;
+						END IF;
+
+							lv_gl_acct:=lv_missing_gl_acct;
+
+							lv_notification_cnt:=ltn_notiification_det.COUNT+1;
+							ltn_notiification_det.EXTEND;
+
+							ltn_notiification_det(lv_notification_cnt).lr_invoice_no:=	ltrec_invoice_split_det(i).gv_invoice_no;
+							ltn_notiification_det(lv_notification_cnt).lr_carrier_id:=  ltrec_invoice_split_det(i).gv_carrier_id;
+							ltn_notiification_det(lv_notification_cnt).lr_container_no:=		ltrec_invoice_split_det(i).gv_container_no;
+							ltn_notiification_det(lv_notification_cnt).lr_bl_no:=		ltrec_invoice_split_det(i).gv_bl_no;
+							ltn_notiification_det(lv_notification_cnt).lr_cost_type_id:=ltrec_invoice_split_det(i).gv_cost_type_id;
+							ltn_notiification_det(lv_notification_cnt).lr_notification_category:=pkg_common_util.v_inb_gl_acct_missing;
+							ltn_notiification_det(lv_notification_cnt).lr_notification_msg:='GLAccount is missed';
+							--Po no is inserted in customer no filed
+							ltn_notiification_det(lv_notification_cnt).lr_customer_no	  := ltrec_invoice_split_det(i).gv_po_no;
+							ltn_notiification_det(lv_notification_cnt).lr_so_no	  		  := ltrec_invoice_split_det(i).gv_so_no;
+					EXCEPTION
+						WHEN OTHERS THEN
+							lv_missing_gl_acct:=NULL;
+					END ;
+
+				END IF;
+
+			--ION Updation Process
+			ELSIF ltrec_invoice_split_det(i).gv_process_type='ION_UPDATION' THEN
+            BEGIN
+            dbms_output.put_line('ION Block');
+         SELECT /*+CACHE_RESULT*/ *
+					into lr_ion_map
+					FROM t_podely_ion_map
+					WHERE   UPPER(TRIM(notify_party_name)) = UPPER(TRIM(ltrec_invoice_split_det(i).gv_notify_party_name))
+							AND podely_unlocode = (SELECT location_code From t_location_code WHERE location_id=ltrec_invoice_split_det(i).gv_notify_city AND rownum=1)
+							AND podely_country_code = fn_get_common_description(ltrec_invoice_split_det(i).gv_final_dest_ctry_id,'COUNTRY_CODE')
+							AND mot_id = ltrec_invoice_split_det(i).gv_ship_mode_id
+							AND NVL(sail_type_id,-1) = NVL(ltrec_invoice_split_det(i).gv_sail_type_id,-1)
+                           AND upper(legal_entity) like '%'||upper(ltrec_invoice_split_det(i).legal_entity)||'%'
+                            AND ROWNUM=1
+							AND active_status='Y';
+               --   dbms_output.put_line('1. ION Block'||lr_ion_map.default_ion);
+                   EXCEPTION
+					WHEN OTHERS THEN
+                     dbms_output.put_line('ION Block : EXCEPTION 1');
+                     dbms_output.put_line('Error : '||dbms_utility.format_error_backtrace||sqlerrm);
+						NULL;
+	END;
+    IF lr_ion_map.default_ion	IS NOT NULL THEN
+					lv_ion:=lr_ion_map.default_ion;
+				END IF;
+         IF lr_ion_map.default_ion	IS NULL THEN
+
+			BEGIN
+			SELECT /*+CACHE_RESULT*/ *
+					into lr_ion_map
+					FROM t_podely_ion_map
+					WHERE   UPPER(TRIM(notify_party_name)) = UPPER(TRIM(ltrec_invoice_split_det(i).gv_notify_party_name))
+							AND podely_unlocode = (SELECT location_code From t_location_code WHERE location_id=ltrec_invoice_split_det(i).gv_notify_city AND rownum=1)
+							AND podely_country_code = fn_get_common_description(ltrec_invoice_split_det(i).gv_final_dest_ctry_id,'COUNTRY_CODE')
+							AND mot_id = ltrec_invoice_split_det(i).gv_ship_mode_id
+							AND NVL(sail_type_id,-1) = NVL(ltrec_invoice_split_det(i).gv_sail_type_id,-1)
+                             AND ROWNUM=1
+							AND active_status='Y';
+                         --   dbms_output.put_line('2. ION Block'||lr_ion_map.default_ion);
+					EXCEPTION
+					WHEN OTHERS THEN
+                 --    dbms_output.put_line('ION Block : EXCEPTION 2');
+                 --    dbms_output.put_line('Error : '||dbms_utility.format_error_backtrace||sqlerrm);
+						NULL;
+				END;
+				IF lr_ion_map.default_ion	IS NOT NULL THEN
+					lv_ion:=lr_ion_map.default_ion;
+				END IF;
+		end if;
+				IF lv_ion IS NULL THEN
+					lr_ion_map:=NULL;
+					BEGIN
+                    --RFC 220 ION apping based on legal entity
+						SELECT /*+CACHE_RESULT*/ *
+						into lr_ion_map
+						FROM t_podely_ion_map
+						WHERE   UPPER(TRIM(notify_party_name)) = UPPER(TRIM(ltrec_invoice_split_det(i).gv_notify_party_name))
+								AND podely_country_code IS NULL
+								AND podely_unlocode IS NULL
+								AND mot_id = ltrec_invoice_split_det(i).gv_ship_mode_id
+								AND NVL(sail_type_id,-1) = NVL(ltrec_invoice_split_det(i).gv_sail_type_id,-1)
+                             AND upper(legal_entity) like '%'||upper(ltrec_invoice_split_det(i).legal_entity)||'%'
+                             AND ROWNUM=1
+								AND active_status='Y';
+                             --   dbms_output.put_line('3. ION Block'||lr_ion_map.default_ion);
+					EXCEPTION
+						WHEN OTHERS THEN
+							dbms_output.put_line('ION Block : EXCEPTION 3');
+					END;
+
+					IF lr_ion_map.default_ion	IS NOT NULL THEN
+						lv_ion:=lr_ion_map.default_ion;
+					END IF;
+				END IF;
+                 IF lr_ion_map.default_ion is null then
+						BEGIN
+                        SELECT /*+CACHE_RESULT*/ *
+						into lr_ion_map
+						FROM t_podely_ion_map
+						WHERE   UPPER(TRIM(notify_party_name)) = UPPER(TRIM(ltrec_invoice_split_det(i).gv_notify_party_name))
+								AND podely_country_code IS NULL
+								AND podely_unlocode IS NULL
+								AND mot_id = ltrec_invoice_split_det(i).gv_ship_mode_id
+								AND NVL(sail_type_id,-1) = NVL(ltrec_invoice_split_det(i).gv_sail_type_id,-1)
+                            AND ROWNUM=1
+								AND active_status='Y';
+                             --   dbms_output.put_line('4. ION Block'||lr_ion_map.default_ion);
+                    EXCEPTION
+						WHEN OTHERS THEN
+							dbms_output.put_line('ION Block : EXCEPTION 4');
+					END;
+
+					IF lr_ion_map.default_ion	IS NOT NULL THEN
+						lv_ion:=lr_ion_map.default_ion;
+					END IF;
+				END IF;
+				IF lv_ion IS NULL THEN
+						lr_ion_map:=NULL;
+					BEGIN
+                    --RFC 220 ION apping based on legal entity
+						SELECT /*+CACHE_RESULT*/ *
+						into lr_ion_map
+						FROM t_podely_ion_map
+						WHERE     notify_party_name IS NULL
+							AND podely_country_code IS NULL
+							AND podely_unlocode = (SELECT location_code From t_location_code WHERE location_id=ltrec_invoice_split_det(i).gv_notify_city AND rownum=1)
+							AND mot_id = ltrec_invoice_split_det(i).gv_ship_mode_id
+							AND NVL(sail_type_id,-1) = NVL(ltrec_invoice_split_det(i).gv_sail_type_id,-1)
+                           AND upper(legal_entity) like '%'||upper(ltrec_invoice_split_det(i).legal_entity)||'%'
+                           AND ROWNUM=1
+							AND active_status='Y';
+                            dbms_output.put_line('5. ION Block'||lr_ion_map.default_ion);
+						EXCEPTION
+						WHEN OTHERS THEN
+							dbms_output.put_line('ION Block : EXCEPTION 5');
+					END;
+
+					IF lr_ion_map.default_ion	IS NOT NULL THEN
+						lv_ion:=lr_ion_map.default_ion;
+					END IF;
+				END IF;
+					IF lr_ion_map.default_ion is null then
+					BEGIN
+                            SELECT /*+CACHE_RESULT*/ *
+						into lr_ion_map
+						FROM t_podely_ion_map
+						WHERE     notify_party_name IS NULL
+							AND podely_country_code IS NULL
+							AND podely_unlocode = (SELECT location_code From t_location_code WHERE location_id=ltrec_invoice_split_det(i).gv_notify_city AND rownum=1)
+							AND mot_id = ltrec_invoice_split_det(i).gv_ship_mode_id
+							AND NVL(sail_type_id,-1) = NVL(ltrec_invoice_split_det(i).gv_sail_type_id,-1)
+                          AND ROWNUM=1
+							AND active_status='Y';
+                        --    dbms_output.put_line('6. ION Block'||lr_ion_map.default_ion);
+					EXCEPTION
+						WHEN OTHERS THEN
+							dbms_output.put_line('ION Block : EXCEPTION 6');
+					END;
+
+					IF lr_ion_map.default_ion	IS NOT NULL THEN
+						lv_ion:=lr_ion_map.default_ion;
+					END IF;
+				END IF;
+
+				IF lv_ion IS NULL THEN
+						lr_ion_map:=NULL;
+
+					BEGIN
+                    --RFC 220 ION apping based on legal entity
+						SELECT *
+						into lr_ion_map
+						FROM t_podely_ion_map
+						WHERE   notify_party_name IS NULL
+								AND podely_country_code = fn_get_common_description(ltrec_invoice_split_det(i).gv_final_dest_ctry_id,'COUNTRY_CODE')
+								AND podely_unlocode IS NULL
+								AND mot_id = ltrec_invoice_split_det(i).gv_ship_mode_id
+								AND NVL(sail_type_id,-1) = NVL(ltrec_invoice_split_det(i).gv_sail_type_id,-1)
+                               AND upper(legal_entity) like '%'||upper(ltrec_invoice_split_det(i).legal_entity)||'%'
+                                AND ROWNUM=1
+								AND active_status='Y';
+                                dbms_output.put_line('7. ION Block'||lr_ion_map.default_ion);
+					EXCEPTION
+						WHEN OTHERS THEN
+							dbms_output.put_line('ION Block : EXCEPTION 7');
+					END;
+
+					IF lr_ion_map.default_ion	IS NOT NULL THEN
+						lv_ion:=lr_ion_map.default_ion;
+					END IF;
+				END IF;
+
+                     if lr_ion_map.default_ion is null then
+					 BEGIN
+                                SELECT *
+						into lr_ion_map
+						FROM t_podely_ion_map
+						WHERE   notify_party_name IS NULL
+								AND podely_country_code = fn_get_common_description(ltrec_invoice_split_det(i).gv_final_dest_ctry_id,'COUNTRY_CODE')
+								AND podely_unlocode IS NULL
+								AND mot_id = ltrec_invoice_split_det(i).gv_ship_mode_id
+								AND NVL(sail_type_id,-1) = NVL(ltrec_invoice_split_det(i).gv_sail_type_id,-1)
+                               AND ROWNUM=1
+								AND active_status='Y';
+                             --   dbms_output.put_line('8. ION Block'||lr_ion_map.default_ion);
+					EXCEPTION
+						WHEN OTHERS THEN
+							dbms_output.put_line('ION Block : EXCEPTION 8');
+					END;
+				IF lr_ion_map.default_ion	IS NOT NULL THEN
+						lv_ion:=lr_ion_map.default_ion;
+					END IF;
+				END IF;
+			--If no matching ION is found then assign default ion
+				lv_ion:=NVL(lv_ion,pkg_common_util.v_inb_shipment_default_ion);
+				BEGIN
+					SELECT /*+CACHE_RESULT*/ role_id
+					INTO   lv_role_id
+					FROM   t_ion_usergrp_map
+					WHERE  ion=lv_ion
+						  AND mot_id = ltrec_invoice_split_det(i).gv_ship_mode_id
+						  AND NVL(sail_type_id,-1) = NVL(ltrec_invoice_split_det(i).gv_sail_type_id,-1)
+					AND ROWNUM=1
+					AND active_status='Y';
+
+				EXCEPTION
+					WHEN OTHERS THEN
+						NULL;
+				END;
+			END IF;
+
+				lt_pipeline.gv_invoice_no			:= ltrec_invoice_split_det(i).gv_invoice_no;
+				lt_pipeline.gv_carrier_id			:= ltrec_invoice_split_det(i).gv_carrier_id;
+				lt_pipeline.gv_inv_id				:= ltrec_invoice_split_det(i).gv_inv_id;
+
+				lt_pipeline.gv_gl_acct_no			:= lv_gl_acct;
+
+				lt_pipeline.gv_cost_type_id			:= ltrec_invoice_split_det(i).gv_cost_type_id;
+				lt_pipeline.gv_container_no			:= NVL(lr_po_line_item.container_no,ltrec_invoice_split_det(i).gv_container_no);
+				lt_pipeline.gv_bl_no				:= NVL(lr_po_line_item.bl_no,ltrec_invoice_split_det(i).gv_bl_no);
+
+				lt_pipeline.gv_po_no				:= NVL(lv_default_po,ltrec_invoice_split_det(i).gv_po_no);
+
+				lt_pipeline.gv_ion					:= lv_ion;
+				lt_pipeline.gv_process_type			:= ltrec_invoice_split_det(i).gv_process_type;
+				lt_pipeline.gv_cost					:= ltrec_invoice_split_det(i).gv_cost;
+
+				lt_pipeline.gv_notify_party_name	:= ltrec_invoice_split_det(i).gv_notify_party_name;
+				lt_pipeline.gv_notify_city			:= ltrec_invoice_split_det(i).gv_notify_city;
+				lt_pipeline.gv_final_dest_ctry_id	:= ltrec_invoice_split_det(i).gv_final_dest_ctry_id;
+
+				lt_pipeline.gv_role_id				:= NVL(lv_role_id,ltrec_invoice_split_det(i).gv_role_id);
+
+				lt_pipeline.gv_inv_po_id		    := ltrec_invoice_split_det(i).gv_inv_po_id;
+				lt_pipeline.gv_material_tax_code    := ltrec_invoice_split_det(i).gv_material_tax_code;
+
+				lt_pipeline.gv_ship_mode_id		    := ltrec_invoice_split_det(i).gv_ship_mode_id;
+				lt_pipeline.gv_truck_invoice_identifier    := ltrec_invoice_split_det(i).gv_truck_invoice_identifier;
+				lt_pipeline.gv_so_no			    := ltrec_invoice_split_det(i).gv_so_no;
+				lt_pipeline.gv_sail_type_id			:= ltrec_invoice_split_det(i).gv_sail_type_id;
+                lt_pipeline.gv_source_system		:= ltrec_invoice_split_det(i).source_system;        --FIPINB-1400 - Processing of ERP indicator value from staging to main tables
+
+
+
+			PIPE ROW(lt_pipeline);
+			END;
+
+		END LOOP;
+
+		EXIT WHEN pr_data%NOTFOUND;
+
+	END LOOP;
+
+    CLOSE pr_data;
+
+    RETURN ;
+
+EXCEPTION
+	WHEN OTHERS THEN
+		RETURN ;
+END fn_generic_pipeline;
+/*-------------------------------------------------------------------------------------------------
+	 NAME:          sp_failed_cost_split_invoice
+	 PURPOSE:     Failed Invoices deletion process
+	 REVISIONS:
+	 VER            DATE                     AUTHOR                       DESCRIPTION
+	 ---------  ----------                  ---------------       ------------------------------------
+	 1.0        DEC/01/2015                 NARESH               Procedure is created
+  -------------------------------------------------------------------------------------------------*/
+PROCEDURE sp_failed_cost_split_invoice
+IS
+		lt_delete_invoice_det 	lntt_invoice_det;
+BEGIN
+		lt_delete_invoice_det:=lt_invoice_det1;
+
+		IF lt_delete_invoice_det.COUNT > 0 THEN
+			--CR98
+			FORALL i IN INDICES OF lt_delete_invoice_det
+			DELETE t_inb_inv_po_line_item
+			WHERE  invoice_no = lt_delete_invoice_det(i).lr_invoice_no
+				AND carrier_id = lt_delete_invoice_det(i).lr_carrier_id
+				AND inv_id     = lt_delete_invoice_det(i).lr_inv_id
+				AND active_status = pkg_common_util.g_active_sts;
+			COMMIT;
+			--CR98
+			FORALL i IN INDICES OF lt_delete_invoice_det
+			DELETE t_inb_inv_po
+			WHERE  invoice_no = lt_delete_invoice_det(i).lr_invoice_no
+				AND carrier_id = lt_delete_invoice_det(i).lr_carrier_id
+				AND inv_id     = lt_delete_invoice_det(i).lr_inv_id
+				AND active_status = pkg_common_util.g_active_sts;
+			COMMIT;
+			--CR98
+			--Updating the status from invoice loading to cost split error
+            --RFC 182 - Invoice status as disputed Internal added
+			FORALL i IN INDICES OF lt_delete_invoice_det
+			UPDATE t_inb_invoice
+			SET status = pkg_common_util.g_cost_split_err, --Cost Split Errors
+				failed_reason = pkg_common_util.v_costsplit_failed_reason,
+				error_message = pkg_common_util.v_costsplit_failed_reason,
+				error_status = pkg_common_util.v_y_status,--PRB0052468
+				invoice_status = pkg_common_util.v_disputed_internal
+			WHERE	invoice_no = lt_delete_invoice_det(i).lr_invoice_no
+				AND carrier_id = lt_delete_invoice_det(i).lr_carrier_id
+				AND inv_version = pkg_common_util.v_inb_inv_version_def
+				AND inv_id      = lt_delete_invoice_det(i).lr_inv_id
+				AND status IN (pkg_common_util.v_inb_inv_received_pdf,pkg_common_util.g_cost_split_sts,pkg_common_util.v_inb_inv_matching_completed)
+				;
+
+			--If 241 error code is configured then send the notification
+			--//6.10.1 Send notification to Carriers
+			IF INSTR(lv_config_error_codes,pkg_common_util.g_cost_split_err)>0 THEN
+				FOR i IN 1..lt_delete_invoice_det.COUNT
+				LOOP
+					BEGIN
+
+						pkg_load_inbound_invoices.sp_notification_rec_insertion
+						(
+							pi_invoice_no				=> lt_delete_invoice_det(i).lr_invoice_no,
+							pi_carrier_id				=> lt_delete_invoice_det(i).lr_carrier_id,
+							pi_notification_category	=> pkg_common_util.v_inb_costsplit_cat,
+							pi_notification_reason		=> pkg_common_util.v_inb_costsplit_error,
+							pi_market_user_id			=> 108 --pkg_load_inbound_invoices.fn_get_carrier_assigned_roleid(lt_delete_invoice_det(i).lr_carrier_id)
+						);
+
+					EXCEPTION
+						WHEN OTHERS THEN
+							NULL;
+					END;
+				END LOOP;
+			END IF;
+
+		END IF;
+		COMMIT;
+
+EXCEPTION
+	WHEN OTHERS THEN
+		 pkg_common_util.pr_error_log
+		(
+			p_event_id        => gv_event_id,
+			p_error_type      => pkg_common_util.v_technical_error,
+			p_error_process   => gv_invoice_logging,
+			p_log_level       => pkg_common_util.v_error_5,
+			p_log_message     => 'Problem During Invoice Cost Split Deletion Error:'||Substr(sqlerrm,1,200),
+			p_created_by      => gv_proc_name||'.sp_failed_cost_split_invoice'
+		);
+
+END sp_failed_cost_split_invoice;
+
+/*-------------------------------------------------------------------------------------------------
+	 NAME:          sp_ion_updation_check
+	 PURPOSE:     For un batch job records processing
+	 REVISIONS:
+	 VER            DATE                     AUTHOR                       DESCRIPTION
+	 ---------  ----------                  ---------------       ------------------------------------
+	 1.0        DEC/01/2015                 NARESH               Procedure is created
+  -------------------------------------------------------------------------------------------------*/
+PROCEDURE sp_ion_updation_check
+(
+	pi_job_id						IN	NUMBER
+)
+IS
+	le_exception 					EXCEPTION;
+	lv_count						NUMBER;
+	lv_gl_count						NUMBER;
+	lv_ion_no						VARCHAR2(100);
+	lv_user_role_id					VARCHAR2(50);
+BEGIN
+		--Looping all awaiting invoices for further process
+		--CR98
+		FOR i IN
+		(
+			SELECT  s.inv_id,invoice_no,inv_version,carrier_id,ship_mode_id,sail_type_id
+			FROM 	t_inb_invoice s
+			WHERE 	s.status = pkg_common_util.g_awaiting_ion_sts
+					AND s.job_id <> pi_job_id
+					AND NVL(s.Invoice_status,-1) IN (-1,5,12,14)
+					AND s.inv_version = pkg_common_util.v_inb_inv_version_def
+					--PRB0053005 Excluding the invoices which are not having PDF from revalidation
+					AND s.invoice_file_name IS NOT NULL AND s.invoice_file_path IS NOT NULL
+		)
+		LOOP
+			BEGIN
+
+					lv_count		:= 0;
+					lv_gl_count		:= 0;
+					lv_ion_no		:= NULL;
+					lv_user_role_id		:= NULL;
+					--CR98
+					SELECT	COUNT(CASE WHEN (inv_po.ion IS NULL OR inv_po.ion= pkg_common_util.v_inb_shipment_default_ion) THEN 1 END),
+							COUNT(DISTINCT inv_po.ion),
+							MAX(inv_po.ion)
+							INTO
+							lv_count,
+							lv_gl_count,
+							lv_ion_no
+					FROM 	t_inb_inv_po inv_po
+					WHERE 	inv_version = pkg_common_util.v_inb_inv_version_def
+							AND invoice_no = i.invoice_no
+							AND carrier_id = i.carrier_id
+							AND inv_po.inv_id = i.inv_id
+							AND active_status = pkg_common_util.g_active_sts;
+
+				--User Group
+				--if exception occurs during user role from t_ion user group map table then assing the invoice to FIPINBOUND team
+				BEGIN
+					SELECT  role_id
+					INTO    lv_user_role_id
+					FROM    t_ion_usergrp_map
+					WHERE   ion=lv_ion_no
+							AND NVL(sail_type_id ,-1)=NVL(i.sail_type_id,-1)
+							AND mot_id = i.ship_mode_id
+							AND ROWNUM=1
+							AND active_status='Y';
+				EXCEPTION
+					WHEN OTHERS THEN
+						lv_user_role_id:=gv_fip_team_group_id;
+				END;
+
+
+				-- If ION is null or default ion (keep the status as Awaiting ION Updation as it is,no change in status)
+				IF lv_count > 0 THEN
+					UPDATE t_inb_invoice s
+					SET    s.market_user_grp_id = lv_user_role_id
+					WHERE  s.invoice_no      = i.invoice_no
+						   AND s.inv_version = i.inv_version
+						   AND s.carrier_id  = i.carrier_id
+						   AND s.inv_id 	 = i.inv_id
+						   AND s.active_status = pkg_common_util.g_active_sts;
+					COMMIT;
+					RAISE le_exception;
+				END IF;
+
+				--if everything is working fine for credit note invoice then no matching,no cost calculation directly assign to Matching completed and with auto approved status
+				--Credit check is moved to other procedure
+				UPDATE t_inb_invoice s
+				SET    s.job_id = pi_job_id ,
+					   s.status = CASE WHEN inv_credit_note_indicator=pkg_common_util.v_inv_indicator THEN pkg_common_util.g_cost_split_sts ELSE pkg_common_util.g_ion_upd_sts END,
+					   --s.status =  pkg_common_util.g_cost_split_sts,
+					   s.modification_date = SYSDATE,
+					   s.last_modified_by  = gv_proc_name,
+					  -- s.invoice_status  = CASE WHEN inv_credit_note_indicator=pkg_common_util.v_credit_note_indicator THEN
+					  --					             pkg_common_util.v_auto_approved_status ELSE NULL END,
+					   s.market_user_grp_id = lv_user_role_id,
+					   s.invoice_owner_group = lv_user_role_id
+			    WHERE  s.invoice_no      = i.invoice_no
+					   AND s.inv_version = i.inv_version
+					   AND s.carrier_id  = i.carrier_id
+					   AND s.inv_id 	 = i.inv_id
+					   AND s.active_status = pkg_common_util.g_active_sts;
+					   --AND s.inv_credit_note_indicator=pkg_common_util.v_inv_indicator;
+				COMMIT;
+
+			EXCEPTION
+				WHEN le_exception THEN
+					NULL;
+				WHEN OTHERS THEN
+					NULL;
+			END;
+		END LOOP;
+
+EXCEPTION
+		WHEN OTHERS THEN
+			NULL;
+END sp_ion_updation_check;
+
+/* -------------------------------------------------------------------------------------------------
+	 NAME:        sp_credit_note_check
+	 PURPOSE:     Credit Note Check
+	 REVISIONS:
+	 VER            DATE                     AUTHOR                       DESCRIPTION
+	 ---------  ----------                  ---------------       ------------------------------------
+	 1.0        Mar/09/2016                 NARESH               Procedure is created
+  -------------------------------------------------------------------------------------------------
+*/
+--//6.10.2 Auto approval of credit notes
+PROCEDURE sp_credit_note_check
+(
+	pi_job_id					IN	NUMBER
+)
+IS
+	lr_rec				t_inb_invoice%ROWTYPE;
+	lv_invoiced_status	NUMBER;
+	lv_failed_reason	VARCHAR2(100);
+BEGIN
+
+	--CR98 ---Change it required for entire procedure...
+	--Credit Note invoices against current job id
+	FOR i IN (  SELECT invoice_no,inv_id,carrier_id,reference_invoice_no,invoice_status,status,job_id,inv_version,service_provider_code,invoiced_cost,tax_id ,MATERIAL_TAX_CODE FROM t_inb_invoice inv
+				WHERE 	inv.job_id = pi_job_id
+						AND inv_credit_note_indicator=pkg_common_util.v_credit_note_indicator
+						AND inv.inv_version = pkg_common_util.v_inb_inv_version_def
+						AND status NOT IN ( pkg_common_util.g_awaiting_ion_sts,pkg_common_util.g_po_missing_material_ctry,pkg_common_util.g_cost_split_err) --Status 241 is added as part of PRB0054482   --<<WAVE2 Requirement >>----
+						AND active_status = pkg_common_util.v_y_status
+						--PRB0053005 Excluding the invoices which are not having PDF from revalidation
+						AND invoice_file_name IS NOT NULL AND invoice_file_path IS NOT NULL
+			 )
+	LOOP
+		lv_invoiced_status:=NULL;
+		lr_rec			  :=NULL;
+		lv_failed_reason  :=NULL;
+		BEGIN
+		--dbms_output.put_line('Added : 1 job_id : '||pi_job_id||' inv_id : '||i.inv_id);
+			--Fetching Reference Invoice for credit note invoice
+			SELECT * INTO lr_rec
+			FROM	t_inb_invoice inv
+			WHERE	inv.carrier_id				= i.carrier_id
+					AND inv.invoice_no 			= i.reference_invoice_no
+					AND inv.inv_version         = i.inv_version
+					AND inv.active_status  = pkg_common_util.v_y_status
+					AND inv_credit_note_indicator=pkg_common_util.v_inv_indicator
+					AND inv.service_provider_code	= i.service_provider_code
+					AND status >= pkg_common_util.v_inb_inv_matching_completed
+					AND NVL(inv.invoice_status,-1) NOT IN (-1,2)
+					AND status NOT IN ( pkg_common_util.g_awaiting_ion_sts,pkg_common_util.g_cost_split_err,pkg_common_util.g_po_missing_material_ctry);
+
+           --If reference invoice is material country and it has missing po status then mark credit note as assigned  --<<WAVE2 Requirement >>----
+			IF lr_rec.status = pkg_common_util.g_po_missing_material_ctry THEN
+				lv_invoiced_status:=pkg_common_util.v_assigned_status;
+                dbms_output.put_line('if block');
+			--If referenced invoice cost and credit note invoice cost sum should be 0 and reference invoice should have special tax code
+			--START RFC140
+			ELSIF lr_rec.invoiced_cost+i.invoiced_cost = 0 AND lr_rec.invoice_status IS NOT NULL --AND lr_rec.invoice_status!=pkg_common_util.v_reject_invoice--AND lr_rec.tax_id = pkg_common_util.v_special_tax_id
+			THEN
+           lv_invoiced_status:=pkg_common_util.v_auto_approved_status;
+            --CR 139 Begin
+			ELSE
+             IF lr_rec.invoiced_cost+i.invoiced_cost <> 0
+              THEN
+				lv_failed_reason:='CN invoiced cost mismatch with Referenced Invoice';
+				lv_invoiced_status:=pkg_common_util.v_disputed_internal;
+              END IF;
+            IF  lr_rec.invoice_status=pkg_common_util.v_reject_invoice
+              THEN
+              lv_failed_reason:='CN invoiced cost mismatched with Referenced invoice with Rejected status'; --lv_failed_reason||'|'||'Referenced invoice is already rejected';
+--				lv_invoiced_status:=pkg_common_util.v_disputed_internal;
+              ELSIF lr_rec.invoice_status is NULL
+               THEN
+               lv_failed_reason:=RTRIM(LTRIM(lv_failed_reason||'|'||'Referenced invoice status is empty','|'),'|');
+				lv_invoiced_status:=pkg_common_util.v_disputed_internal;
+              END IF  ;
+     /*  IF nvl(lr_rec.tax_id,0) <> nvl(i.tax_id,0)
+            THEN
+            lv_failed_reason:=lv_failed_reason||'Tax code is not matching';
+            lv_invoiced_status:=pkg_common_util.v_disputed_internal;
+            END IF;*/
+
+             pkg_load_inbound_invoices.sp_notification_rec_insertion
+			  (
+				 pi_invoice_no				=> i.invoice_no,
+				 pi_carrier_id				=> i.carrier_id,
+				 pi_notification_category	=> pkg_common_util.v_inb_inv_dispute_internal,
+				 pi_notification_reason		=> lv_failed_reason,
+				 pi_market_user_id			=> 108
+			  );
+             END IF;
+    dbms_output.put_line('lr_rec.MATERIAL_TAX_CODE: '||lr_rec.MATERIAL_TAX_CODE||'i.MATERIAL_TAX_CODE: '||i.MATERIAL_TAX_CODE);
+            IF nvl(lr_rec.MATERIAL_TAX_CODE,0) <> nvl(i.MATERIAL_TAX_CODE,0)
+            THEN
+                 lv_failed_reason:=lv_failed_reason||'Tax code is not matching';
+                 lv_invoiced_status:=pkg_common_util.v_disputed_internal;
+            END IF;
+
+		EXCEPTION
+			WHEN OTHERS THEN
+            dbms_output.put_line(dbms_utility.format_error_backtrace||'   '||SQLERRM);
+				lv_invoiced_status:=pkg_common_util.v_disputed_internal;
+				lv_failed_reason:='Matching Reference Invoice with Service Provider combination does not exist';
+
+--                 pkg_load_inbound_invoices.sp_notification_rec_insertion
+--			  (
+--				 pi_invoice_no				=> i.invoice_no,
+--				 pi_carrier_id				=> i.carrier_id,
+--				 pi_notification_category	=> pkg_common_util.v_inb_inv_dispute_internal,
+--				 pi_notification_reason		=> lv_failed_reason,
+--				 pi_market_user_id			=> 108
+--			  );--CR 139 End
+		END;
+    	--END RFC140
+dbms_output.put_line('lv_invoiced_status: '||lv_invoiced_status);
+		--Credit Note invoice updation
+		UPDATE t_inb_invoice inv
+		SET    status 			= pkg_common_util.v_inb_inv_matching_completed,
+			   invoice_status 	= lv_invoiced_status,
+			   modification_date 	= SYSDATE,
+			   last_modified_by	= gv_proc_name,
+			   is_cancelled_cn  = CASE WHEN lv_invoiced_status = pkg_common_util.v_auto_approved_status THEN pkg_common_util.v_y_status ELSE NULL END,
+			   error_message	= RTRIM(LTRIM(error_message||'|'||lv_failed_reason,'|'),'|'),
+			   error_status = pkg_common_util.v_y_status
+		WHERE 	inv.job_id = pi_job_id
+				AND inv_credit_note_indicator=pkg_common_util.v_credit_note_indicator
+			    AND inv.inv_version = pkg_common_util.v_inb_inv_version_def
+				AND inv.inv_id = i.inv_id
+				AND active_status = pkg_common_util.v_y_status;
+		COMMIT;
+--pkg_common_util.v_disputed_internal
+        IF lv_invoiced_status = pkg_common_util.v_disputed_internal THEN
+        UPDATE t_inb_invoice inv
+			SET   is_cancelled_cn  = 'N'
+			WHERE 	inv.inv_version = pkg_common_util.v_inb_inv_version_def
+					AND inv.inv_id = lr_rec.inv_id
+					AND invoice_status IS NOT NULL;
+        commit;
+        END IF;
+dbms_output.put_line('lv_invoiced_status: '||lv_invoiced_status);
+    	--Normal Invoice Updation
+		IF lv_invoiced_status = pkg_common_util.v_auto_approved_status THEN
+			UPDATE t_inb_invoice inv
+			SET    invoice_status 	    = lv_invoiced_status,
+				   modification_date 	= SYSDATE,
+				   last_modified_by	= gv_proc_name,
+				   is_cancelled_cn  = CASE WHEN lv_invoiced_status = pkg_common_util.v_auto_approved_status THEN pkg_common_util.v_y_status ELSE is_cancelled_cn END
+			WHERE 	inv.inv_version = pkg_common_util.v_inb_inv_version_def
+					AND inv.inv_id = lr_rec.inv_id
+					AND invoice_status IS NOT NULL;
+                    COMMIT;
+
+			--PRB0055562 Correcting the invoices linking when one of the invoices in the set becomes Auto Approved - CN
+			PKG_LOAD_INBOUND_INVOICES.PR_RELINK_INVOICES(lr_rec.inv_id,'Inactivated all linked invoices of Auto Approved-CN, inv_id: '||lr_rec.inv_id,TRUE);
+
+		END IF;
+
+	END LOOP;
+
+EXCEPTION
+	WHEN OTHERS THEN
+		pkg_common_util.pr_error_log
+        (
+            p_event_id        => gv_event_id,
+            p_invoice_no      => lr_rec.invoice_no,
+            p_carrier_id      => lr_rec.carrier_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => gv_invoice_logging,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => sqlerrm||' CN_inv_status : '||lv_invoiced_status,
+            p_created_by      => gv_proc_name||'.SP_COST_SPLITING_PO'
+        );
+END sp_credit_note_check;
+--<<WAVE2 Requirement >>----
+--<<WAVE2 Requirement >>----
+PROCEDURE sp_po_upload_for_missing_pos
+(
+	pi_inv_id						IN 	NUMBER,
+	po_message						OUT VARCHAR2
+)
+IS
+	lv_cnt							NUMBER;
+	lv_po_seq						NUMBER;
+	lv_line_item_cost				NUMBER;
+	lv_ion_no						VARCHAR2(50);
+	lv_customer_order_no			VARCHAR2(50);
+	lv_default_gl_acct				VARCHAR2(50);
+	lv_missing_gl_acct				VARCHAR2(50);
+	lv_gl_acct						VARCHAR2(50);
+	lv_user_group					NUMBER;
+	lv_po_cnt						NUMBER;
+	lv_record_check					VARCHAR2(2):='N';
+	lr_inv_rec						t_inb_invoice%ROWTYPE;
+	lv_ion_miss_user_grp			NUMBER;
+BEGIN
+	--Truncate the global table first
+	COMMIT;
+	SELECT COUNT(1) INTO lv_po_cnt
+	FROM t_global_po_upload;
+
+
+	IF lv_po_cnt = 0 THEN
+		po_message:='PO Details are not received';
+		RETURN ;
+	END IF;
+
+	--Check non existing container details
+	SELECT COUNT(1) INTO lv_cnt
+	FROM	t_inb_inv_container cont
+	WHERE   cont.inv_id = pi_inv_id
+			AND NOT EXISTS (SELECT 1 FROM t_global_po_upload gt WHERE cont.container_no = gt.container_no);
+
+	IF lv_cnt > 0 THEN
+		po_message:='Upload File contains only partial data, Plz upload Full data';
+		EXECUTE IMMEDIATE 'TRUNCATE TABLE t_global_po_upload';
+		COMMIT; -- Delete the records from global temp (t_global_po_upload) table
+		RETURN ;
+	END IF;
+
+	--Check non existing BL details
+	SELECT COUNT(1) INTO lv_cnt
+	FROM	t_inb_inv_bl bl
+	WHERE   bl.inv_id = pi_inv_id
+			AND NOT EXISTS (SELECT 1 FROM t_global_po_upload gt WHERE bl.bl_no = gt.bl_no);
+
+	IF lv_cnt > 0 THEN
+		po_message:='Upload File contains only partial data, Plz upload Full data';
+		EXECUTE IMMEDIATE 'TRUNCATE TABLE t_global_po_upload';
+		COMMIT; -- Delete the records from global temp (t_global_po_upload) table
+		RETURN ;
+	END IF;
+
+	BEGIN
+		SELECT * INTO lr_inv_rec FROM t_inb_invoice WHERE inv_id = pi_inv_id
+							--PRB0053005 Excluding the invoices which are not having PDF from revalidation
+							AND invoice_file_name IS NOT NULL AND invoice_file_path IS NOT NULL;
+
+		lv_ion_miss_user_grp:=NULL;
+		BEGIN
+			SELECT /*+CACHE_RESULT*/ key_value INTO lv_ion_miss_user_grp
+			FROM   t_fia_config
+			WHERE  key_category ='PO_MISSING_USERS'
+				   AND key_name = (SELECT country_code FROM t_country WHERE country_id = lr_inv_rec.final_dest_ctry_id);
+		EXCEPTION
+			WHEN OTHERS THEN
+				lv_ion_miss_user_grp:=gv_fip_team_group_id;
+		END ;
+
+	EXCEPTION
+		WHEN OTHERS THEN
+			NULL;
+	END;
+
+	--Fetch all PO ,container no,bl no related information into temp tables
+	INSERT INTO t_inb_po_temp1
+	(
+		invoice_no,carrier_id,container_no,bl_no,po_no,inv_id,ion,qty,volume,weight,
+		customer_order_no,customer_code,container_id,bl_id,shipment_no
+	)
+	SELECT invoice_no,carrier_id,container_no,bl_no,po_number,pi_inv_id,ion,qty,
+		   volume,weight,customer_order_no,NULL,MAX(inv_cont_id),MAX(inv_bl_id),shipment_no
+	FROM
+	(
+		SELECT cont.invoice_no,cont.carrier_id,cont.container_no,po.bl_no,po.po_number,po.customer_order_no,po.ion,po.qty,po.weight,po.volume,
+			   po.shipment_no,inv_cont_id,NULL inv_bl_id
+		FROM   t_inb_inv_container cont,
+			   t_global_po_upload po
+		WHERE  cont.inv_id = pi_inv_id
+			   AND cont.container_no = po.container_no
+		UNION ALL
+		SELECT cont.invoice_no,cont.carrier_id,po.container_no,cont.bl_no,po.po_number,po.customer_order_no,po.ion,po.qty,po.weight,po.volume,
+			   po.shipment_no,NULL,inv_bl_id
+		FROM   t_inb_inv_bl cont,
+			   t_global_po_upload po
+		WHERE  cont.inv_id = pi_inv_id
+			   AND cont.bl_no = po.bl_no
+	) GROUP BY invoice_no,carrier_id,container_no,bl_no,po_number,ion,qty,
+			   volume,weight,customer_order_no,shipment_no;
+	COMMIT;
+
+	SELECT COUNT(1) INTO lv_cnt
+	FROM t_inb_po_temp1;
+
+	pkg_common_util.pr_error_log
+	(
+		p_event_id        => NULL,
+		p_error_type      => pkg_common_util.v_technical_error,
+		p_error_process   => 'INB_INVVFY',
+		p_log_level       => pkg_common_util.v_error_5,
+		p_log_message     => 'Upload Count '||lv_po_cnt||' Processing Count:'||lv_cnt||' pi_inv_id:'||pi_inv_id,
+		p_created_by      => 'SP_PO_UPLOAD_FOR_MISSING_POS'
+	);
+
+	--Load Pos data into T_INB_INV_PO and Line items
+	FOR pos IN (SELECT invoice_no,carrier_id,container_no,bl_no,po_no,inv_id,ion,volume,weight,
+					   customer_order_no,customer_code,container_id,bl_id,shipment_no,qty,
+					   SUM(volume) OVER (PARTITION BY container_no) total_volumn_per_cont,
+					   SUM(volume) OVER (PARTITION BY bl_no) 		total_volumn_per_bl
+				FROM   t_inb_po_temp1
+				)
+	LOOP
+		BEGIN
+			lv_po_seq:=seq_inb_inv_po_id.NEXTVAL;
+			--lv_ion_no:=pos.ion;
+			lv_customer_order_no:=pos.customer_order_no;
+			--PO Header Insertion
+			INSERT INTO t_inb_inv_po
+			(
+				inv_po_id, invoice_no, carrier_id, container_no, bl_no,
+				po_no, inv_id, ion, active_status, creation_date, volume,
+				weight, customer_order_no,customer_code,inv_version,
+				last_modified_by,modification_date,--,total_volume
+				qty,shipment_no
+			)
+			VALUES
+			(
+				lv_po_seq,pos.invoice_no,pos.carrier_id,pos.container_no,pos.bl_no,
+				pos.po_no,pos.inv_id,pos.ion,'Y',SYSDATE,pos.volume,
+				pos.weight,pos.customer_order_no,pos.customer_code,pkg_common_util.v_inb_inv_version_def, ---Inversion
+				gv_proc_name,SYSDATE,
+				pos.qty,pos.shipment_no
+			);
+
+			--PO Line item container
+			INSERT  INTO t_inb_inv_po_line_item
+			(
+				po_lne_itm_id, 			invoice_no, 			carrier_id,
+				bl_no, 					container_no, 			po_no,
+				cost_type_id, 			invoiced_cost, 			creation_date,
+				active_status,			inv_version,			inv_id,
+				currency_id,			inv_container_id,		oncarriage_trans_mode,
+				last_modified_by,		modification_date,		inv_po_id,
+				material_tax_code
+			)
+			SELECT seq_inb_inv_po_lne_itm_id.nextval,pos.invoice_no,pos.carrier_id,
+				   pos.bl_no,			pos.container_no,		pos.po_no,
+				   cont_line.cost_type_id,ROUND(((cont_line.invoiced_cost)*(pos.volume/pos.total_volumn_per_cont)),2),
+				   SYSDATE,
+				   'Y',					pkg_common_util.v_inb_inv_version_def,						pi_inv_id,
+				   cont_line.currency_id,cont.inv_cont_id,		cont_line.oncarriage_trans_mode,
+				   gv_proc_name,					SYSDATE,				lv_po_seq, cont_line.material_tax_code
+			FROM  t_inb_inv_container cont,
+				  t_inb_inv_cont_line_item cont_line
+			WHERE cont.inv_id = cont_line.inv_id
+				  AND cont.inv_cont_id = cont_line.inv_cont_id
+				  AND cont.container_no = cont_line.container_no
+				  AND cont.container_no = pos.container_no
+				  AND cont.inv_id = pi_inv_id;
+
+			--PO BL items
+			INSERT INTO t_inb_inv_po_line_item
+			(
+				po_lne_itm_id, 			invoice_no, 			carrier_id,
+				bl_no, 					container_no, 			po_no,
+				cost_type_id, 			invoiced_cost, 			creation_date,
+				active_status,			inv_version,			inv_id,
+				currency_id,			inv_container_id,		oncarriage_trans_mode,
+				last_modified_by,		modification_date,		inv_po_id,
+				material_tax_code
+			)
+			SELECT seq_inb_inv_po_lne_itm_id.nextval,pos.invoice_no,pos.carrier_id,
+				   pos.bl_no,			pos.container_no,		pos.po_no,
+				   cont_line.cost_type_id,ROUND(((cont_line.invoiced_cost)*(pos.volume/pos.total_volumn_per_bl)),2),
+				   SYSDATE,
+				   'Y',					1,						pi_inv_id,
+				   cont_line.currency_id,cont.inv_bl_id,		cont_line.oncarriage_trans_mode,
+				   gv_proc_name,					SYSDATE,				lv_po_seq,
+				   material_tax_code
+			FROM  t_inb_inv_bl cont,
+				  t_inb_inv_bl_line_item cont_line
+			WHERE cont.inv_id = cont_line.inv_id
+				  AND cont.inv_bl_id = cont_line.inv_bl_id
+				  AND cont.bl_no = cont_line.bl_no
+				  AND cont.bl_no = pos.bl_no
+				  AND cont.inv_id = pi_inv_id;
+
+			--User group id fetching
+			IF lv_user_group IS NULL THEN
+				BEGIN
+					SELECT role_id INTO lv_user_group FROM t_ion_usergrp_map WHERE ion = pos.ion AND active_status='Y' AND ROWNUM=1;
+				EXCEPTION
+					WHEN OTHERS THEN
+						NULL;
+				END;
+			END IF;
+
+			lv_record_check:='Y';
+
+		EXCEPTION
+			WHEN OTHERS THEN
+				ROLLBACK;
+				po_message:='Unable to Upload the PO Data';
+				pkg_common_util.pr_error_log
+				(
+					p_event_id        => NULL,
+					p_error_type      => pkg_common_util.v_technical_error,
+					p_error_process   => 'INB_INVVFY',
+					p_log_level       => pkg_common_util.v_error_5,
+					p_log_message     => 'Problem During PO Data Uploade Error:'||Substr(sqlerrm,1,200),
+					p_created_by      => 'SP_PO_UPLOAD_FOR_MISSING_POS'
+				);
+
+				EXECUTE IMMEDIATE 'TRUNCATE TABLE t_inb_po_temp1';
+				EXECUTE IMMEDIATE 'TRUNCATE TABLE t_global_po_upload';
+
+				COMMIT;
+				RETURN;
+		END;
+	END LOOP;
+	--Round PO GL account
+	BEGIN
+			SELECT key_value
+			INTO   lv_default_gl_acct
+			FROM   t_fia_config
+			WHERE  key_category = pkg_common_util.v_key_catg_dflt
+				AND    key_name = pkg_common_util.v_key_name_dflt;
+	EXCEPTION
+		WHEN OTHERS THEN
+			lv_default_gl_acct:=NULL;
+	END ;
+
+	--Missing Gl Account for default
+	BEGIN
+			SELECT key_value
+			INTO   lv_missing_gl_acct
+			FROM   t_fia_config
+			WHERE  key_category = pkg_common_util.v_key_catg_dflt
+				AND    key_name = pkg_common_util.v_key_name_missing;
+	EXCEPTION
+		WHEN OTHERS THEN
+			lv_missing_gl_acct:=NULL;
+	END;
+
+	lv_cnt:=0;
+	--Rounding PO For BL
+	 FOR rounding_po IN (
+							SELECT  indet.invoice_no,
+									indet.carrier_id,
+									indet.bl_no,
+									tiili.invoiced_cost-indet.po_cost cost,
+									pkg_common_util.g_rounding_costtype_id cost_type_id,
+									tiili.inv_bl_id,
+									tiili.currency_id,
+									tiili.oncarriage_trans_mode,
+									indet.container_no,
+									pi_inv_id inv_id,
+									tiili.material_tax_code,
+									ROWNUM rr
+							FROM
+							(
+								SELECT inv_id,invoice_no,carrier_id,cost_type_id,bl_no,SUM(NVL(invoiced_cost,0)) po_cost,
+									   MAX(container_no) container_no
+								FROM	t_inb_inv_po_line_item
+								WHERE	inv_id = pi_inv_id
+										AND active_status = pkg_common_util.g_active_sts
+								GROUP BY invoice_no,carrier_id,cost_type_id,bl_no,inv_id
+							) indet,t_inb_inv_bl_line_item tiili
+							WHERE tiili.inv_id = pi_inv_id
+								  AND indet.inv_id = tiili.inv_id
+								  AND indet.invoice_no = tiili.invoice_no
+								  AND indet.carrier_id = tiili.carrier_id
+								  AND indet.cost_type_id = tiili.cost_type_id
+								  AND indet.bl_no = tiili.bl_no
+								  AND tiili.invoiced_cost<>indet.po_cost
+								  AND tiili.inv_version = pkg_common_util.v_inb_inv_version_def
+						 )
+	 LOOP
+		lv_po_seq:=seq_inb_inv_po_id.NEXTVAL;
+
+		INSERT INTO t_inb_inv_po
+		(
+			inv_po_id, inv_id, invoice_no, carrier_id, inv_version,
+			container_no, bl_no, po_no, ion, customer_order_no, customer_code,
+			weight, volume, total_volume, total_volume_percent,
+			active_status, creation_date, modification_date, last_modified_by
+		)
+		VALUES
+		(
+			lv_po_seq,rounding_po.inv_id ,rounding_po.invoice_no,
+			rounding_po.carrier_id,pkg_common_util.v_inb_inv_version_def,
+			rounding_po.container_no,rounding_po.bl_no,
+			pkg_common_util.g_dflt_po||rounding_po.rr,lv_ion_no,
+			lv_customer_order_no,NULL,0,0,null,null,
+			pkg_common_util.g_active_sts,SYSDATE,SYSDATE,gv_proc_name
+		);
+
+		INSERT INTO t_inb_inv_po_line_item
+		(
+			po_lne_itm_id, invoice_no, carrier_id, bl_no, container_no, po_no,cost_type_id ,
+			invoiced_cost, creation_date, active_status,inv_version,inv_id,inv_bl_id,
+			currency_id,oncarriage_trans_mode,last_modified_by,modification_date,
+			inv_po_id,gl_acct_no,material_tax_code
+		)
+		values(SEQ_INB_INV_PO_LNE_ITM_ID.NEXTVAL,rounding_po.invoice_no,rounding_po.carrier_id,
+				rounding_po.bl_no,rounding_po.container_no,pkg_common_util.g_dflt_po||rounding_po.rr,
+				rounding_po.cost_type_id,rounding_po.cost,sysdate,pkg_common_util.g_active_sts,
+				pkg_common_util.v_inb_inv_version_def,rounding_po.inv_id,
+				rounding_po.inv_bl_id,
+				rounding_po.currency_id,rounding_po.oncarriage_trans_mode,
+				gv_proc_name,SYSDATE,lv_po_seq,lv_default_gl_acct, rounding_po.material_tax_code
+		);
+		lv_cnt:=rounding_po.rr;
+	 END LOOP;
+
+	 --Rounding PO for Containers
+	 FOR rounding_po IN (
+							SELECT  indet.invoice_no,
+									indet.carrier_id,
+									indet.bl_no,
+									tiili.invoiced_cost-indet.po_cost cost,
+									pkg_common_util.g_rounding_costtype_id cost_type_id,
+									tiili.inv_cont_id,
+									tiili.currency_id,
+									tiili.oncarriage_trans_mode,
+									indet.container_no,
+									pi_inv_id inv_id,
+									tiili.material_tax_code,
+									ROWNUM+lv_cnt rr
+							FROM
+							(
+								SELECT inv_id,invoice_no,carrier_id,cost_type_id,MAX(bl_no) bl_no,SUM(NVL(invoiced_cost,0)) po_cost,
+									   (container_no) container_no
+								FROM	t_inb_inv_po_line_item
+								WHERE	inv_id = pi_inv_id
+										AND active_status = pkg_common_util.g_active_sts
+								GROUP BY invoice_no,carrier_id,cost_type_id,container_no,inv_id
+							) indet,t_inb_inv_cont_line_item tiili
+							WHERE tiili.inv_id = pi_inv_id
+								  AND indet.inv_id = tiili.inv_id
+								  AND indet.invoice_no = tiili.invoice_no
+								  AND indet.carrier_id = tiili.carrier_id
+								  AND indet.cost_type_id = tiili.cost_type_id
+								  AND indet.container_no = tiili.container_no
+								  AND tiili.invoiced_cost<>indet.po_cost
+								  AND tiili.inv_version = pkg_common_util.v_inb_inv_version_def
+						 )
+	 LOOP
+		lv_po_seq:=seq_inb_inv_po_id.NEXTVAL;
+
+		INSERT INTO t_inb_inv_po
+		(
+			inv_po_id, inv_id, invoice_no, carrier_id, inv_version,
+			container_no, bl_no, po_no, ion, customer_order_no, customer_code,
+			weight, volume, total_volume, total_volume_percent,
+			active_status, creation_date, modification_date, last_modified_by
+		)
+		VALUES
+		(
+			lv_po_seq,rounding_po.inv_id ,rounding_po.invoice_no,
+			rounding_po.carrier_id,pkg_common_util.v_inb_inv_version_def,
+			rounding_po.container_no,rounding_po.bl_no,
+			pkg_common_util.g_dflt_po||rounding_po.rr,lv_ion_no,
+			lv_customer_order_no,NULL,0,0,null,null,
+			pkg_common_util.g_active_sts,SYSDATE,SYSDATE,gv_proc_name
+		);
+
+
+
+		INSERT INTO t_inb_inv_po_line_item
+		(
+			po_lne_itm_id, invoice_no, carrier_id, bl_no, container_no, po_no,cost_type_id ,
+			invoiced_cost, creation_date, active_status,inv_version,inv_id,inv_container_id,
+			currency_id,oncarriage_trans_mode,last_modified_by,modification_date,
+			inv_po_id,gl_acct_no,material_tax_code
+		)
+		values(SEQ_INB_INV_PO_LNE_ITM_ID.NEXTVAL,rounding_po.invoice_no,rounding_po.carrier_id,
+				rounding_po.bl_no,rounding_po.container_no,pkg_common_util.g_dflt_po||rounding_po.rr,
+				rounding_po.cost_type_id,rounding_po.cost,sysdate,pkg_common_util.g_active_sts,
+				pkg_common_util.v_inb_inv_version_def,rounding_po.inv_id,
+				rounding_po.inv_cont_id,
+				rounding_po.currency_id,rounding_po.oncarriage_trans_mode,
+				gv_proc_name,SYSDATE,lv_po_seq,lv_default_gl_acct,rounding_po.material_tax_code
+		);
+
+	 END LOOP;
+	 --GL Account Details Updation
+	 FOR gl_acct IN (SELECT p.*,inv.shiptype_id FROM t_inb_inv_po_line_item p,t_inb_invoice inv WHERE p.inv_id= pi_inv_id AND p.cost_type_id<>pkg_common_util.g_rounding_costtype_id
+					 AND p.inv_id = inv.inv_id)
+	 LOOP
+		BEGIN
+			SELECT gl_acct_no
+			INTO lv_gl_acct
+			FROM t_gl_acct_master
+			WHERE   cost_type_id = gl_acct.cost_type_id
+					AND inb_outb_id = pkg_common_util.g_inb_outb_id
+					AND ship_mode_id = pkg_common_util.g_ship_mode_id
+					AND shiptype_id = gl_acct.shiptype_id
+					AND sail_type_id IS NULL;
+		EXCEPTION
+			WHEN OTHERS THEN
+				lv_gl_acct:=NULL;
+		END;
+
+		UPDATE t_inb_inv_po_line_item s SET s.gl_acct_no = NVL(lv_gl_acct,lv_missing_gl_acct) WHERE  po_lne_itm_id = gl_acct.po_lne_itm_id;
+
+	 END LOOP;
+
+    -- DBMS_OUTPUT.PUT_LINE('lv_record_check : '||lv_record_check);
+	 --Update below, If any one of the records is inserted into T_INB_iNV_PO and T_INB_INV_PO_LINE table
+	 IF lv_record_check='Y' THEN
+		 --Changing the status of credit note from missing po to missing po uploaded and normal invoice changed status from missing po to cost split completed
+		 UPDATE t_inb_invoice s
+		 SET 	s.market_user_grp_id = lv_ion_miss_user_grp,
+				s.invoice_owner_group = lv_ion_miss_user_grp,
+				s.status  			 = pkg_common_util.g_po_missing_uploaded,
+				invoice_status       = pkg_common_util.v_assigned_status
+		 WHERE 	inv_id = pi_inv_id
+				--PRB0053005 Excluding the invoices which are not having PDF from revalidation
+				AND invoice_file_name IS NOT NULL AND invoice_file_path IS NOT NULL;
+		 COMMIT;
+        -- dbms_output.put_line('3199 '||lv_ion_miss_user_grp);
+	 END IF;
+
+	 EXECUTE IMMEDIATE 'TRUNCATE TABLE t_inb_po_temp1';
+	 EXECUTE IMMEDIATE 'TRUNCATE TABLE t_global_po_upload';
+	 po_message:='Success';
+EXCEPTION
+	WHEN OTHERS THEN
+		ROLLBACK;
+		po_message:='Unable to Upload the PO Data';
+		pkg_common_util.pr_error_log
+		(
+			p_event_id        => NULL,
+			p_error_type      => pkg_common_util.v_technical_error,
+			p_error_process   => 'INB_INVVFY',
+			p_log_level       => pkg_common_util.v_error_5,
+			p_log_message     => 'Problem During PO Data Uploade Error:'||Substr(sqlerrm,1,200),
+			p_created_by      => 'SP_PO_UPLOAD_FOR_MISSING_POS'
+		);
+		EXECUTE IMMEDIATE 'TRUNCATE TABLE t_inb_po_temp1';
+		EXECUTE IMMEDIATE 'TRUNCATE TABLE t_global_po_upload';
+		COMMIT;
+		RETURN;
+END sp_po_upload_for_missing_pos;
+
+PROCEDURE sp_awaiting_ions_error
+(
+	pi_job_id				IN NUMBER
+)
+IS
+	CURSOR cur_awaiting_ion
+	IS
+	SELECT  s.inv_id,s.invoice_no,
+			s.notify_party_name,
+			(SELECT country_code||'-'||country_name   from t_country cc where cc.country_id=s.final_dest_ctry_id) final_dest_country,
+			(SELECT country_code from t_country cc where cc.country_id=s.final_dest_ctry_id) final_dest_country_code,
+			s.final_dest_ctry_id,
+			(SELECT location_code||'-'||location_name from t_location_code ll where ll.location_id=s.final_dest_city_id) final_dest_city,
+			(SELECT location_code from t_location_code ll where ll.location_id=s.final_dest_city_id) final_dest_city_code,
+			s.final_dest_city_id,
+			s.sail_type_id,
+			s.ship_mode_id
+	FROM 	t_inb_invoice s
+	WHERE   status = 246
+			AND job_id=pi_job_id
+			AND active_status='Y'
+			AND inv_version = pkg_common_util.v_inb_inv_version_def
+			--PRB0053005 Excluding the invoices which are not having PDF from revalidation
+			AND invoice_file_name IS NOT NULL AND invoice_file_path IS NOT NULL;
+
+	lv_failed_reason				t_inb_invoice.failed_reason%TYPE;
+	lv_count						NUMBER;
+	lv_def_ion						t_inb_inv_po.ion%TYPE:='99999999';
+	lv_error_message				t_inb_invoice.failed_reason%TYPE;
+
+BEGIN
+
+	FOR cur_ion IN cur_awaiting_ion
+	LOOP
+		lv_failed_reason:=NULL;
+
+		--Checking ---- COMASN Data having Default ION
+		EXECUTE IMMEDIATE 'SELECT COUNT(1)
+		                   FROM   t_inb_inv_po
+						   WHERE  inv_id=:1
+								  AND active_status=''Y''
+								  AND inv_version=:2
+								  AND ion=:3
+								  AND po_no NOT LIKE ''%PODEF%''
+								  AND po_no NOT LIKE ''%PO_RD%''' INTO lv_count
+								  USING cur_ion.inv_id,pkg_common_util.v_inb_inv_version_def,lv_def_ion;
+
+		IF lv_count>0 THEN
+				--Shipment Data is in-activated or Archived
+			EXECUTE IMMEDIATE 'SELECT COUNT(1)
+							   FROM   t_inb_inv_po po
+							   WHERE  inv_id=:1
+								      AND active_status=''Y''
+									  AND inv_version=:2
+									  AND ion=:3
+									  AND po_no NOT LIKE ''%PODEF%''
+									  AND po_no NOT LIKE ''%PO_RD%''
+									  AND EXISTS (
+												  SELECT 1 FROM t_inb_po shp_po
+												  WHERE po.container_no=shp_po.container_no
+													    AND po.bl_no=shp_po.bl_no
+														AND po.po_no=shp_po.po_no
+														AND shp_po.active_status=''Y'')' INTO lv_count
+								USING cur_ion.inv_id,pkg_common_util.v_inb_inv_version_def,lv_def_ion;
+
+			IF lv_count=0 THEN
+				lv_failed_reason:='Shipment Data is in-active or Moved to Archive';
+			END IF;
+
+			BEGIN
+				--Customer exists or not
+				EXECUTE IMMEDIATE
+				'SELECT LISTAGG(customer_code,'','') WITHIN GROUP(ORDER BY NULL)
+				FROM
+				(
+				SELECT 	DISTINCT po.customer_code
+				FROM 	t_inb_inv_po po
+				WHERE 	inv_id=:1
+						AND po.active_status=''Y''
+						AND inv_version=:2
+						AND po.ION=:3
+						AND po_no NOT LIKE ''%PODEF%''
+						AND po_no NOT LIKE ''%PO_RD%''
+						AND NOT EXISTS
+						(
+							SELECT 1 FROM t_customer cc
+							WHERE  po.customer_code=cc.customer_code
+								   AND cc.active_status=''Y''
+						)
+				) ' INTO lv_error_message USING cur_ion.inv_id,pkg_common_util.v_inb_inv_version_def,lv_def_ion;
+
+				IF lv_error_message IS NOT NULL THEN
+					lv_failed_reason:=lv_failed_reason||'|'||lv_error_message||' Customers are not present in FIP';
+				END IF;
+
+			EXCEPTION
+				WHEN OTHERS THEN
+					NULL;
+			END;
+
+			lv_error_message:=NULL;
+
+			BEGIN
+			--Customer Exists but ION is not present for this customer
+			EXECUTE IMMEDIATE '
+				SELECT LISTAGG(customer_code||''(''||''MOT:''||mot||'')'','','') WITHIN GROUP(ORDER BY NULL)
+				FROM
+				(
+					SELECT DISTINCT customer_code,mot
+					FROM
+					(
+						SELECT po_cust.customer_id,po_cust.customer_code,cust_ion.ion,po_cust.receiver_name
+							   CASE WHEN po_cust.mot_id=1 THEN ''Ocean'' WHEN po_cust.mot_id=2 THEN ''Truck-''||sail_type_desc
+							   WHEN po_cust.mot_id=3 THEN ''Air-''||sail_type_desc END mot
+						FROM
+						(
+						SELECT 	cc.customer_id,cc.customer_code,(SELECT ship_mode_id FROM t_inb_shipment ss where ss.shpt_id=ship_po.shpt_id AND ss.active_status=''Y'') mot_id,
+								ss.inv_ship_sailtype_reference_id sail_type_id,
+								(select sail_type_desc from t_sailtype sail where sail.sail_type_id=ss.inv_ship_sailtype_reference_id) sail_type_desc,
+                                inv.receiver_name
+						FROM 	t_inb_inv_po po,(SELECT * FROM t_customer cc WHERE cc.active_status=''Y'') cc,
+								t_inb_po ship_po,
+								t_sailtype ss,
+                                t_inb_invocie inv
+						WHERE 	inv_id=:1
+								AND po.active_status=''Y''
+								AND po.inv_version=:2
+								AND po.ION=:3
+								AND po.po_no NOT LIKE ''%PODEF%''
+								AND po.po_no NOT LIKE ''%PO_RD%''
+								AND po.customer_code=cc.customer_code
+								AND po.container_no=ship_po.container_no
+								AND po.bl_no=ship_po.bl_no
+								AND po.po_no=ship_po.po_no
+								AND ship_po.active_status=''Y''
+								AND ship_po.sail_type_id=ss.sail_type_id(+)
+                                AND po.inv_id=inv.inv_id
+						) po_cust,
+						t_customer_ion_group cust_ion
+						WHERE po_cust.customer_id=cust_ion.customer_id(+)
+							  AND CASE WHEN po_cust.mot_id=1 THEN -1 ELSE po_cust.sail_type_id END=NVL(cust_ion.sail_type_id(+),-1)
+							  AND po_cust.mot_id=cust_ion.mot_id(+)
+                            --  AND po_cust.receiver_name like ''%''|| cust_ion.legal_entity ||''%''
+					) cust_ion_mis
+					WHERE ion IS NULL
+				)' INTO lv_error_message  USING cur_ion.inv_id,pkg_common_util.v_inb_inv_version_def,lv_def_ion;
+
+				IF lv_error_message IS NOT NULL THEN
+					lv_failed_reason:=lv_failed_reason||'|'||'Customer:'||lv_error_message||' type combination missed for ION';
+				END IF;
+
+			EXCEPTION
+				WHEN OTHERS THEN
+					null;
+			END;
+			lv_count:=0;
+			--ION Updated after shipment is loaded
+			EXECUTE IMMEDIATE
+			'SELECT  COUNT(1)
+			FROM  	t_inb_inv_po po,t_inb_po ship_po
+			WHERE 	inv_id=:1
+					AND po.inv_version=:2
+					AND po.active_status=''Y''
+					AND po.container_no=ship_po.container_no
+					AND po.bl_no=ship_po.bl_no
+					AND po.po_no=ship_po.po_no
+					AND po.ION=:3
+					AND po.po_no NOT LIKE ''%PODEF%''
+					AND po.po_no NOT LIKE ''%PO_RD%''
+					AND po.ion<>ship_po.ion
+					AND ship_po.active_status=''Y''' INTO lv_count
+					USING cur_ion.inv_id,pkg_common_util.v_inb_inv_version_def,lv_def_ion;
+
+			IF lv_count >0 THEN
+				lv_failed_reason:=lv_failed_reason||'|Ion is not updated Please revalidate';
+			END IF;
+		END IF;
+		---PODELY ION Check
+		lv_count:=0;
+		EXECUTE IMMEDIATE
+		'SELECT 	COUNT(1)
+		FROM 	t_inb_inv_po
+		WHERE 	inv_id=:1
+				AND active_status=''Y''
+				AND inv_version=:2
+				AND ION=:3
+				AND po_no LIKE ''%PODEF%''' INTO lv_count USING cur_ion.inv_id,pkg_common_util.v_inb_inv_version_def,lv_def_ion;
+
+		IF lv_count>0 THEN
+			lv_failed_reason:=lv_failed_reason||'|PODELY Data is missed for Notify Party Name('||cur_ion.notify_party_name||'), Final Dest country:('||cur_ion.final_dest_country||'),Final Dest City:('||cur_ion.final_dest_city||')';
+		END IF;
+
+		UPDATE t_inb_invoice SET failed_reason=lv_failed_reason
+		WHERE inv_id=cur_ion.inv_id;
+		COMMIT;
+
+	END LOOP;
+
+
+	--Update failed reason as null
+	UPDATE t_inb_invoice SET failed_reason=NULL WHERE job_id=pi_job_id AND status=240;
+	COMMIT;
+
+
+EXCEPTION
+	WHEN OTHERS THEN
+		NULL;
+END sp_awaiting_ions_error;
+
+
+PROCEDURE sp_update_chargeable_days(p_job_id NUMBER) IS
+
+    CURSOR cur_chargeable_days IS
+        SELECT DISTINCT inv.invoice_no,line_item.cost_type_id,shp.dnd_days,dps_days,inv_po.container_no 
+        FROM t_inb_invoice inv,
+             t_inb_po po,
+             t_inb_inv_po_line_item line_item,
+             t_inb_shipment shp,
+             t_inb_inv_po inv_po
+        WHERE inv.invoice_no = line_item.invoice_no
+        AND po.po_no = line_item.po_no
+        AND po.shipment_id = shp.shipment_id
+        AND inv.active_status = pkg_common_util.v_y_status
+        AND po.active_status = pkg_common_util.v_y_status
+        AND line_item.active_status = pkg_common_util.v_y_status
+        AND shp.active_status = pkg_common_util.v_y_status
+        AND inv.inv_version = pkg_common_util.v_inb_inv_version_def
+        AND line_item.inv_version = pkg_common_util.v_inb_inv_version_def
+        AND inv_po.invoice_no = inv.invoice_no
+        AND inv_po.inv_version = pkg_common_util.v_inb_inv_version_def
+        AND inv_po.container_no = po.container_no
+        AND inv_po.po_no = po.po_no
+        AND line_item.cost_type_id IN (18,22)
+        AND inv.job_id = p_job_id;
+    TYPE ty_chargeable_days IS TABLE OF cur_chargeable_days%ROWTYPE;
+    v_chargeable_days ty_chargeable_days;
+BEGIN
+    OPEN cur_chargeable_days;
+
+    FETCH cur_chargeable_days BULK COLLECT INTO v_chargeable_days;
+
+    FORALL i IN v_chargeable_days.FIRST..v_chargeable_days.LAST
+        UPDATE t_inb_inv_cont_line_item
+           SET applicable_days = DECODE(v_chargeable_days(i).cost_type_id,18,v_chargeable_days(i).dps_days,22,v_chargeable_days(i).dnd_days)
+               ,error_message = CASE WHEN (v_chargeable_days(i).dps_days IS NULL AND v_chargeable_days(i).dnd_days IS NULL) THEN
+                               SUBSTR(error_message,1,3800)||','||gv_milestone_not_avail
+                               ELSE error_message
+                               END
+               ,error_status = CASE WHEN (v_chargeable_days(i).dps_days IS NULL AND v_chargeable_days(i).dnd_days IS NULL) THEN
+                               pkg_common_util.v_y_status
+                               ELSE error_status
+                               END
+        WHERE invoice_no = v_chargeable_days(i).invoice_no
+          AND cost_type_id = v_chargeable_days(i).cost_type_id
+          AND container_no = v_chargeable_days(i).container_no
+          AND inv_version = pkg_common_util.v_inb_inv_version_def
+          AND active_status = pkg_common_util.v_y_status;
+    COMMIT;       
+               
+
+   IF  cur_chargeable_days%ISOPEN THEN
+       CLOSE cur_chargeable_days;
+   END IF;
+   COMMIT;
+EXCEPTION
+WHEN OTHERS THEN
+dbms_output.put_line('Error in sp_update_chargeable_days -->> '||SQLERRM);
+END sp_update_chargeable_days;	
+END pkg_cost_split_across_po;

@@ -1,0 +1,24 @@
+create or replace PACKAGE PKG_ION_ASSIGN
+IS
+   PROCEDURE pr_ion_update_rule_one;
+
+   PROCEDURE pr_ion_update_rule_two;
+
+   PROCEDURE pr_ion_update_rule_three;
+
+   PROCEDURE pr_ion_update_rule_four;
+
+   PROCEDURE pr_ion_update_rule_five;
+
+   PROCEDURE pr_ion_update_rule_six;
+
+   PROCEDURE pr_ion_update_rule_seven;
+
+   PROCEDURE pr_ion_update_rule_eight;
+
+   PROCEDURE pr_ion_update_rule_nine;
+
+   PROCEDURE pr_ion_update_shipment;
+
+   PROCEDURE pr_main;
+END;

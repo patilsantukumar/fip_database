@@ -1,0 +1,105 @@
+create or replace PACKAGE pkg_rail_rates_upload
+IS
+	TYPE nt_master_data IS TABLE OF NUMBER INDEX BY VARCHAR2(100);
+	gv_location_codes			nt_master_data;
+	gv_country_codes			nt_master_data;
+	gv_costtype_codes			nt_master_data;
+	gv_region_codes				nt_master_data;
+	gv_shiptype_codes			nt_master_data;
+	gv_shipmode					nt_master_data;
+	gv_currency					nt_master_data;
+	gv_category					nt_master_data;
+	gv_carrier					nt_master_data;
+	gv_error_status				VARCHAR2(2):='N';
+	gv_duplicate_cost_type_check nt_master_data;
+
+	TYPE nt_rates_data IS TABLE OF NUMBER INDEX BY PLS_INTEGER;
+	gv_rates_id 				nt_rates_data;
+	gv_duplicate_check			nt_rates_data;
+	gv_rates_cnt_id 			NUMBER;
+
+	gv_batch_id					VARCHAR2(30);
+
+	lv_min_digits				NUMBER:=7;
+	lv_min_precision_digits		NUMBER:=4;
+	lv_flat_digits				NUMBER:=9;
+	lv_flat_precision_digits	NUMBER:=6;
+	lv_min_without_precision	NUMBER:=4;
+	lv_flat_without_precision	NUMBER:=5;
+
+
+	PROCEDURE sp_rates_master_data_setup;
+	PROCEDURE sp_rail_rates_main;
+	PROCEDURE sp_rates_error_login
+	(
+		pi_row_num					IN NUMBER,
+		pi_error_message			IN VARCHAR2,
+		pi_type_message				IN VARCHAR2
+	);
+
+	PROCEDURE sp_mandatory_category_check
+	(
+		pi_row_num					IN NUMBER,
+		pi_category_id				IN NUMBER
+	);
+
+	PROCEDURE sp_category_check
+	(
+		pi_row_num					IN NUMBER,
+		pi_category_id				IN NUMBER
+	);
+
+	PROCEDURE sp_rates_check
+	(
+		pi_row_num					IN NUMBER,
+		pi_category_id				IN NUMBER,
+		pi_cost_type_id				IN NUMBER,
+		po_seq                      OUT NUMBER
+	);
+
+	PROCEDURE sp_rates_details_check
+	(
+		pi_row_num					IN NUMBER,
+		pi_category_id				IN NUMBER,
+		pi_cost_type_id				IN NUMBER,
+		pi_seq                      IN NUMBER
+	);
+
+	PROCEDURE sp_rates_duplicate_temp_check
+	(
+		pi_row_num					IN NUMBER,
+		pi_category_id				IN NUMBER,
+		pi_cost_type_id				IN NUMBER
+	);
+
+	PROCEDURE sp_rates_duplicate_rates_check
+	(
+		pi_row_num					IN NUMBER,
+		pi_category_id				IN NUMBER,
+		pi_cost_type_id				IN NUMBER,
+		pi_type						IN VARCHAR2	DEFAULT NULL
+	);
+
+	PROCEDURE sp_cost_type_based_checks
+	(
+		pi_row_num				IN NUMBER,
+		pi_category_id			IN NUMBER,
+		pi_cost_type_id 		IN NUMBER,
+		pi_type					IN VARCHAR2
+	);
+	PROCEDURE sp_error_logging
+	(
+		pi_log_message         IN VARCHAR2
+	);
+
+	PROCEDURE sp_cost_type_length_check
+	(
+		pi_row_num							IN NUMBER,
+		pi_type								IN VARCHAR2, --MIN, FLAT
+		pi_cost_type_unit_rate				IN NUMBER,        --10021.236
+		pi_total_digits						IN NUMBER,  --9
+		pi_precision_position				IN NUMBER,  --6
+		pi_without_precision_digits			IN NUMBER,  --5
+		pi_cost_type_desc					IN VARCHAR2
+	);
+END pkg_rail_rates_upload;

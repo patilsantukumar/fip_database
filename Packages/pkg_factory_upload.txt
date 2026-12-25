@@ -1,0 +1,23 @@
+create or replace PACKAGE pkg_factory_upload
+IS
+
+	PROCEDURE sp_factory_upload;
+
+	FUNCTION fn_get_region
+	(
+		pi_country_code				VARCHAR2
+	) RETURN NUMBER;
+
+	FUNCTION fn_get_location
+	(
+		pi_location_code			IN  t_location_code.location_code%TYPE
+	) RETURN NUMBER;
+
+	FUNCTION fn_get_incoterm
+	(
+		pi_incoterm					IN  t_incoterm.incoterm_code%TYPE
+	) RETURN NUMBER;
+
+	PROCEDURE sp_merge_factory_data;
+
+END pkg_factory_upload;

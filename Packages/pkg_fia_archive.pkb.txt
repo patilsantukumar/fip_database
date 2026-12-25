@@ -1,0 +1,2361 @@
+create or replace PACKAGE BODY     PKG_FIA_ARCHIVE
+IS
+   /**************************************************************************************************
+            NAME:       PKG_FIA_ARCHIVE
+            PURPOSE:    This procedure is used to archive tables based on criteria, for event/error logging and for deleting data from archive tables
+            REVISIONS:
+            VER            DATE                   AUTHOR             DESCRIPTION
+            ---------  ----------            ---------------     ---------------------
+            1.0        12/03/2014                 Suneeja           Created this Package.
+   ***************************************************************************************************/
+
+   v_interface_name     CONSTANT VARCHAR2 (100) := 'PKG_FIA_ARCHIVE';
+   v_event_id                    NUMBER;
+   v_procedure_name              VARCHAR2 (100);
+   v_no_of_rec_proces            NUMBER;
+   const_archive_key    CONSTANT VARCHAR2 (10) := 'ARCHIVE';
+   const_delete_key     CONSTANT VARCHAR2 (10) := 'DELETE';
+   const_wms_category   CONSTANT VARCHAR2 (5) := 'WMS';
+   const_t_category     CONSTANT VARCHAR2 (15) := 'FIA_TABLES';
+   v_exec_time                   NUMBER;
+   v_wms_archive_date            DATE;
+   v_wms_delete_date             DATE;
+   v_t_archive_date              DATE;
+   v_t_delete_date               DATE;
+   v_err_msg                     VARCHAR2 (4000);
+   v_job_id                      NUMBER;
+
+   PROCEDURE pr_t_invoice_carton_arc
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       fipob_arch.t_invoice_carton_arc
+         PURPOSE:    This procedure is used to archive T_INVOICE_CARTON table into fipob_arch.t_invoice_carton_arc and perform deletion on original table once
+         archival process is done. This is based on date criteria
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        12/03/2014                 Suneeja         Created this Procedure.
+      ****************************************************************************************************************************************************/
+
+   BEGIN
+      v_procedure_name := 'PR_T_INVOICE_CARTON_ARC';
+      v_exec_time := 0;
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      INSERT INTO fipob_arch.t_invoice_carton_arc
+         (SELECT *
+            FROM t_invoice_carton carton
+           WHERE (carton.invoice_no, carton.carrier_id) IN
+                    (SELECT ism.invoice_no, ism.carrier_id
+                       FROM t_invoice_summary ism
+                      WHERE ism.invoice_date < v_t_archive_date));
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      -- DELETE T_INVOICE_CARTON TABLE AFTER ARCHIVING
+      DELETE FROM t_invoice_carton ip
+            WHERE (ip.invoice_no, ip.carrier_id, ip.warehouse_id) IN
+                     (SELECT ism.invoice_no, ism.carrier_id, ism.warehouse_id
+                        FROM t_invoice_summary ism
+                       WHERE ism.invoice_date < v_t_archive_date);
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END pr_t_invoice_carton_arc;
+
+   PROCEDURE pr_t_invoice_order_arc
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       PR_T_INVOICE_ORDER_ARC
+         PURPOSE:    This procedure is used to archive T_INVOICE_ORDER table into fipob_arch.t_invoice_order_arc and perform deletion on original table once
+         archival process is done. This is based on date criteria
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        12/03/2014                 Suneeja         Created this Procedure.
+      ****************************************************************************************************************************************************/
+
+   BEGIN
+      v_procedure_name := 'PR_T_INVOICE_ORDER_ARC';
+      v_exec_time := 0;
+
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      INSERT INTO fipob_arch.t_invoice_order_arc
+      (
+        inv_ord_id, shipment_no, delivery_note_no, brand_code, plant_code, internal_order_no, customer_name, channel_code, logic_id, flow_id, total_charges, currency_id, active_status, creation_date, modification_date, last_modified_by, customer_id, invoice_no, ion_user_updated, carrier_id, wms_ord_id, warehouse_id, inv_id, status
+      )
+         (SELECT  inv_ord_id, shipment_no, delivery_note_no, brand_code, plant_code, internal_order_no, customer_name,
+                  channel_code, logic_id, flow_id, total_charges, currency_id, active_status, creation_date, modification_date,
+                  last_modified_by, customer_id, invoice_no,ion_user_updated, carrier_id, wms_ord_id, warehouse_id, inv_id, status
+            FROM t_invoice_order io
+           WHERE (io.invoice_no, io.carrier_id) IN
+                    (SELECT ism.invoice_no, ism.carrier_id
+                       FROM t_invoice_summary ism
+                      WHERE ism.invoice_date < v_t_archive_date));
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      -- DELETE T_INVOICE_ORDER TABLE AFTER ARCHIVING
+      DELETE FROM t_invoice_order io
+            WHERE (io.invoice_no, io.carrier_id) IN
+                     (SELECT ism.invoice_no, ism.carrier_id
+                        FROM t_invoice_summary ism
+                       WHERE ism.invoice_date < v_t_archive_date);
+
+      COMMIT;
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END pr_t_invoice_order_arc;
+
+   PROCEDURE pr_t_invoice_sim_ship_arc
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       PR_T_INVOICE_SIM_SHIP_ARC
+         PURPOSE:    This procedure is used to archive T_INV_SIMULATION_SHIPMENT table into fipob_arch.t_inv_simulation_shipment_arc and perform deletion on original table once
+         archival process is done. This is based on date criteria
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        07/08/2014                 Suneeja         Created this Procedure.
+      ****************************************************************************************************************************************************/
+
+   BEGIN
+      v_procedure_name := 'PR_T_INVOICE_SIM_SHIP_ARC';
+
+      v_exec_time := 0;
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      INSERT INTO fipob_arch.t_inv_simulation_shipment_arc
+         (SELECT *
+            FROM t_inv_simulation_shipment isp
+           WHERE (isp.invoice_no, isp.carrier_id) IN
+                    (SELECT ism.invoice_no, ism.carrier_id
+                       FROM t_invoice_summary ism
+                      WHERE ism.invoice_date < v_t_archive_date));
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+     -- DELETE T_INV_SIMULATION_SHIPMENT TABLE AFTER ARCHIVING
+      DELETE FROM t_inv_simulation_shipment isp
+            WHERE (isp.invoice_no, isp.carrier_id) IN
+                     (SELECT ism.invoice_no, ism.carrier_id
+                        FROM t_invoice_summary ism
+                       WHERE ism.invoice_date < v_t_archive_date);
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END pr_t_invoice_sim_ship_arc;
+
+   PROCEDURE pr_t_invoice_ship_arc
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       PR_T_INVOICE_SHIP_ARC
+         PURPOSE:    This procedure is used to archive T_INVOICE_SHIP table into T_INVOICE_SHIP_ARC and perform deletion on original table once
+         archival process is done. This is based on date criteria
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        12/03/2014                 Suneeja         Created this Procedure.
+      ****************************************************************************************************************************************************/
+
+   BEGIN
+      v_procedure_name := 'PR_T_INVOICE_SHIP_ARC';
+
+      v_exec_time := 0;
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      INSERT INTO fipob_arch.t_invoice_shipments_arc
+         (SELECT *
+            FROM t_invoice_shipments isp
+           WHERE (isp.invoice_no, isp.carrier_id) IN
+                    (SELECT ism.invoice_no, ism.carrier_id
+                       FROM t_invoice_summary ism
+                      WHERE ism.invoice_date < v_t_archive_date));
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      -- DELETE T_INVOICE_SHIPMENTS TABLE AFTER ARCHIVING
+      DELETE FROM t_invoice_shipments isp
+            WHERE (ISP.INVOICE_NO, ISP.CARRIER_ID, ISP.WAREHOUSE_ID) IN
+                     (SELECT ism.invoice_no, ism.carrier_id, ism.warehouse_id
+                        FROM t_invoice_summary ism
+                       WHERE ism.invoice_date < v_t_archive_date);
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END pr_t_invoice_ship_arc;
+
+   PROCEDURE pr_t_invoice_summary_arc
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       PR_T_INVOICE_SUMMARY_ARC
+         PURPOSE:    This procedure is used to archive T_INVOICE_SUMMARY table into fipob_arch.t_invoice_summary_arc and perform deletion on original table once
+         archival process is done. This is based on date criteria
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        12/03/2014                 Suneeja         Created this Procedure.
+      ****************************************************************************************************************************************************/
+
+   BEGIN
+      v_procedure_name := 'PR_T_INVOICE_SUMMARY_ARC';
+      v_exec_time := 0;
+
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      INSERT INTO fipob_arch.t_invoice_summary_arc
+         (SELECT *
+            FROM t_invoice_summary isy
+           WHERE isy.invoice_date < v_t_archive_date);
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      -- DELETE T_INVOICE_SUMMARY TABLE AFTER ARCHIVING
+      DELETE FROM t_invoice_summary isy
+            WHERE isy.invoice_date < v_t_archive_date;
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END pr_t_invoice_summary_arc;
+
+
+   PROCEDURE pr_t_wms_carton_arc
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       PR_T_WMS_CARTON_ARC
+         PURPOSE:    This procedure is used to archive T_WMS_CARTON table into fipob_arch.t_wms_carton_arc and perform deletion on original table once
+         archival process is done. This is based on date criteria
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        12/03/2014                 Suneeja         Created this Procedure.
+      ****************************************************************************************************************************************************/
+   BEGIN
+      v_procedure_name := 'PR_T_WMS_CARTON_ARC';
+      v_exec_time := 0;
+
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      INSERT INTO fipob_arch.t_wms_carton_arc
+         (SELECT wc.*
+            FROM t_wms_carton wc
+                 INNER JOIN t_wms_shipments ws ON ws.wms_id = wc.wms_id
+           WHERE ws.pickup_date < v_t_archive_date);
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      -- DELETE T_WMS_CARTON TABLE AFTER ARCHIVING
+      DELETE FROM t_wms_carton wc
+            WHERE (wc.wms_id) IN (SELECT ws.wms_id
+                                    FROM t_wms_shipments ws
+                                   WHERE ws.pickup_date < v_t_archive_date);
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END pr_t_wms_carton_arc;
+
+   PROCEDURE pr_t_wms_order_arc
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       PR_T_WMS_ORDER_ARC
+         PURPOSE:    This procedure is used to archive T_WMS_ORDER table into fipob_arch.t_wms_order_arc and perform deletion on original table once
+         archival process is done. This is based on date criteria
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        12/03/2014                 Suneeja         Created this Procedure.
+      ****************************************************************************************************************************************************/
+    CURSOR cur_order IS
+    SELECT     /*+parallel(2)*/wo.wms_ord_id,wo.shipment_no,wo.wms_id,wo.delivery_note_no,wo.brand_code,wo.plant_code,wo.internal_order_no,wo.customer_id,
+            wo.channel_code,wo.logic_id,wo.flow_id,wo.currency_id,wo.active_status,wo.creation_date,wo.modification_date,wo.last_modified_by,
+            wo.customer_name,wo.sales_office,wo.prty_code,wo.profile,wo.transfer_from_sap,wo.pick_by_date,wo.booking_in_date,wo.requested_delivery_date,
+            wo.pgi_date,wo.wave_date,wo.wave_nbr,wo.customer_addr1,wo.customer_addr2,wo.customer_addr3,wo.total_cartons,wo.total_pallets,wo.customer_shipto,
+            wo.customer_soldto,wo.to_city,wo.to_zip,wo.to_country,wo.total_skus,wo.app_sku,wo.ftw_sku,wo.ag_sku,wo.oth_sku,wo.prty_sfx,wo.total_freight,
+            wo.total_toll,wo.total_surcharges,wo.carrier_id,wo.warehouse_id,wo.status,wo.total_charges,
+            wo.rowid rowids
+    FROM     t_wms_order wo,
+            t_wms_shipments ws
+    WHERE  ws.pickup_date < v_t_archive_date
+           AND ws.wms_id = wo.wms_id
+           AND wo.active_status = 'Y'
+           AND NOT EXISTS (select 1 from t_invoice_order inv
+                           where wo.wms_ord_id=inv.wms_ord_id);
+
+    TYPE ty_order IS TABLE OF   cur_order%ROWTYPE;
+
+    ty_order_var    ty_order;
+
+   BEGIN
+      v_procedure_name := 'PR_T_WMS_ORDER_ARC';
+      v_exec_time := 0;
+
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+     v_no_of_rec_proces:=0;
+
+      OPEN cur_order;
+
+      LOOP
+        FETCH cur_order BULK COLLECT INTO ty_order_var LIMIT 20000;
+
+        EXIT WHEN ty_order_var.COUNT = 0;
+
+        --No of records
+        v_no_of_rec_proces:=v_no_of_rec_proces+ty_order_var.COUNT;
+
+        BEGIN
+            FORALL i IN 1..ty_order_var.COUNT SAVE EXCEPTIONS
+            INSERT INTO fipob_arch.t_wms_order_arc
+            (
+                wms_ord_id,shipment_no,wms_id,delivery_note_no,brand_code,plant_code,internal_order_no,customer_id,
+                channel_code,logic_id,flow_id,currency_id,active_status,creation_date,modification_date,last_modified_by,
+                customer_name,sales_office,prty_code,profile,transfer_from_sap,pick_by_date,booking_in_date,requested_delivery_date,
+                pgi_date,wave_date,wave_nbr,customer_addr1,customer_addr2,customer_addr3,total_cartons,total_pallets,customer_shipto,
+                customer_soldto,to_city,to_zip,to_country,total_skus,app_sku,ftw_sku,ag_sku,oth_sku,prty_sfx,total_freight,
+                total_toll,total_surcharges,carrier_id,warehouse_id,status,total_charges
+            )
+            VALUES
+            (
+                ty_order_var(i).wms_ord_id,ty_order_var(i).shipment_no,ty_order_var(i).wms_id,ty_order_var(i).delivery_note_no,ty_order_var(i).brand_code,
+                ty_order_var(i).plant_code,ty_order_var(i).internal_order_no,ty_order_var(i).customer_id,ty_order_var(i).channel_code,
+                ty_order_var(i).logic_id,ty_order_var(i).flow_id,ty_order_var(i).currency_id,ty_order_var(i).active_status,ty_order_var(i).creation_date,
+                ty_order_var(i).modification_date,ty_order_var(i).last_modified_by,ty_order_var(i).customer_name,ty_order_var(i).sales_office,
+                ty_order_var(i).prty_code,ty_order_var(i).profile,ty_order_var(i).transfer_from_sap,ty_order_var(i).pick_by_date,ty_order_var(i).booking_in_date,
+                ty_order_var(i).requested_delivery_date,ty_order_var(i).pgi_date,ty_order_var(i).wave_date,ty_order_var(i).wave_nbr,ty_order_var(i).customer_addr1,
+                ty_order_var(i).customer_addr2,ty_order_var(i).customer_addr3,ty_order_var(i).total_cartons,ty_order_var(i).total_pallets,ty_order_var(i).customer_shipto,
+                ty_order_var(i).customer_soldto,ty_order_var(i).to_city,ty_order_var(i).to_zip,ty_order_var(i).to_country,ty_order_var(i).total_skus,
+                ty_order_var(i).app_sku,ty_order_var(i).ftw_sku,ty_order_var(i).ag_sku,ty_order_var(i).oth_sku,ty_order_var(i).prty_sfx,ty_order_var(i).total_freight,
+                ty_order_var(i).total_toll,ty_order_var(i).total_surcharges,ty_order_var(i).carrier_id,ty_order_var(i).warehouse_id,ty_order_var(i).status,ty_order_var(i).total_charges
+            );
+            COMMIT;
+
+            --Bulk deletion
+            FORALL i IN 1..ty_order_var.COUNT SAVE EXCEPTIONS
+            DELETE fipob_arch.t_wms_order_arc WHERE wms_ord_id = ty_order_var(i).wms_ord_id AND rowid=ty_order_var(i).rowids;
+            COMMIT;
+
+        EXCEPTION
+            WHEN OTHERS THEN
+                NULL;
+        END;
+
+      END LOOP;
+
+      CLOSE cur_order;
+
+
+    /*
+          INSERT INTO fipob_arch.t_wms_order_arc
+         (SELECT wo.*
+            FROM t_wms_order wo
+                 INNER JOIN t_wms_shipments ws ON ws.wms_id = wo.wms_id
+           WHERE     ws.pickup_date < v_t_archive_date
+                 AND wo.active_status <> 'Z');
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      -- DELETE T_WMS_ORDER TABLE AFTER ARCHIVING
+       DELETE FROM t_wms_order wo
+             WHERE (wo.wms_id) IN (SELECT ws.wms_id
+                                     FROM t_wms_shipments ws
+                                    WHERE ws.pickup_date < v_t_archive_date); */
+
+      -- Updated last_modified_by and active_status as delete is taking more time
+     /* UPDATE t_wms_order wo
+         SET last_modified_by = 'Phani_Arc', active_status = 'Z'
+       WHERE EXISTS
+                (SELECT 1
+                   FROM t_wms_shipments ws
+                  WHERE     ws.wms_id = wo.wms_id
+                        AND ws.pickup_date < v_t_archive_date);
+
+      COMMIT;*/
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END pr_t_wms_order_arc;
+
+   PROCEDURE pr_t_wms_shipments_arc
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       PR_T_WMS_SHIPMENTS_ARC
+         PURPOSE:    This procedure is used to archive T_WMS_SHIPMENTS table into fipob_arch.t_wms_shipments_arc and perform deletion on original table once
+         archival process is done. This is based on date criteria
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        12/03/2014                 Suneeja         Created this Procedure.
+      ****************************************************************************************************************************************************/
+   BEGIN
+      v_procedure_name := 'PR_T_WMS_SHIPMENTS_ARC';
+      v_exec_time := 0;
+
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      INSERT INTO fipob_arch.t_wms_shipments_arc
+         (SELECT *
+            FROM t_wms_shipments ws
+           WHERE     ws.pickup_date < v_t_archive_date
+                 AND ws.active_status <> 'Z');
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      -- DELETE T_WMS_SHIPMENTS TABLE AFTER ARCHIVING
+      /* DELETE FROM t_wms_shipments ws
+             WHERE ws.pickup_date < v_t_archive_date; */
+
+      -- Updated last_modified_by and active_status as reference wms_id available in Order
+      /*UPDATE t_wms_shipments ws
+         SET last_modified_by = 'Phani_Arc', active_status = 'Z'
+       WHERE ws.pickup_date < v_t_archive_date;*/
+
+    DELETE FROM t_wms_shipments ship
+      WHERE   ship.pickup_date < v_t_archive_date
+            AND NOT EXISTS
+                       (SELECT 1
+                          FROM t_wms_order orders
+                         WHERE  orders.wms_id = ship.wms_id)
+            AND NOT EXISTS
+                   (SELECT 1
+                      FROM T_INVOICE_SHIPMENTS INV
+                     WHERE inv.wms_id = ship.wms_id);
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END pr_t_wms_shipments_arc;
+
+
+   PROCEDURE pr_wms_pkt_instr_arc
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       PR_WMS_PKT_INSTR_ARC
+         PURPOSE:    This procedure is used to archive WMS_PKT_INSTR table into fipob_arch.wms_pkt_instr_arc
+         and perform deletion on original table once archival process is done. This is based on date criteria
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        12/03/2014                 Suneeja         Created this Procedure.
+      ****************************************************************************************************************************************************/
+   BEGIN
+      v_procedure_name := 'PR_WMS_PKT_INSTR_ARC';
+      v_exec_time := 0;
+
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      INSERT INTO fipob_arch.wms_pkt_instr_arc
+         (SELECT *
+            FROM wms_pkt_instr wpi
+           WHERE wpi.mod_date_time < v_wms_archive_date);
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      -- DELETE WMS_PKT_INSTR TABLE AFTER ARCHIVING
+      DELETE FROM wms_pkt_instr wpi
+            WHERE wpi.mod_date_time < v_wms_archive_date;
+
+      COMMIT;
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END pr_wms_pkt_instr_arc;
+
+   PROCEDURE pr_wms_pkt_hdr_intrnl_arc
+   IS
+   /***************************************************************************************************************************************************
+        NAME:       PR_WMS_PKT_HDR_INTRNL_ARC
+        PURPOSE:    This procedure is used to archive WMS_PKT_HDR_INTRNL table into fipob_arch.wms_pkt_hdr_intrnl_arc
+        and perform deletion on original table once archival process is done. This is based on date criteria
+        REVISIONS:
+        VER            DATE                   AUTHOR             DESCRIPTION
+        ---------  ----------            ---------------     -------------------------
+        1.0        12/03/2014                 Suneeja         Created this Procedure.
+     ****************************************************************************************************************************************************/
+   BEGIN
+      v_procedure_name := 'PR_WMS_PKT_HDR_INTRNL_ARC';
+      v_exec_time := 0;
+
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      INSERT INTO fipob_arch.wms_pkt_hdr_intrnl_arc
+         (SELECT *
+            FROM wms_pkt_hdr_intrnl wphi
+           WHERE wphi.mod_date_time < v_wms_archive_date);
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      -- DELETE WMS_ARC_PKT_HDR_INTRNL TABLE AFTER ARCHIVING
+      DELETE FROM wms_pkt_hdr_intrnl wphi
+            WHERE wphi.mod_date_time < v_wms_archive_date;
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END pr_wms_pkt_hdr_intrnl_arc;
+
+   PROCEDURE pr_wms_pkt_hdr_arc
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       PR_WMS_PKT_HDR_ARC
+         PURPOSE:    This procedure is used to archive WMS_PKT_HDR table into fipob_arch.wms_pkt_hdr_arc
+         and perform deletion on original table once archival process is done. This is based on date criteria
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        12/03/2014                 Suneeja         Created this Procedure.
+      ****************************************************************************************************************************************************/
+   BEGIN
+      v_procedure_name := 'PR_WMS_PKT_HDR_ARC';
+      v_exec_time := 0;
+
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      INSERT INTO fipob_arch.wms_pkt_hdr_arc
+         (SELECT *
+            FROM wms_pkt_hdr wph
+           WHERE wph.mod_date_time < v_wms_archive_date);
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      -- DELETE WMS_PKT_HDR TABLE AFTER ARCHIVING
+      DELETE FROM wms_pkt_hdr wph
+            WHERE wph.mod_date_time < v_wms_archive_date;
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END pr_wms_pkt_hdr_arc;
+
+   PROCEDURE pr_wms_pix_tran_arc
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       PR_WMS_PIX_TRAN_ARC
+         PURPOSE:    This procedure is used to archive WMS_PIX_TRAN table into fipob_arch.wms_pix_tran_arc
+         and perform deletion on original table once archival process is done. This is based on date criteria
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        12/03/2014                 Suneeja         Created this Procedure.
+      ****************************************************************************************************************************************************/
+   BEGIN
+      v_procedure_name := 'PR_WMS_PIX_TRAN_ARC';
+      v_exec_time := 0;
+
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      INSERT INTO fipob_arch.wms_pix_tran_arc
+         (SELECT *
+            FROM wms_pix_tran wpt
+           WHERE wpt.mod_date_time < v_wms_archive_date);
+
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      -- DELETE WMS_PIX_TRAN TABLE AFTER ARCHIVING
+      DELETE FROM wms_pix_tran wpt
+            WHERE wpt.mod_date_time < v_wms_archive_date;
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END pr_wms_pix_tran_arc;
+
+   PROCEDURE pr_wms_parcl_shpmt_arc
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       PR_WMS_PARCL_SHPMT_ARC
+         PURPOSE:    This procedure is used to archive WMS_PARCL_SHPMT table into fipob_arch.wms_parcl_shpmt_arc
+         and perform deletion on original table once archival process is done. This is based on date criteria
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        12/03/2014                 Suneeja         Created this Procedure.
+      ****************************************************************************************************************************************************/
+   BEGIN
+      v_procedure_name := 'PR_WMS_PARCL_SHPMT_ARC';
+      v_exec_time := 0;
+
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      INSERT INTO fipob_arch.wms_parcl_shpmt_arc
+         (SELECT *
+            FROM wms_parcl_shpmt wpst
+           WHERE wpst.mod_date_time < v_wms_archive_date);
+
+
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      -- DELETE WMS_PARCL_SHPMT TABLE AFTER ARCHIVING
+      DELETE FROM wms_parcl_shpmt wpst
+            WHERE wpst.mod_date_time < v_wms_archive_date;
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END pr_wms_parcl_shpmt_arc;
+
+
+   PROCEDURE pr_wms_outbd_shpmt_arc
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       PR_WMS_OUTBD_SHPMT_ARC
+         PURPOSE:    This procedure is used to archive WMS_OUTBD_SHPMT table into fipob_arch.wms_outbd_shpmt_arc
+         and perform deletion on original table once archival process is done. This is based on date criteria
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        12/03/2014                 Suneeja         Created this Procedure.
+      ****************************************************************************************************************************************************/
+   BEGIN
+      v_procedure_name := 'PR_WMS_OUTBD_SHPMT_ARC';
+      v_exec_time := 0;
+
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      INSERT INTO fipob_arch.wms_outbd_shpmt_arc
+         (SELECT *
+            FROM wms_outbd_shpmt wos
+           WHERE wos.mod_date_time < v_wms_archive_date);
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      -- DELETE WMS_OUTBD_SHPMT TABLE AFTER ARCHIVING
+      DELETE FROM wms_outbd_shpmt wos
+            WHERE wos.mod_date_time < v_wms_archive_date;
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END pr_wms_outbd_shpmt_arc;
+
+   PROCEDURE pr_wms_outbd_load_arc
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       PR_WMS_OUTBD_LOAD_ARC
+         PURPOSE:    This procedure is used to archive WMS_OUTBD_LOAD table into fipob_arch.wms_outbd_load_arc
+         and perform deletion on original table once archival process is done. This is based on date criteria
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        12/03/2014                 Suneeja         Created this Procedure.
+      ****************************************************************************************************************************************************/
+
+   BEGIN
+      v_procedure_name := 'PR_WMS_OUTBD_LOAD_ARC';
+      v_exec_time := 0;
+
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      INSERT INTO fipob_arch.wms_outbd_load_arc
+         (SELECT *
+            FROM wms_outbd_load wol
+           WHERE wol.mod_date_time < v_wms_archive_date);
+
+
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      -- DELETE WMS_OUTBD_LOAD TABLE AFTER ARCHIVING
+      DELETE FROM wms_outbd_load wol
+            WHERE wol.mod_date_time < v_wms_archive_date;
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END pr_wms_outbd_load_arc;
+
+   PROCEDURE pr_wms_manif_parcl_hdr_arc
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       PR_WMS_MANIF_PARCL_HDR_ARC
+         PURPOSE:    This procedure is used to archive WMS_MANIF_PARCL_HDR table into fipob_arch.wms_manif_parcl_hdr_arc
+         and perform deletion on original table once archival process is done. This is based on date criteria
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        12/03/2014                 Suneeja         Created this Procedure.
+      ****************************************************************************************************************************************************/
+
+   BEGIN
+      v_procedure_name := 'PR_WMS_MANIF_PARCL_HDR_ARC';
+      v_exec_time := 0;
+
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      INSERT INTO fipob_arch.wms_manif_parcl_hdr_arc
+         (SELECT *
+            FROM wms_manif_parcl_hdr wmph
+           WHERE wmph.mod_date_time < v_wms_archive_date);
+
+
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      -- DELETE WMS_MANIF_PARCL_HDR TABLE AFTER ARCHIVING
+      DELETE FROM wms_manif_parcl_hdr wmph
+            WHERE wmph.mod_date_time < v_wms_archive_date;
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END pr_wms_manif_parcl_hdr_arc;
+
+   PROCEDURE pr_wms_ecom_ship_hdr_arc
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       PR_WMS_ECOM_SHIP_HDR_ARC
+         PURPOSE:    This procedure is used to archive WMS_ECOM_SHIP_HDR table into fipob_arch.wms_ecom_ship_hdr_arc
+         and perform deletion on original table once archival process is done. This is based on date criteria
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        12/03/2014                 Suneeja         Created this Procedure.
+      ****************************************************************************************************************************************************/
+   BEGIN
+      v_procedure_name := 'PR_WMS_ECOM_SHIP_HDR_ARC';
+      v_exec_time := 0;
+
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      INSERT INTO fipob_arch.wms_ecom_ship_hdr_arc
+         (SELECT *
+            FROM wms_ecom_ship_hdr wcsh
+           WHERE wcsh.create_date_time < v_wms_archive_date);
+
+
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      -- DELETE WMS_ECOM_SHIP_HDR TABLE AFTER ARCHIVING
+      DELETE FROM wms_ecom_ship_hdr wcsh
+            WHERE wcsh.create_date_time < v_wms_archive_date;
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END pr_wms_ecom_ship_hdr_arc;
+
+   PROCEDURE pr_wms_carton_dtl_arc
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       PR_WMS_CARTON_DTL_ARC
+         PURPOSE:    This procedure is used to archive WMS_CARTON_DTL table into fipob_arch.wms_carton_dtl_arc
+         and perform deletion on original table once archival process is done. This is based on date criteria
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        12/03/2014                 Suneeja         Created this Procedure.
+      ****************************************************************************************************************************************************/
+   BEGIN
+      v_procedure_name := 'PR_WMS_CARTON_DTL_ARC';
+      v_exec_time := 0;
+
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      INSERT INTO fipob_arch.wms_carton_dtl_arc
+         (SELECT *
+            FROM wms_carton_dtl
+           WHERE mod_date_time < v_wms_archive_date);
+
+
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      -- DELETE WMS_CARTON_DTL TABLE AFTER ARCHIVING
+      DELETE FROM wms_carton_dtl
+            WHERE mod_date_time < v_wms_archive_date;
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END pr_wms_carton_dtl_arc;
+
+   PROCEDURE pr_wms_carton_hdr_arc
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       PR_WMS_CARTON_HDR_ARC
+         PURPOSE:    This procedure is used to archive WMS_CARTON_HDR table into fipob_arch.wms_carton_hdr_arc
+         and perform deletion on original table once archival process is done. This is based on date criteria
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        12/03/2014                 Suneeja         Created this Procedure.
+      ****************************************************************************************************************************************************/
+   BEGIN
+      v_procedure_name := 'PR_WMS_CARTON_HDR_ARC';
+      v_exec_time := 0;
+
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      INSERT INTO fipob_arch.wms_carton_hdr_arc
+         (SELECT *
+            FROM wms_carton_hdr
+           WHERE mod_date_time < v_wms_archive_date);
+
+
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      -- DELETE WMS_CARTON_HDR TABLE AFTER ARCHIVING
+      DELETE FROM wms_carton_hdr
+            WHERE mod_date_time < v_wms_archive_date;
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END pr_wms_carton_hdr_arc;
+
+   PROCEDURE pr_wms_item_master_arc
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       PR_WMS_ITEM_MASTER_ARC
+         PURPOSE:    This procedure is used to archive WMS_ITEM_MASTER table into fipob_arch.wms_item_master_arc
+         and perform deletion on original table once archival process is done. This is based on date criteria
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        12/03/2014                 Suneeja         Created this Procedure.
+      ****************************************************************************************************************************************************/
+   BEGIN
+      v_procedure_name := 'PR_WMS_ITEM_MASTER_ARC';
+      v_exec_time := 0;
+
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      INSERT INTO fipob_arch.wms_item_master_arc
+         (SELECT *
+            FROM wms_item_master
+           WHERE mod_date_time < v_wms_archive_date);
+
+
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      -- DELETE WMS_ITEM_MASTER TABLE AFTER ARCHIVING
+      DELETE FROM wms_item_master
+            WHERE mod_date_time < v_wms_archive_date;
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END pr_wms_item_master_arc;
+
+   PROCEDURE pr_wms_c_returns_tracking_arc
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       PR_WMS_C_RETURNS_TRACKING_ARC
+         PURPOSE:    This procedure is used to archive WMS_C_RETURNS_TRACKING table into fipob_arch.wms_c_returns_tracking_arc
+         and perform deletion on original table once archival process is done. This is based on date criteria
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        12/03/2014                 Suneeja         Created this Procedure.
+      ****************************************************************************************************************************************************/
+   BEGIN
+      v_procedure_name := 'PR_WMS_C_RETURNS_TRACKING_ARC';
+      v_exec_time := 0;
+
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      INSERT INTO fipob_arch.wms_c_returns_tracking_arc
+         (SELECT *
+            FROM wms_c_returns_tracking wrt
+           WHERE wrt.mod_date_time < v_wms_archive_date);
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      -- DELETE WMS_C_RETURNS_TRACKING TABLE AFTER ARCHIVING
+      DELETE FROM wms_c_returns_tracking
+            WHERE mod_date_time < v_wms_archive_date;
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END pr_wms_c_returns_tracking_arc;
+
+   PROCEDURE pr_load_config
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       PR_LOAD_CONFIG
+         PURPOSE:    This procedure used to load and set the date for archival/deletion process
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        12/03/2014                 Suneeja         Created this Procedure.
+      ****************************************************************************************************************************************************/
+   BEGIN
+      v_procedure_name := 'PR_LOAD_CONFIG';
+      v_job_id := sq_job_id.NEXTVAL;
+
+      -- Get date to Archive data from WMS_* tables
+      SELECT TRUNC (ADD_MONTHS (SYSDATE, -key_value))
+        INTO v_wms_archive_date
+        FROM t_fia_config
+       WHERE     key_name = const_archive_key
+             AND key_category = const_wms_category;
+
+      -- Get date to Delete data from WMS_* tables
+      SELECT TRUNC (ADD_MONTHS (SYSDATE, -key_value))
+        INTO v_wms_delete_date
+        FROM t_fia_config
+       WHERE     key_name = const_delete_key
+             AND key_category = const_wms_category;
+
+      -- Get date to Archive data from T_* tables
+      SELECT TRUNC (ADD_MONTHS (SYSDATE, -key_value))
+        INTO v_t_archive_date
+        FROM t_fia_config
+       WHERE key_name = const_archive_key AND key_category = const_t_category;
+
+      -- Get date to Delete data from T_* tables
+      SELECT TRUNC (ADD_MONTHS (SYSDATE, -key_value))
+        INTO v_t_delete_date
+        FROM t_fia_config
+       WHERE key_name = const_delete_key AND key_category = const_t_category;
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END pr_load_config;
+
+
+   PROCEDURE pr_archive_tbls_del
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       PR_ARCHIVE_TBLS_DEL
+         PURPOSE:    This procedure is used to delete data permanantly from Archival tables based on date criteria from config table.
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        12/03/2014                 Suneeja         Created this Procedure.
+      ****************************************************************************************************************************************************/
+   BEGIN
+      pr_load_config;
+      v_exec_time := 0;
+
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      /* DELETE INVOICE FLOW */
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => 'fipob_arch.t_invoice_carton_arc',
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      DELETE FROM fipob_arch.t_invoice_carton_arc ip
+            WHERE (ip.invoice_no, ip.carrier_id, ip.warehouse_id) IN
+                     (SELECT ism.invoice_no, ism.carrier_id, ism.warehouse_id
+                        FROM fipob_arch.t_invoice_summary_arc ism
+                       WHERE ism.invoice_date < v_t_delete_date);
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => 'fipob_arch.t_invoice_carton_arc',
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+
+      v_exec_time := 0;
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => 'fipob_arch.t_invoice_order_arc',
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+
+      DELETE FROM fipob_arch.t_invoice_order_arc io
+            WHERE (IO.INVOICE_NO, IO.CARRIER_ID, IO.WAREHOUSE_ID) IN
+                     (SELECT ism.invoice_no, ism.carrier_id, ism.warehouse_id
+                        FROM fipob_arch.t_invoice_summary_arc ism
+                       WHERE ism.invoice_date < v_t_delete_date);
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => 'fipob_arch.t_invoice_order_arc',
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+
+      v_exec_time := 0;
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+        pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => 'fipob_arch.t_inv_simulation_shipment_arc',
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      DELETE FROM fipob_arch.t_inv_simulation_shipment_arc isp
+            WHERE (isp.invoice_no, isp.carrier_id) IN
+                     (SELECT ism.invoice_no, ism.carrier_id
+                        FROM fipob_arch.t_invoice_summary_arc ism
+                       WHERE ism.invoice_date < v_t_delete_date);
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => 'fipob_arch.t_inv_simulation_shipment_arc',
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+
+      v_exec_time := 0;
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => 'fipob_arch.t_invoice_shipments_arc',
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      DELETE FROM fipob_arch.t_invoice_shipments_arc isp
+            WHERE (isp.invoice_no, isp.carrier_id, isp.warehouse_id) IN
+                     (SELECT ism.invoice_no, ism.carrier_id, ism.warehouse_id
+                        FROM fipob_arch.t_invoice_summary_arc ism
+                       WHERE ism.invoice_date < v_t_delete_date);
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => 'fipob_arch.t_invoice_shipments_arc',
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+
+      v_exec_time := 0;
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => 'fipob_arch.t_invoice_summary_arc',
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      DELETE FROM fipob_arch.t_invoice_summary_arc
+            WHERE invoice_date < v_t_delete_date;
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => 'fipob_arch.t_invoice_summary_arc',
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+
+      v_exec_time := 0;
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => 'fipob_arch.t_wms_carton_arc',
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+
+      DELETE FROM fipob_arch.t_wms_carton_arc
+            WHERE shipment_no IN (SELECT s.shipment_no
+                                    FROM fipob_arch.t_wms_shipments_arc s
+                                   WHERE s.pickup_date < v_t_delete_date);
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => 'fipob_arch.t_wms_carton_arc',
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+
+      v_exec_time := 0;
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => 'fipob_arch.t_wms_order_arc',
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      DELETE FROM fipob_arch.t_wms_order_arc
+            WHERE shipment_no IN (SELECT s.shipment_no
+                                    FROM fipob_arch.t_wms_shipments_arc s
+                                   WHERE s.pickup_date < v_t_delete_date);
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => 'fipob_arch.t_wms_order_arc',
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+
+      v_exec_time := 0;
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => 'fipob_arch.t_wms_shipments_arc',
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      DELETE FROM fipob_arch.t_wms_shipments_arc
+            WHERE pickup_date < v_t_delete_date;
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => 'fipob_arch.t_wms_shipments_arc',
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+
+      v_exec_time := 0;
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => 'fipob_arch.wms_pkt_instr_arc',
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      DELETE FROM fipob_arch.wms_pkt_instr_arc
+            WHERE mod_date_time < v_wms_delete_date;
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => 'fipob_arch.wms_pkt_instr_arc',
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+
+      v_exec_time := 0;
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => 'fipob_arch.wms_pkt_hdr_intrnl_arc',
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      DELETE FROM fipob_arch.wms_pkt_hdr_intrnl_arc
+            WHERE mod_date_time < v_wms_delete_date;
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => 'fipob_arch.wms_pkt_hdr_intrnl_arc',
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+
+      v_exec_time := 0;
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => 'fipob_arch.wms_pkt_hdr_arc',
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      DELETE FROM fipob_arch.wms_pkt_hdr_arc
+            WHERE mod_date_time < v_wms_delete_date;
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => 'fipob_arch.wms_pkt_hdr_arc',
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+
+      v_exec_time := 0;
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => 'fipob_arch.wms_pix_tran_arc',
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      DELETE FROM fipob_arch.wms_pix_tran_arc
+            WHERE mod_date_time < v_wms_delete_date;
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => 'fipob_arch.wms_pix_tran_arc',
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+
+      v_exec_time := 0;
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => 'fipob_arch.wms_parcl_shpmt_arc',
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      DELETE FROM fipob_arch.wms_parcl_shpmt_arc
+            WHERE mod_date_time < v_wms_delete_date;
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => 'fipob_arch.wms_parcl_shpmt_arc',
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+
+      v_exec_time := 0;
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => 'fipob_arch.wms_outbd_shpmt_arc',
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      DELETE FROM fipob_arch.wms_outbd_shpmt_arc
+            WHERE mod_date_time < v_wms_delete_date;
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => 'fipob_arch.wms_outbd_shpmt_arc',
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+
+      v_exec_time := 0;
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => 'fipob_arch.wms_outbd_load_arc',
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      DELETE FROM fipob_arch.wms_outbd_load_arc
+            WHERE mod_date_time < v_wms_delete_date;
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => 'fipob_arch.wms_outbd_load_arc',
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+
+      v_exec_time := 0;
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => 'fipob_arch.wms_manif_parcl_hdr_arc',
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      DELETE FROM fipob_arch.wms_manif_parcl_hdr_arc
+            WHERE mod_date_time < v_wms_delete_date;
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => 'fipob_arch.wms_manif_parcl_hdr_arc',
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+
+      v_exec_time := 0;
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => 'fipob_arch.wms_ecom_ship_hdr_arc',
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      DELETE FROM fipob_arch.wms_ecom_ship_hdr_arc
+            WHERE create_date_time < v_wms_delete_date;
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => 'fipob_arch.wms_ecom_ship_hdr_arc',
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+
+      v_exec_time := 0;
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => 'fipob_arch.wms_carton_dtl_arc',
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      DELETE FROM fipob_arch.wms_carton_dtl_arc
+            WHERE mod_date_time < v_wms_delete_date;
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => 'fipob_arch.wms_carton_dtl_arc',
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+
+      v_exec_time := 0;
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => 'fipob_arch.wms_carton_hdr_arc',
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      DELETE FROM fipob_arch.wms_carton_hdr_arc
+            WHERE mod_date_time < v_wms_delete_date;
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => 'fipob_arch.wms_carton_hdr_arc',
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+
+      v_exec_time := 0;
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => 'fipob_arch.wms_item_master_arc',
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      DELETE FROM fipob_arch.wms_item_master_arc
+            WHERE mod_date_time < v_wms_delete_date;
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => 'fipob_arch.wms_item_master_arc',
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+
+      v_exec_time := 0;
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => 'fipob_arch.wms_c_returns_tracking_arc',
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      DELETE FROM fipob_arch.wms_c_returns_tracking_arc
+            WHERE mod_date_time < v_wms_delete_date;
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_job_id,
+         p_proc_name         => 'fipob_arch.wms_c_returns_tracking_arc',
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END pr_archive_tbls_del;
+
+   PROCEDURE pr_archive
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       PR_ARCHIVE
+         PURPOSE:    This procedure is organises all procedures in order to archive data from tables
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        12/03/2014                 Suneeja         Created this Procedure.
+      ****************************************************************************************************************************************************/
+   BEGIN
+      pr_load_config;
+
+      pr_t_invoice_carton_arc;
+
+      pr_t_invoice_order_arc;
+
+      pr_t_invoice_sim_ship_arc;
+
+      pr_t_invoice_ship_arc;
+
+      pr_t_invoice_summary_arc;
+
+      pr_t_wms_carton_arc;
+
+     --pr_t_wms_order_arc;
+
+     -- pr_t_wms_shipments_arc;
+
+      pr_wms_pkt_instr_arc;
+
+      pr_wms_pkt_hdr_intrnl_arc;
+
+      pr_wms_pkt_hdr_arc;
+
+      pr_wms_pix_tran_arc;
+
+      pr_wms_parcl_shpmt_arc;
+
+      pr_wms_outbd_shpmt_arc;
+
+      pr_wms_outbd_load_arc;
+
+      pr_wms_manif_parcl_hdr_arc;
+
+      pr_wms_ecom_ship_hdr_arc;
+
+      pr_wms_carton_dtl_arc;
+
+      pr_wms_carton_hdr_arc;
+
+      -- pr_wms_item_master_arc;
+
+      pr_wms_c_returns_tracking_arc;
+
+      pr_archive_tbls_del;
+   END pr_archive;
+END pkg_fia_archive;

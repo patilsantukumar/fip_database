@@ -1,0 +1,19 @@
+create or replace PACKAGE pkg_out_invoice_loading_dhlexp
+AS
+
+  PROCEDURE pr_dhl_exp_main;
+
+  PROCEDURE preprocess_dhl_exp_inv;
+  PROCEDURE pr_load_dhl_exp_inv;
+
+  FUNCTION fn_return_charge_base_costtype
+	(
+		pi_shiptype_id				IN NUMBER,
+		pi_carrier					IN NUMBER,
+		pi_code						IN VARCHAR2,
+		pi_text						IN VARCHAR2,
+		pi_charge_type				IN VARCHAR2,
+		pi_flow_id					IN NUMBER
+	) RETURN NUMBER;
+
+end pkg_out_invoice_loading_dhlexp;

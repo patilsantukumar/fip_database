@@ -1,0 +1,101 @@
+create or replace PACKAGE pkg_keelvar_rates_upload
+IS
+	TYPE nt_master_data IS TABLE OF NUMBER INDEX BY VARCHAR2(100);
+	gv_location_codes			nt_master_data;
+	gv_country_codes			nt_master_data;
+	gv_costtype_codes			nt_master_data;
+	gv_costtype_id				nt_master_data;
+	gv_region_codes				nt_master_data;
+	gv_shiptype_codes			nt_master_data;
+	gv_shipmode					nt_master_data;
+	gv_currency					nt_master_data;
+	gv_category					nt_master_data;
+	gv_carrier					nt_master_data;
+	gv_factory					nt_master_data;
+    gv_srvclvl		    		nt_master_data;
+    gv_location_cntry    		nt_master_data;
+    gv_srvctype                 nt_master_data;
+	gv_error_status				VARCHAR2(2):='N';
+	gv_duplicate_cost_type_check nt_master_data;
+	gv_count					NUMBER;
+
+	gv_loading_status				NUMBER:=10000;
+	gv_inprocess_status				NUMBER:=110;
+	gv_rates_miss_matrix			NUMBER:=115;
+	gv_mandatory_fields_failed		NUMBER:=120;
+	gv_duplicate_records			NUMBER:=130;
+	gv_same_combination_exists		NUMBER:=140;
+	gv_rates_insert_problem			NUMBER:=145;
+	gv_rates_cost_logic_miss		NUMBER:=145;
+	gv_error_status					NUMBER:=150;
+	gv_success						NUMBER:=200;
+
+	gv_job_id				NUMBER:=40;--This value should populate from common utility
+	gv_process_id			NUMBER;
+	gv_interface_name		VARCHAR2(30):='PKG_KEELVAR_RATES_UPLOAD';
+
+	gv_dd_countries			VARCHAR2(200);
+    gv_shiptype_LCL         NUMBER:=7;
+
+	PROCEDURE sp_rates_master_data_setup;
+
+	PROCEDURE sp_keelvar_rates_cost_types_update
+	(
+		pi_json_message_id 			IN		VARCHAR2,
+		pi_batch_id					IN		VARCHAR2
+	);
+
+	PROCEDURE sp_keelvar_rates_duplicate_check
+	(
+		pi_json_message_id 			IN		VARCHAR2,
+		pi_batch_id					IN		VARCHAR2
+	);
+
+	PROCEDURE sp_keelvar_matrix_costtype_miss
+	(
+		pi_json_message_id 			IN		VARCHAR2,
+		pi_batch_id					IN		VARCHAR2
+	);
+
+	PROCEDURE sp_keelvar_rates_mandatory_check
+	(
+		pi_json_message_id 			IN		VARCHAR2,
+		pi_batch_id					IN		VARCHAR2
+	);
+
+	FUNCTION fn_rates_exists_or_not
+	(
+		pi_json_message_id				IN VARCHAR2,
+		pi_message_id					IN VARCHAR2,
+        pi_matrix_type					IN VARCHAR2,
+		pi_batch_id						IN VARCHAR2,
+		pi_ship_mode_id					IN NUMBER,
+		po_error_message				OUT VARCHAR2,
+		pi_publish_flag					IN 	VARCHAR2,
+		pi_dd_grouping_id				IN  NUMBER,
+        pi_start_date                   IN DATE,
+        pi_end_date                     IN DATE
+	) RETURN NUMBER;
+
+	PROCEDURE sp_keelvar_rates_upload_controller	;
+
+	PROCEDURE sp_keelvar_rates_upload_main;
+
+	PROCEDURE sp_mail_sending
+	(
+		pi_batch_id					IN 			VARCHAR2
+	);
+
+	--RFC 133
+    PROCEDURE pr_revalidate_invoice_batch
+    (
+        no_of_days                  IN          NUMBER  DEFAULT NULL
+    );
+
+	PROCEDURE sp_dd_rates_checking
+	(
+		pi_json_message_id 			IN		VARCHAR2,
+		pi_batch_id					IN		VARCHAR2
+	);
+
+END pkg_keelvar_rates_upload;

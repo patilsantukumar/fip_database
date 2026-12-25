@@ -1,0 +1,1822 @@
+create or replace PACKAGE BODY pkg_inb_rates_upload
+IS
+PROCEDURE sp_rates_master_data_setup
+IS
+BEGIN
+	--Location codes
+	FOR loc IN (SELECT location_code,location_id FROM t_location_code)
+	LOOP
+		BEGIN
+			gv_location_codes(loc.location_code):=loc.location_id;
+		EXCEPTION
+			WHEN OTHERS THEN
+				NULL;
+		END;
+	END LOOP;
+
+	--Country
+	FOR country IN (SELECT country_code,country_id,country_name FROM t_country)
+	LOOP
+		BEGIN
+			gv_country_codes(country.country_code):=country.country_id;
+		EXCEPTION
+			WHEN OTHERS THEN
+				NULL;
+		END;
+	END LOOP;
+
+	--Cost type description
+	FOR cost IN (SELECT cost_type_id,cost_type_desc FROM t_costtype)
+	LOOP
+		BEGIN
+			gv_costtype_codes(cost.cost_type_desc):=cost.cost_type_id;
+		EXCEPTION
+			WHEN OTHERS THEN
+				NULL;
+		END;
+	END LOOP;
+
+	--Region
+	FOR region IN (SELECT region_code,region_id FROM t_region)
+	LOOP
+		BEGIN
+			gv_region_codes(region.region_code):=region.region_id;
+		EXCEPTION
+			WHEN OTHERS THEN
+				NULL;
+		END;
+	END LOOP;
+	--Shiptype code
+	FOR shiptype IN (SELECT shiptype_id,shiptype_code FROM t_shiptype)
+	LOOP
+		BEGIN
+			gv_shiptype_codes(shiptype.shiptype_code):=shiptype.shiptype_id;
+		EXCEPTION
+			WHEN OTHERS THEN
+				NULL;
+		END;
+	END LOOP;
+	--gv_shipmode					nt_master_data;
+
+	--Currency
+	FOR currency IN (SELECT currency,currency_id FROM t_currency)
+	LOOP
+		BEGIN
+			gv_currency(currency.currency):=currency.currency_id;
+		EXCEPTION
+			WHEN OTHERS THEN
+				NULL;
+		END;
+	END LOOP;
+
+	--Category
+	FOR category IN (SELECT category_name,category_id FROM t_inb_rate_category s)
+	LOOP
+		BEGIN
+			gv_category(category.category_name):=category.category_id;
+		EXCEPTION
+			WHEN OTHERS THEN
+				NULL;
+		END;
+	END LOOP;
+
+	FOR carrier IN (SELECT carrier_code,carrier_id,carrier_name FROM t_carrier s WHERE s.mot_id = 1 and s.active_status='Y')--added mot_id for Defect # 1382
+	LOOP
+		BEGIN
+			gv_carrier(carrier.carrier_code):=carrier.carrier_id;
+			gv_carrier_name(carrier.carrier_name):=carrier.carrier_id;
+		EXCEPTION
+			WHEN OTHERS THEN
+				NULL;
+		END;
+	END LOOP;
+
+EXCEPTION
+	WHEN OTHERS THEN
+		NULL;
+END sp_rates_master_data_setup;
+
+PROCEDURE sp_type5_rates_upload_main
+IS
+	lr_rec_type 	t_inb_rates_type5_upload_temp%ROWTYPE;
+	lv_sqlquery		VARCHAR2(2000);
+	lv_count		NUMBER;
+	lv_rates_seq	NUMBER;
+	lv_error		VARCHAR2(500);
+	lv_of_update	VARCHAR2(1);
+	lv_oc_update	VARCHAR2(1);
+	lv_dthc_update	VARCHAR2(1);
+
+	TYPE lv_nt_table IS TABLE OF VARCHAR2(10);
+	lv_nt_table_val                        lv_nt_table:=lv_nt_table('OC','OF','DTHC');
+
+BEGIN
+	gv_error_status:='N';
+	--Batch Generation:
+	gv_batch_id:=TO_CHAR(SYSTIMESTAMP,'YYYYMMDDHH24MISSFF6');
+	sp_error_logging
+	(
+		pi_log_message         => 'Batch id:'||gv_batch_id||' Process Start:'
+	);
+
+	nt_duplicate_comb_exist_type.DELETE;
+
+	EXECUTE IMMEDIATE 'TRUNCATE TABLE t_inb_rates_upld_errlog';
+	--Master data set-up
+	gv_counter:=0;
+	sp_rates_master_data_setup;
+
+	FOR cost_type IN lv_nt_table_val.FIRST..lv_nt_table_val.COUNT
+	LOOP
+			UPDATE 	t_inb_rates_type5_upload_temp SET
+					oc_data_flag = (CASE 	WHEN lv_nt_table_val(cost_type) ='OC' AND oc_data_flag='Y' THEN  'X' ELSE  oc_data_flag END),
+					of_data_flag = (CASE    WHEN lv_nt_table_val(cost_type) ='OF' AND of_data_flag='Y' THEN  'X' ELSE of_data_flag END),
+					dthc_data_flag = (CASE	WHEN lv_nt_table_val(cost_type) ='DTHC' AND dthc_data_flag='Y' THEN 'X' ELSE dthc_data_flag END)
+			WHERE   row_num IN
+			(
+				SELECT
+						row_num
+				FROM
+				(
+					SELECT
+						 row_num,operation,
+						 rates_id_of,
+						 rates_id_dthc,
+						 rates_id_oc,
+						 carrier,
+						 origin_region,origin_ctry_unlocode,
+						 orign_port_name,origin_port_unlocde,dest_region,dest_ctry_unlocode,dest_port_name,main_carrier_port_in_use,
+						 dest_port_unlocde,final_delivery_ctry,final_dest_city,final_dest_unlocode,on_carriage_mode,
+						 yard_door,of_ocean_currency,of_20gp,of_40gp,
+						 of_40hc,of_45hc,of_40href,dest_currency,dthc_20gp,dthc_40gp,
+						 dthc_40hc,dthc_45hc,dthc_40href,dest_mode_of_transport,
+						 oc_20gp,oc_40gp,oc_40hc,oc_45hc,oc_40href,start_date,end_date,
+						 ROW_NUMBER() OVER (PARTITION BY carrier,origin_ctry_unlocode,origin_port_unlocde,dest_ctry_unlocode,start_date,end_date,of_20gp,of_40gp,of_40hc,of_45hc,of_40href ORDER BY row_num) of_row_num,
+						 ROW_NUMBER() OVER (PARTITION BY carrier,dest_ctry_unlocode,start_date,end_date,dthc_20gp,dthc_40gp,dthc_40hc,dthc_45hc,dthc_40href ORDER BY row_num) dhtc_row_num,
+						 ROW_NUMBER() OVER (PARTITION BY carrier,dest_ctry_unlocode,final_dest_unlocode,start_date,end_date,oc_20gp,oc_40gp,oc_40hc,oc_45hc,oc_40href ORDER BY row_num) oc_row_num
+					FROM t_inb_rates_type5_upload_temp
+				)
+				WHERE   (CASE WHEN lv_nt_table_val(cost_type) ='OC' THEN   oc_row_num
+							WHEN lv_nt_table_val(cost_type) ='OF' THEN    of_row_num
+							WHEN lv_nt_table_val(cost_type) ='DTHC' THEN dhtc_row_num END) > 1
+			);
+			COMMIT;
+
+		FOR type5 IN
+		(
+			SELECT * FROM t_inb_rates_type5_upload_temp
+			WHERE (CASE WHEN lv_nt_table_val(cost_type) ='OC' THEN  oc_data_flag
+						WHEN lv_nt_table_val(cost_type) ='OF' THEN  of_data_flag
+						WHEN lv_nt_table_val(cost_type) ='DTHC' THEN dthc_data_flag  END) <>'X'
+		)
+		LOOP
+			BEGIN
+				lr_rec_type:=NULL;
+				--Carrier Checking
+				BEGIN
+					lr_rec_type.carrier_id:= gv_carrier_name(type5.carrier);
+				EXCEPTION
+					WHEN OTHERS THEN
+						sp_rates_error_login
+						(
+							pi_row_num			=> type5.row_num,
+							pi_error_message	=> 'Carrier('||type5.carrier||') does not exist in Database.',
+							pi_type_message		=> gv_bussiness_msg
+						);
+						sp_error_logging
+						(
+							pi_log_message         => 'Batch id:'||gv_batch_id||' Row num:'||type5.row_num||' Carrier('||type5.carrier||') does not exist in Database.'
+						);
+				END;
+
+				IF NVL(type5.operation,'-') NOT IN ('I','D','U') THEN
+					sp_rates_error_login
+					(
+						pi_row_num			=> type5.row_num,
+						pi_error_message	=> 'Operation should be in I/D/U',
+						pi_type_message		=> gv_bussiness_msg
+					);
+					sp_error_logging
+					(
+						pi_log_message         => 'Batch id:'||gv_batch_id||' Row num:'||type5.row_num||' Operation should be in I/D/U'
+					);
+				END IF;
+
+				IF lv_nt_table_val(cost_type) = 'OC' THEN
+					IF type5.operation ='I' AND type5.rates_id_oc IS NOT NULL THEN
+						sp_rates_error_login
+						(
+							pi_row_num			=> type5.row_num,
+							pi_error_message	=> 'Rate id should be empty for Operation (I) for OC',
+							pi_type_message		=> gv_bussiness_msg
+						);
+						sp_error_logging
+						(
+							pi_log_message         => 'Batch id:'||gv_batch_id||' Row num:'||type5.row_num||' Rate id should be empty for Operation (I)'
+						);
+					END IF;
+				END IF;
+
+				IF lv_nt_table_val(cost_type) = 'OF' THEN
+					IF type5.operation ='I' AND type5.rates_id_of IS NOT NULL  THEN
+						sp_rates_error_login
+						(
+							pi_row_num			=> type5.row_num,
+							pi_error_message	=> 'Rate id should be empty for Operation (I) for OF',
+							pi_type_message		=> gv_bussiness_msg
+						);
+						sp_error_logging
+						(
+							pi_log_message         => 'Batch id:'||gv_batch_id||' Row num:'||type5.row_num||' Rate id should be empty for Operation (I)'
+						);
+					END IF;
+				END IF;
+
+				IF lv_nt_table_val(cost_type) = 'DTHC' THEN
+					IF type5.operation ='I' AND type5.rates_id_dthc IS NOT NULL  THEN
+						sp_rates_error_login
+						(
+							pi_row_num			=> type5.row_num,
+							pi_error_message	=> 'Rate id should be empty for Operation (I) for DTHC',
+							pi_type_message		=> gv_bussiness_msg
+						);
+						sp_error_logging
+						(
+							pi_log_message         => 'Batch id:'||gv_batch_id||' Row num:'||type5.row_num||' Rate id should be empty for Operation (I)'
+						);
+					END IF;
+				END IF;
+
+
+				IF type5.operation IN ('D','U') THEN
+
+						sp_error_logging
+						(
+							pi_log_message         => 'Batch id:'||gv_batch_id||' Row num:'||type5.row_num||' '||type5.operation||type5.rates_id_of ||' '||
+							type5.rates_id_dthc||' '||type5.rates_id_oc
+						);
+					---If all rate ids are empty then only raise an exception
+					IF type5.rates_id_of IS NULL AND type5.rates_id_dthc IS NULL AND type5.rates_id_oc IS NULL THEN
+						sp_rates_error_login
+						(
+							pi_row_num			=> type5.row_num,
+							pi_error_message	=> 'Rate id should not be empty for Operation (D/U)',
+							pi_type_message		=> gv_bussiness_msg
+						);
+						sp_error_logging
+						(
+							pi_log_message         => 'Batch id:'||gv_batch_id||' Row num:'||type5.row_num||' Rate id should not be empty for Operation (D/U)'
+						);
+					END IF;
+
+					IF type5.rates_id_of = type5.rates_id_dthc OR type5.rates_id_of = type5.rates_id_oc OR type5.rates_id_dthc = type5.rates_id_oc THEN
+						sp_rates_error_login
+						(
+							pi_row_num			=> type5.row_num,
+							pi_error_message	=> 'Rate id should not be same for different cost types',
+							pi_type_message		=> gv_bussiness_msg
+						);
+						sp_error_logging
+						(
+							pi_log_message         => 'Batch id:'||gv_batch_id||' Row num:'||type5.row_num||' Rate id should not be same for different cost types'
+						);
+					END IF;
+
+
+				END IF;
+
+				--Start date and End DATE
+				IF type5.start_date IS NULL OR type5.end_date IS NULL THEN
+					sp_rates_error_login
+					(
+						pi_row_num			=> type5.row_num,
+						pi_error_message	=> 'Start date and End date should not be empty',
+						pi_type_message		=> gv_bussiness_msg
+					);
+					sp_error_logging
+					(
+						pi_log_message         => 'Batch id:'||gv_batch_id||' Row num:'||type5.row_num||' Start date and End date should not be empty'
+					);
+				END IF;
+
+				IF type5.start_date >= type5.end_date THEN
+					sp_rates_error_login
+					(
+						pi_row_num			=> type5.row_num,
+						pi_error_message	=> 'Start date should not be greater than End date or Both dates should not match',
+						pi_type_message		=> gv_bussiness_msg
+					);
+					sp_error_logging
+					(
+						pi_log_message         => 'Batch id:'||gv_batch_id||' Row num:'||type5.row_num||' Start date should not be greater than End date or Both dates should not match'
+					);
+				END IF;
+
+				--Origin Region Checking
+				IF type5.origin_region IS NOT NULL THEN
+					BEGIN
+						lr_rec_type.origin_region_id:=  gv_region_codes(type5.origin_region);
+					EXCEPTION
+						WHEN OTHERS THEN
+							sp_rates_error_login
+							(
+								pi_row_num			=> type5.row_num,
+								pi_error_message	=> 'Origin Region('||type5.origin_region||') does not exist in Database.',
+								pi_type_message		=> gv_bussiness_msg
+							);
+							sp_error_logging
+							(
+								pi_log_message         => 'Batch id:'||gv_batch_id||' Row num:'||type5.row_num||' Origin Region('||type5.origin_region||') does not exist in Database.'
+							);
+					END;
+				END IF;
+
+				IF lv_nt_table_val(cost_type) = 'OF' THEN
+					--Origin Country
+					IF type5.origin_ctry_unlocode IS NULL AND type5.of_data_flag='Y' THEN
+						sp_rates_error_login
+						(
+							pi_row_num			=> type5.row_num,
+							pi_error_message	=> 'Origin Country should not be empty for Ocean Frieght',
+							pi_type_message		=> gv_bussiness_msg
+						);
+						sp_error_logging
+						(
+							pi_log_message         => 'Batch id:'||gv_batch_id||' Row num:'||type5.row_num||' Origin Country should not be empty for Ocean Frieght'
+						);
+					END IF;
+				END IF;
+
+				IF type5.origin_ctry_unlocode IS NOT NULL THEN
+					BEGIN
+						lr_rec_type.origin_ctry_unlocode_id:=  gv_country_codes(type5.origin_ctry_unlocode);
+					EXCEPTION
+						WHEN OTHERS THEN
+							sp_rates_error_login
+							(
+								pi_row_num			=> type5.row_num,
+								pi_error_message	=> 'Origin Country('||type5.origin_ctry_unlocode||') does not exist in Database.',
+								pi_type_message		=> gv_bussiness_msg
+							);
+							sp_error_logging
+							(
+								pi_log_message         => 'Batch id:'||gv_batch_id||' Row num:'||type5.row_num||' Origin Country('||type5.origin_ctry_unlocode||') does not exist in Database.'
+							);
+					END;
+				END IF;
+
+				IF lv_nt_table_val(cost_type) = 'OF' THEN
+					--Origin Port Checking
+					IF type5.origin_port_unlocde IS NULL AND type5.of_data_flag='Y' THEN
+						sp_rates_error_login
+						(
+							pi_row_num			=> type5.row_num,
+							pi_error_message	=> 'Origin Port should not be empty for Ocean Frieght',
+							pi_type_message		=> gv_bussiness_msg
+						);
+						sp_error_logging
+						(
+							pi_log_message         => 'Batch id:'||gv_batch_id||' Row num:'||type5.row_num||' Origin Port should not be empty for Ocean Frieght'
+						);
+					END IF;
+				END IF;
+
+				IF type5.origin_port_unlocde IS NOT NULL THEN
+					BEGIN
+						lr_rec_type.origin_port_unlocde_id:=  gv_location_codes(type5.origin_port_unlocde);
+					EXCEPTION
+						WHEN OTHERS THEN
+							sp_rates_error_login
+							(
+								pi_row_num			=> type5.row_num,
+								pi_error_message	=> 'Origin Port ('||type5.origin_port_unlocde||') does not exist in Database.',
+								pi_type_message		=> gv_bussiness_msg
+							);
+							sp_error_logging
+							(
+								pi_log_message         => 'Batch id:'||gv_batch_id||' Row num:'||type5.row_num||' Origin Port ('||type5.origin_port_unlocde||') does not exist in Database.'
+							);
+					END;
+				END IF;
+
+				--Destination Region Checking
+				IF type5.dest_region IS NOT NULL THEN
+					BEGIN
+						lr_rec_type.dest_region_id:=  gv_region_codes(type5.dest_region);
+					EXCEPTION
+						WHEN OTHERS THEN
+							sp_rates_error_login
+							(
+								pi_row_num			=> type5.row_num,
+								pi_error_message	=> 'Destination Region('||type5.dest_region||') does not exist in Database.',
+								pi_type_message		=> gv_bussiness_msg
+							);
+							sp_error_logging
+							(
+								pi_log_message         => 'Batch id:'||gv_batch_id||' Row num:'||type5.row_num||' Destination Region('||type5.dest_region||') does not exist in Database.'
+							);
+					END;
+				END IF;
+				--Destination Country Checking
+				IF type5.dest_ctry_unlocode IS NOT NULL THEN
+					BEGIN
+						lr_rec_type.dest_ctry_unlocode_id:=  gv_country_codes(type5.dest_ctry_unlocode);
+					EXCEPTION
+						WHEN OTHERS THEN
+							sp_rates_error_login
+							(
+								pi_row_num			=> type5.row_num,
+								pi_error_message	=> 'Destination Country('||type5.dest_ctry_unlocode||') does not exist in Database.',
+								pi_type_message		=> gv_bussiness_msg
+							);
+							sp_error_logging
+							(
+								pi_log_message         => 'Batch id:'||gv_batch_id||' Row num:'||type5.row_num||' Destination Country('||type5.dest_ctry_unlocode||') does not exist in Database.'
+							);
+					END;
+				END IF;
+
+				IF lv_nt_table_val(cost_type) IN ('OF','DTHC','OC') THEN
+					--Destination port location checking
+					BEGIN
+						lr_rec_type.dest_port_unlocde_id:= gv_location_codes(type5.dest_port_unlocde);
+					EXCEPTION
+						WHEN OTHERS THEN
+							sp_rates_error_login
+							(
+								pi_row_num			=> type5.row_num,
+								pi_error_message	=> 'Destination Port('||type5.dest_port_unlocde||') does not exist in Database.',
+								pi_type_message		=> gv_bussiness_msg
+							);
+							sp_error_logging
+							(
+								pi_log_message         => 'Batch id:'||gv_batch_id||' Row num:'||type5.row_num||' Destination Port('||type5.dest_port_unlocde||') does not exist in Database.'
+							);
+					END;
+				END IF;
+
+				--Final Destination Country/Final Delivery Country
+				IF type5.final_delivery_ctry IS NOT NULL THEN
+					BEGIN
+						lr_rec_type.final_delivery_ctry_id:=  gv_country_codes(type5.final_delivery_ctry);
+					EXCEPTION
+						WHEN OTHERS THEN
+							sp_rates_error_login
+							(
+								pi_row_num			=> type5.row_num,
+								pi_error_message	=> 'Final Delivery Country('||type5.final_delivery_ctry||') does not exist in Database.',
+								pi_type_message		=> gv_bussiness_msg
+							);
+							sp_error_logging
+							(
+								pi_log_message         => 'Batch id:'||gv_batch_id||' Row num:'||type5.row_num||' Final Delivery Country('||type5.final_delivery_ctry||') does not exist in Database.'
+							);
+					END;
+				END IF;
+
+				--Final Destination Port/Final Destionation UNLOCODE
+				IF lv_nt_table_val(cost_type) = 'OC' THEN
+					IF type5.final_dest_unlocode IS NULL AND type5.oc_data_flag='Y' THEN
+						sp_rates_error_login
+						(
+							pi_row_num			=> type5.row_num,
+							pi_error_message	=> 'Final Destionation UNLOCODE should not be empty for OnCarriage',
+							pi_type_message		=> gv_bussiness_msg
+						);
+						sp_error_logging
+						(
+							pi_log_message         => 'Batch id:'||gv_batch_id||' Row num:'||type5.row_num||' Final Destionation UNLOCODE should not be empty for OnCarriage'
+						);
+					END IF;
+				END IF;
+
+				IF type5.final_dest_unlocode IS NOT NULL THEN
+					BEGIN
+						lr_rec_type.final_dest_unlocode_id:=  gv_location_codes(type5.final_dest_unlocode);
+					EXCEPTION
+						WHEN OTHERS THEN
+							sp_rates_error_login
+							(
+								pi_row_num			=> type5.row_num,
+								pi_error_message	=> 'Final Destionation UNLOCODE('||type5.final_dest_unlocode||') does not exist in Database.',
+								pi_type_message		=> gv_bussiness_msg
+							);
+							sp_error_logging
+							(
+								pi_log_message         => 'Batch id:'||gv_batch_id||' Row num:'||type5.row_num||' Final Destionation UNLOCODE('||type5.final_dest_unlocode||') does not exist in Database.'
+							);
+					END;
+				END IF;
+
+				IF lv_nt_table_val(cost_type) = 'OF' THEN
+					--Ocean Freight Currency
+					IF type5.of_ocean_currency IS NULL AND type5.of_data_flag='Y' THEN
+						sp_rates_error_login
+						(
+							pi_row_num			=> type5.row_num,
+							pi_error_message	=> 'Ocean Freight Currency should not be empty for Ocean Frieght',
+							pi_type_message		=> gv_bussiness_msg
+						);
+						sp_error_logging
+						(
+							pi_log_message         => 'Batch id:'||gv_batch_id||' Row num:'||type5.row_num||' Ocean Freight Currency should not be empty for Ocean Frieght'
+						);
+					END IF;
+				END IF;
+
+				IF type5.of_ocean_currency IS NOT NULL THEN
+					BEGIN
+						lr_rec_type.of_ocean_currency_id:=  gv_currency(type5.of_ocean_currency);
+					EXCEPTION
+						WHEN OTHERS THEN
+							sp_rates_error_login
+							(
+								pi_row_num			=> type5.row_num,
+								pi_error_message	=> 'Ocean Freight Currency('||type5.of_ocean_currency||') does not exist in Database.',
+								pi_type_message		=> gv_bussiness_msg
+							);
+							sp_error_logging
+							(
+								pi_log_message         => 'Batch id:'||gv_batch_id||' Row num:'||type5.row_num||' Ocean Freight Currency('||type5.of_ocean_currency||') does not exist in Database.'
+							);
+					END;
+				END IF;
+
+				--Destination Currency for DTHC and OC
+				IF lv_nt_table_val(cost_type) IN ('OC','DTHC') THEN
+					IF type5.dest_currency IS NULL AND (type5.dthc_data_flag='Y' OR type5.oc_data_flag='Y') THEN
+						sp_rates_error_login
+						(
+							pi_row_num			=> type5.row_num,
+							pi_error_message	=> 'Destination Currency should not be empty for Oncarriage /DTHC',
+							pi_type_message		=> gv_bussiness_msg
+						);
+						sp_error_logging
+						(
+							pi_log_message         => 'Batch id:'||gv_batch_id||' Row num:'||type5.row_num||' Destination Currency should not be empty for Oncarriage /DTHC'
+						);
+					END IF;
+				END IF;
+
+				IF type5.dest_currency IS NOT NULL THEN
+					BEGIN
+						lr_rec_type.dest_currency_id:=  gv_currency(type5.dest_currency);
+					EXCEPTION
+						WHEN OTHERS THEN
+							sp_rates_error_login
+							(
+								pi_row_num			=> type5.row_num,
+								pi_error_message	=> 'Destination Currency ('||type5.dest_currency||') does not exist in Database.',
+								pi_type_message		=> gv_bussiness_msg
+							);
+							sp_error_logging
+							(
+								pi_log_message         => 'Batch id:'||gv_batch_id||' Row num:'||type5.row_num||' Destination Currency ('||type5.dest_currency||') does not exist in Database.'
+							);
+					END;
+				END IF;
+				--Container unit types
+				IF lv_nt_table_val(cost_type) = 'OF' THEN
+					IF type5.of_data_flag='Y' AND ( type5.of_20gp IS NULL OR type5.of_40gp IS NULL OR type5.of_40hc IS NULL OR type5.of_45hc IS NULL OR type5.of_40href IS NULL	) THEN
+						sp_rates_error_login
+						(
+							pi_row_num			=> type5.row_num,
+							pi_error_message	=> 'Container Unit types should not be empty for Ocean Freight',
+							pi_type_message		=> gv_bussiness_msg
+						);
+						sp_error_logging
+						(
+							pi_log_message         => 'Batch id:'||gv_batch_id||' Row num:'||type5.row_num||' Container Unit types should not be empty for Ocean Freight'
+						);
+					END IF;
+				END IF;
+
+				IF lv_nt_table_val(cost_type) = 'DTHC' THEN
+					IF type5.dthc_data_flag='Y' AND ( type5.dthc_20gp IS NULL OR type5.dthc_40gp IS NULL OR type5.dthc_40hc IS NULL OR type5.dthc_45hc IS NULL OR type5.dthc_40href	IS NULL ) THEN
+						sp_rates_error_login
+						(
+							pi_row_num			=> type5.row_num,
+							pi_error_message	=> 'Container Unit types should not be empty for DTHC',
+							pi_type_message		=> gv_bussiness_msg
+						);
+						sp_error_logging
+						(
+							pi_log_message         => 'Batch id:'||gv_batch_id||' Row num:'||type5.row_num||' Container Unit types should not be empty for DTHC'
+						);
+					END IF;
+				END IF;
+
+				IF lv_nt_table_val(cost_type) = 'OC' THEN
+					IF type5.oc_data_flag='Y' AND ( type5.oc_20gp IS NULL OR type5.oc_40gp IS NULL OR type5.oc_40hc IS NULL OR type5.oc_45hc IS NULL OR type5.oc_40href IS NULL	) THEN
+						sp_rates_error_login
+						(
+							pi_row_num			=> type5.row_num,
+							pi_error_message	=> 'Container Unit types should not be empty for Oncarriage',
+							pi_type_message		=> gv_bussiness_msg
+						);
+						sp_error_logging
+						(
+							pi_log_message         => 'Batch id:'||gv_batch_id||' Row num:'||type5.row_num||' Container Unit types should not be empty for Oncarriage'
+						);
+					END IF;
+				END IF;
+
+				IF type5.oc_data_flag='N' AND type5.dthc_data_flag='N' AND  type5.of_data_flag='N' THEN
+					sp_rates_error_login
+					(
+						pi_row_num			=> type5.row_num,
+						pi_error_message	=> 'Please provide atleast one cost type rates',
+						pi_type_message		=> gv_bussiness_msg
+					);
+					sp_error_logging
+					(
+						pi_log_message         => 'Batch id:'||gv_batch_id||' Row num:'||type5.row_num||' Please provide atleast one cost type rates'
+					);
+				END IF;
+
+				--Unit rates validation
+				IF lv_nt_table_val(cost_type) = 'OF' THEN
+					--Ocean Freight
+					IF type5.of_20gp IS NOT NULL THEN
+						sp_cost_type_length_check
+						(
+							pi_row_num							=> type5.row_num,
+							pi_type								=> 'FLAT', --MIN, FLAT
+							pi_cost_type_unit_rate				=> type5.of_20gp,        --10021.236
+							pi_total_digits						=> lv_flat_digits,  --9
+							pi_precision_position				=> lv_flat_precision_digits,  --6
+							pi_without_precision_digits			=> lv_flat_without_precision,  --5
+							pi_cost_type_desc					=> 'Ocean Freight (20GP) '
+						);
+					END IF;
+					IF type5.of_40gp IS NOT NULL THEN
+						sp_cost_type_length_check
+						(
+							pi_row_num							=> type5.row_num,
+							pi_type								=> 'FLAT', --MIN, FLAT
+							pi_cost_type_unit_rate				=> type5.of_40gp,        --10021.236
+							pi_total_digits						=> lv_flat_digits,  --9
+							pi_precision_position				=> lv_flat_precision_digits,  --6
+							pi_without_precision_digits			=> lv_flat_without_precision,  --5
+							pi_cost_type_desc					=> 'Ocean Freight (40GP) '
+						);
+					END IF;
+					IF type5.of_40hc IS NOT NULL THEN
+						sp_cost_type_length_check
+						(
+							pi_row_num							=> type5.row_num,
+							pi_type								=> 'FLAT', --MIN, FLAT
+							pi_cost_type_unit_rate				=> type5.of_40hc,        --10021.236
+							pi_total_digits						=> lv_flat_digits,  --9
+							pi_precision_position				=> lv_flat_precision_digits,  --6
+							pi_without_precision_digits			=> lv_flat_without_precision,  --5
+							pi_cost_type_desc					=> 'Ocean Freight (40HC) '
+						);
+					END IF;
+					IF type5.of_45hc IS NOT NULL THEN
+						sp_cost_type_length_check
+						(
+							pi_row_num							=> type5.row_num,
+							pi_type								=> 'FLAT', --MIN, FLAT
+							pi_cost_type_unit_rate				=> type5.of_45hc,        --10021.236
+							pi_total_digits						=> lv_flat_digits,  --9
+							pi_precision_position				=> lv_flat_precision_digits,  --6
+							pi_without_precision_digits			=> lv_flat_without_precision,  --5
+							pi_cost_type_desc					=> 'Ocean Freight (45HC) '
+						);
+					END IF;
+					IF type5.of_40href IS NOT NULL THEN
+						sp_cost_type_length_check
+						(
+							pi_row_num							=> type5.row_num,
+							pi_type								=> 'FLAT', --MIN, FLAT
+							pi_cost_type_unit_rate				=> type5.of_40href,        --10021.236
+							pi_total_digits						=> lv_flat_digits,  --9
+							pi_precision_position				=> lv_flat_precision_digits,  --6
+							pi_without_precision_digits			=> lv_flat_without_precision,  --5
+							pi_cost_type_desc					=> 'Ocean Freight (40HREF) '
+						);
+					END IF;
+				END IF;
+
+				IF lv_nt_table_val(cost_type) = 'DTHC' THEN
+					--DTHC
+					IF type5.dthc_20gp IS NOT NULL THEN
+						sp_cost_type_length_check
+						(
+							pi_row_num							=> type5.row_num,
+							pi_type								=> 'FLAT', --MIN, FLAT
+							pi_cost_type_unit_rate				=> type5.dthc_20gp,        --10021.236
+							pi_total_digits						=> lv_flat_digits,  --9
+							pi_precision_position				=> lv_flat_precision_digits,  --6
+							pi_without_precision_digits			=> lv_flat_without_precision,  --5
+							pi_cost_type_desc					=> 'DTHC (20GP) '
+						);
+					END IF;
+					IF type5.dthc_40gp IS NOT NULL THEN
+						sp_cost_type_length_check
+						(
+							pi_row_num							=> type5.row_num,
+							pi_type								=> 'FLAT', --MIN, FLAT
+							pi_cost_type_unit_rate				=> type5.dthc_40gp,        --10021.236
+							pi_total_digits						=> lv_flat_digits,  --9
+							pi_precision_position				=> lv_flat_precision_digits,  --6
+							pi_without_precision_digits			=> lv_flat_without_precision,  --5
+							pi_cost_type_desc					=> 'DTHC (40GP) '
+						);
+					END IF;
+					IF type5.dthc_40hc IS NOT NULL THEN
+						sp_cost_type_length_check
+						(
+							pi_row_num							=> type5.row_num,
+							pi_type								=> 'FLAT', --MIN, FLAT
+							pi_cost_type_unit_rate				=> type5.dthc_40hc,        --10021.236
+							pi_total_digits						=> lv_flat_digits,  --9
+							pi_precision_position				=> lv_flat_precision_digits,  --6
+							pi_without_precision_digits			=> lv_flat_without_precision,  --5
+							pi_cost_type_desc					=> 'DTHC (40HC) '
+						);
+					END IF;
+					IF type5.dthc_45hc IS NOT NULL THEN
+						sp_cost_type_length_check
+						(
+							pi_row_num							=> type5.row_num,
+							pi_type								=> 'FLAT', --MIN, FLAT
+							pi_cost_type_unit_rate				=> type5.dthc_45hc,        --10021.236
+							pi_total_digits						=> lv_flat_digits,  --9
+							pi_precision_position				=> lv_flat_precision_digits,  --6
+							pi_without_precision_digits			=> lv_flat_without_precision,  --5
+							pi_cost_type_desc					=> 'DTHC (45HC) '
+						);
+					END IF;
+					IF type5.dthc_40href IS NOT NULL THEN
+						sp_cost_type_length_check
+						(
+							pi_row_num							=> type5.row_num,
+							pi_type								=> 'FLAT', --MIN, FLAT
+							pi_cost_type_unit_rate				=> type5.dthc_40href,        --10021.236
+							pi_total_digits						=> lv_flat_digits,  --9
+							pi_precision_position				=> lv_flat_precision_digits,  --6
+							pi_without_precision_digits			=> lv_flat_without_precision,  --5
+							pi_cost_type_desc					=> 'DTHC (40HREF) '
+						);
+					END IF;
+				END IF;
+
+				IF lv_nt_table_val(cost_type) = 'OC' THEN
+					--On carriage
+					IF type5.oc_20gp IS NOT NULL THEN
+						sp_cost_type_length_check
+						(
+							pi_row_num							=> type5.row_num,
+							pi_type								=> 'FLAT', --MIN, FLAT
+							pi_cost_type_unit_rate				=> type5.oc_20gp,        --10021.236
+							pi_total_digits						=> lv_flat_digits,  --9
+							pi_precision_position				=> lv_flat_precision_digits,  --6
+							pi_without_precision_digits			=> lv_flat_without_precision,  --5
+							pi_cost_type_desc					=> 'On-carriage (20GP) '
+						);
+					END IF;
+					IF type5.oc_40gp IS NOT NULL THEN
+						sp_cost_type_length_check
+						(
+							pi_row_num							=> type5.row_num,
+							pi_type								=> 'FLAT', --MIN, FLAT
+							pi_cost_type_unit_rate				=> type5.oc_40gp,        --10021.236
+							pi_total_digits						=> lv_flat_digits,  --9
+							pi_precision_position				=> lv_flat_precision_digits,  --6
+							pi_without_precision_digits			=> lv_flat_without_precision,  --5
+							pi_cost_type_desc					=> 'On-carriage (40GP) '
+						);
+					END IF;
+					IF type5.oc_40hc IS NOT NULL THEN
+						sp_cost_type_length_check
+						(
+							pi_row_num							=> type5.row_num,
+							pi_type								=> 'FLAT', --MIN, FLAT
+							pi_cost_type_unit_rate				=> type5.oc_40hc,        --10021.236
+							pi_total_digits						=> lv_flat_digits,  --9
+							pi_precision_position				=> lv_flat_precision_digits,  --6
+							pi_without_precision_digits			=> lv_flat_without_precision,  --5
+							pi_cost_type_desc					=> 'On-carriage (40HC) '
+						);
+					END IF;
+					IF type5.oc_45hc IS NOT NULL THEN
+						sp_cost_type_length_check
+						(
+							pi_row_num							=> type5.row_num,
+							pi_type								=> 'FLAT', --MIN, FLAT
+							pi_cost_type_unit_rate				=> type5.oc_45hc,        --10021.236
+							pi_total_digits						=> lv_flat_digits,  --9
+							pi_precision_position				=> lv_flat_precision_digits,  --6
+							pi_without_precision_digits			=> lv_flat_without_precision,  --5
+							pi_cost_type_desc					=> 'On-carriage (45HC) '
+						);
+					END IF;
+					IF type5.oc_40href IS NOT NULL THEN
+						sp_cost_type_length_check
+						(
+							pi_row_num							=> type5.row_num,
+							pi_type								=> 'FLAT', --MIN, FLAT
+							pi_cost_type_unit_rate				=> type5.oc_40href,        --10021.236
+							pi_total_digits						=> lv_flat_digits,  --9
+							pi_precision_position				=> lv_flat_precision_digits,  --6
+							pi_without_precision_digits			=> lv_flat_without_precision,  --5
+							pi_cost_type_desc					=> 'On-carriage (40HREF) '
+						);
+					END IF;
+				END IF;
+
+				UPDATE t_inb_rates_type5_upload_temp
+				SET carrier_id				= CASE WHEN carrier_id IS NULL THEN lr_rec_type.carrier_id ELSE carrier_id END,
+					origin_region_id		= CASE WHEN origin_region_id IS NULL THEN lr_rec_type.origin_region_id ELSE origin_region_id END,
+					origin_ctry_unlocode_id	= CASE WHEN origin_ctry_unlocode_id IS NULL THEN lr_rec_type.origin_ctry_unlocode_id ELSE origin_ctry_unlocode_id END,
+					origin_port_unlocde_id	= CASE WHEN origin_port_unlocde_id IS NULL THEN lr_rec_type.origin_port_unlocde_id ELSE origin_port_unlocde_id END,
+					dest_region_id			= CASE WHEN dest_region_id IS NULL THEN lr_rec_type.dest_region_id ELSE dest_region_id END,
+					dest_ctry_unlocode_id	= CASE WHEN dest_ctry_unlocode_id IS NULL THEN lr_rec_type.dest_ctry_unlocode_id ELSE dest_ctry_unlocode_id END,
+					--main_carrier_port_in_use_id =,
+					dest_port_unlocde_id	= CASE WHEN dest_port_unlocde_id IS NULL THEN lr_rec_type.dest_port_unlocde_id ELSE dest_port_unlocde_id END,
+					final_delivery_ctry_id	= CASE WHEN final_delivery_ctry_id IS NULL THEN lr_rec_type.final_delivery_ctry_id ELSE final_delivery_ctry_id END,
+					final_dest_unlocode_id	= CASE WHEN final_dest_unlocode_id IS NULL THEN lr_rec_type.final_dest_unlocode_id ELSE final_dest_unlocode_id END,
+					of_ocean_currency_id	= CASE WHEN of_ocean_currency_id IS NULL THEN lr_rec_type.of_ocean_currency_id ELSE of_ocean_currency_id END,
+					dest_currency_id		= CASE WHEN dest_currency_id IS NULL THEN lr_rec_type.dest_currency_id ELSE dest_currency_id END
+				WHERE  row_num = type5.row_num;
+				COMMIT;
+				--Duplicate Check
+				--For All On carriage records 20
+				IF lv_nt_table_val(cost_type) = 'OC' THEN
+					sp_duplicate_rates_in_sheet('OC');
+				END IF;
+				--DTHC 15
+				IF lv_nt_table_val(cost_type) = 'DTHC' THEN
+					sp_duplicate_rates_in_sheet('DTHC');
+				END IF;
+				--Ocean Frieght 13
+				IF lv_nt_table_val(cost_type) = 'OF' THEN
+					sp_duplicate_rates_in_sheet('OF');
+				END IF;
+			EXCEPTION
+				WHEN OTHERS THEN
+					lv_error:=SUBSTR(SQLERRM,1,200);
+					sp_rates_error_login
+					(
+						pi_row_num			=> type5.row_num,
+						pi_error_message	=> lv_error,
+						pi_type_message		=> gv_database_msg
+					);
+					sp_error_logging
+					(
+						pi_log_message         => 'Batch id:'||gv_batch_id||' Row num:'||type5.row_num||' '||lv_error
+					);
+			END;
+		END LOOP;
+	END LOOP;
+
+	--Rates
+
+	IF gv_error_status='N' THEN
+		FOR cost_type IN lv_nt_table_val.FIRST..lv_nt_table_val.COUNT
+		LOOP
+			FOR type5 IN
+			(
+				SELECT * FROM t_inb_rates_type5_upload_temp
+				WHERE (CASE WHEN lv_nt_table_val(cost_type) ='OC' THEN  oc_data_flag
+							WHEN lv_nt_table_val(cost_type) ='OF' THEN  of_data_flag
+							WHEN lv_nt_table_val(cost_type) ='DTHC' THEN dthc_data_flag  END) ='Y'
+			)
+			LOOP
+				lv_count:=NULL;
+
+				IF type5.operation IN ('U','D') THEN
+
+
+					IF lv_nt_table_val(cost_type) = 'OF' THEN
+
+						IF type5.rates_id_of IS NOT NULL THEN
+
+							--During insertion or updation or deletion, if we have any exception , we need to check rate ids are correct or not only, don't insert or update or delete records
+							IF gv_error_status = 'Y' THEN
+								SELECT COUNT(1) INTO lv_count FROM t_inb_rates s
+								WHERE s.active_status='Y' AND s.rates_id = type5.rates_id_of;
+							ELSE
+								UPDATE t_inb_rates s SET active_status='N',last_modified_by=type5.modified_by WHERE s.active_status='Y' AND s.rates_id = type5.rates_id_of;
+							END IF;
+
+							IF SQL%ROWCOUNT = 0 OR lv_count = 0 THEN
+								ROLLBACK;
+								sp_rates_error_login
+								(
+									pi_row_num			=> type5.row_num,
+									pi_error_message	=> 'Delete/Update Operation should have valid rate id for Ocean Frieght',
+									pi_type_message		=> gv_bussiness_msg
+								);
+								COMMIT;
+								sp_error_logging
+								(
+									pi_log_message         => 'Batch id:'||gv_batch_id||' Row num:'||type5.row_num||' Delete/Update Operation should have valid rate id for Ocean Frieght'
+								);
+							END IF;
+						END IF;
+					END IF;
+					lv_count:=NULL;
+
+					IF lv_nt_table_val(cost_type) = 'DTHC' THEN
+
+						IF type5.rates_id_dthc IS NOT NULL THEN
+
+							IF gv_error_status = 'Y' THEN
+								SELECT COUNT(1) INTO lv_count
+								FROM t_inb_rates s
+								WHERE s.active_status='Y' AND s.rates_id = type5.rates_id_dthc;
+							ELSE
+								UPDATE t_inb_rates s SET active_status='N',last_modified_by=type5.modified_by WHERE s.active_status='Y' AND s.rates_id = type5.rates_id_dthc;
+							END IF;
+
+							IF SQL%ROWCOUNT = 0 OR lv_count= 0 THEN
+								ROLLBACK;
+								sp_rates_error_login
+								(
+									pi_row_num			=> type5.row_num,
+									pi_error_message	=> 'Delete/Update Operation should have valid rate id for DTHC',
+									pi_type_message		=> gv_bussiness_msg
+								);
+								COMMIT;
+								sp_error_logging
+								(
+									pi_log_message         => 'Batch id:'||gv_batch_id||' Row num:'||type5.row_num||' Delete/Update Operation should have valid rate id for DTHC'
+								);
+							END IF;
+						END IF;
+					END IF;
+
+					lv_count:=NULL;
+
+					IF lv_nt_table_val(cost_type) = 'OC' THEN
+						IF 	type5.rates_id_oc IS NOT NULL THEN
+							IF gv_error_status ='Y' THEN
+								SELECT COUNT(1) INTO lv_count
+								FROM  t_inb_rates s
+								WHERE s.active_status='Y' AND s.rates_id = type5.rates_id_oc;
+							ELSE
+								UPDATE t_inb_rates s SET active_status='N',last_modified_by=type5.modified_by WHERE s.active_status='Y' AND s.rates_id = type5.rates_id_oc;
+							END IF;
+							IF SQL%ROWCOUNT = 0 OR lv_count = 0 THEN
+								ROLLBACK;
+								sp_rates_error_login
+								(
+									pi_row_num			=> type5.row_num,
+									pi_error_message	=> 'Delete/Update Operation should have valid rate id for On-carrige',
+									pi_type_message		=> gv_bussiness_msg
+								);
+								COMMIT;
+								sp_error_logging
+								(
+									pi_log_message         => 'Batch id:'||gv_batch_id||' Row num:'||type5.row_num||' Delete/Update Operation should have valid rate id for On-carrige'
+								);
+							END IF;
+						END IF;
+					END IF;
+				END IF;
+
+				IF type5.operation IN ('I','U') THEN
+					--Ocean Freight Rate record exists or not
+					IF lv_nt_table_val(cost_type) = 'OF' THEN
+						IF type5.of_data_flag ='Y' THEN
+							BEGIN
+								lv_sqlquery:='SELECT COUNT(1) FROM t_inb_rates s
+											  WHERE  s.cost_type_id = 13
+													 AND s.active_status =''Y''
+													 AND s.carrier_id =:1
+													 AND s.origin_country_id =:2
+													 AND s.port_loading_id = :3
+													 AND s.discharge_port_id =:4
+													 AND (
+														   (s.start_date  BETWEEN :5 and :6)
+															OR
+															( s.end_date  BETWEEN :7 and :8)
+															OR
+															( s.start_date  BETWEEN :9 and :10)
+															OR
+															( s.end_date  BETWEEN :11 and :12)
+														) AND rates_id<>NVL(:13,-1)';
+								EXECUTE IMMEDIATE lv_sqlquery INTO lv_count
+								USING type5.carrier_id,
+									  type5.origin_ctry_unlocode_id,
+									  type5.origin_port_unlocde_id,
+									  type5.dest_port_unlocde_id,
+									  type5.start_date,
+									  type5.end_date,
+									  type5.start_date,
+									  type5.end_date,
+									  type5.start_date,
+									  type5.end_date,
+									  type5.start_date,
+									  type5.end_date,
+									  type5.rates_id_of;
+
+								IF lv_count > 0 THEN
+									ROLLBACK;
+									sp_rates_error_login
+									(
+										pi_row_num			=> type5.row_num,
+										pi_error_message	=> 'Rates Record found with the same rate criteria for Ocean Freight',
+										pi_type_message		=> gv_data_msg
+									);
+									sp_error_logging
+									(
+										pi_log_message         => 'Batch id:'||gv_batch_id||' Row num:'||type5.row_num||' Rates Record found with the same rate criteria for Ocean Freight'
+									);
+									COMMIT;
+								END IF;
+
+								IF gv_error_status ='N' THEN
+									--Rate insertion
+									lv_sqlquery:='INSERT INTO t_inb_rates
+									(rates_id,shiptype_id,cost_type_id,carrier_id,origin_region_id,origin_country_id,port_loading_name,
+									 dest_region_id,discharge_country_id,discharge_port_name,final_dest_country_id,final_dest_name,
+									 port_loading_id,discharge_port_id,final_dest_id,yard_door,oncarriage_trans_mode,cost_unit,
+									 start_date,end_date,creation_date,modification_date,last_modified_by,active_status,created_by,
+									 dest_mode_of_transport,main_carrier_port_in_use,ship_mode_id,
+									 of_lt_fast,of_lt_slow,of_lt_oc_p2d_truck,of_lt_oc_p2d_rail
+									 )
+									 VALUES(:1,:2,:3,:4,:5,:6,:7,:8,:9,:10,:11,:12,:13,:14,:15,:16,:17,:18,:19,:20,:21,:22,:23,:24,:25,:26,:27,1,:29,:30,:31,:32) RETURNING rates_id INTO :28';
+
+									EXECUTE IMMEDIATE lv_sqlquery
+									USING inb_rates_seq.NEXTVAL,
+										  6,
+										  13,
+										  type5.carrier_id,
+										  type5.origin_region_id,
+										  type5.origin_ctry_unlocode_id,
+										  type5.orign_port_name,
+										  type5.dest_region_id,
+										  type5.dest_ctry_unlocode_id,
+										  type5.dest_port_name,
+										  type5.final_delivery_ctry_id,
+										  type5.final_dest_city,
+										  type5.origin_port_unlocde_id,
+										  type5.dest_port_unlocde_id,
+										  type5.final_dest_unlocode_id,
+										  type5.yard_door,
+										  type5.on_carriage_mode,
+										  'PerContainer', --Cost unit; added perContainer for Defect # 1379
+										  type5.start_date,
+										  type5.end_date,
+										  SYSDATE,
+										  SYSDATE,
+										  type5.modified_by, --Modified by,
+										  'Y',
+										  type5.modified_by, --Created by
+										  '', --Dest Mode Transport
+										  type5.main_carrier_port_in_use,
+										  type5.of_lt_fast,
+										  type5.of_lt_slow,
+										  type5.of_lt_oc_p2d_truck,
+										  type5.of_lt_oc_p2d_rail
+										  RETURNING  INTO lv_rates_seq;
+
+									lv_sqlquery:='INSERT INTO t_inb_rates_details
+												  (rates_det_id, rates_id, unit_type, currency_id, container_type, unit_rate,
+												   creation_date, modification_date, last_modified_by, active_status
+												  )
+												  SELECT :1,:2,''perContainer'',of_ocean_currency_id,''20GP'',of_20gp,SYSDATE,SYSDATE,modified_by,''Y''
+												  FROM   t_inb_rates_type5_upload_temp
+												  WHERE  row_num = :3 AND of_data_flag =''Y''
+												  UNION ALL
+												  SELECT :4,:5,''perContainer'',of_ocean_currency_id,''40GP'',of_40gp,SYSDATE,SYSDATE,modified_by,''Y''
+												  FROM   t_inb_rates_type5_upload_temp
+												  WHERE  row_num = :6 AND of_data_flag =''Y''
+												  UNION ALL
+												  SELECT :7,:8,''perContainer'',of_ocean_currency_id,''40HC'',of_40hc,SYSDATE,SYSDATE,modified_by,''Y''
+												  FROM   t_inb_rates_type5_upload_temp
+												  WHERE  row_num = :9 AND of_data_flag =''Y''
+												  UNION ALL
+												  SELECT :10,:11,''perContainer'',of_ocean_currency_id,''45HC'',of_45hc,SYSDATE,SYSDATE,modified_by,''Y''
+												  FROM   t_inb_rates_type5_upload_temp
+												  WHERE  row_num = :12 AND of_data_flag =''Y''
+												  UNION ALL
+												  SELECT :13,:14,''perContainer'',of_ocean_currency_id,''40HREF'',of_40href,SYSDATE,SYSDATE,modified_by,''Y''
+												  FROM   t_inb_rates_type5_upload_temp
+												  WHERE  row_num = :15 AND of_data_flag =''Y''
+												  ';
+									EXECUTE IMMEDIATE 	lv_sqlquery USING inb_rates_det_seq.nextval,lv_rates_seq,type5.row_num,
+																		  inb_rates_det_seq.nextval,lv_rates_seq,type5.row_num,
+																		  inb_rates_det_seq.nextval,lv_rates_seq,type5.row_num,
+																		  inb_rates_det_seq.nextval,lv_rates_seq,type5.row_num,
+																		  inb_rates_det_seq.nextval,lv_rates_seq,type5.row_num;
+
+
+								END IF;
+							EXCEPTION
+								WHEN OTHERS THEN
+									ROLLBACK;
+									sp_rates_error_login
+									(
+										pi_row_num			=> type5.row_num,
+										pi_error_message	=> 'Problem During Rates Upload Process for Ocean Freight',
+										pi_type_message		=> gv_database_msg
+									);
+									sp_error_logging
+									(
+										pi_log_message         => 'Batch id:'||gv_batch_id||' Row num:'||type5.row_num||' Problem During Rates Upload Process for Ocean Freight '||SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300)
+									);
+									COMMIT;
+							END;
+						END IF;
+
+						lv_count:=NULL;
+						--DTHC Rate record exists or not
+						-- sp_error_logging
+						-- (
+							-- pi_log_message         => 'Batch id:'||gv_batch_id||' Row num:'||type5.row_num||' Rates Record found with the same rate criteria for DTHC '||lv_count||'--'||type5.rates_id_dthc||'--'||type5.dthc_data_flag
+						-- );
+					END IF;
+
+					IF lv_nt_table_val(cost_type) = 'DTHC' THEN
+						IF type5.dthc_data_flag ='Y' THEN
+							BEGIN
+
+								lv_sqlquery:='SELECT COUNT(1) FROM t_inb_rates s
+											  WHERE  s.cost_type_id = 15
+													 AND s.active_status =''Y''
+													 AND s.carrier_id =:1
+													-- AND s.origin_country_id =:2
+													-- AND s.port_of_loading = :3
+													 AND s.discharge_port_id =:4
+													 AND (
+														   (s.start_date  BETWEEN :5 and :6)
+															OR
+															( s.end_date  BETWEEN :7 and :8)
+															OR
+															( s.start_date  BETWEEN :9 and :10)
+															OR
+															( s.end_date  BETWEEN :11 and :12)
+														) AND rates_id<>NVL(:13,-1)';
+								EXECUTE IMMEDIATE lv_sqlquery INTO lv_count
+								USING type5.carrier_id,
+									 -- type5.origin_ctry_unlocode_id,
+									 -- type5.origin_port_unlocde_id,
+									  type5.dest_port_unlocde_id,
+									  type5.start_date,
+									  type5.end_date,
+									  type5.start_date,
+									  type5.end_date,
+									  type5.start_date,
+									  type5.end_date,
+									  type5.start_date,
+									  type5.end_date,
+									  type5.rates_id_dthc;
+
+									-- sp_error_logging
+									-- (
+										-- pi_log_message         => 'Batch id:'||gv_batch_id||' Row num:'||type5.row_num||' Rates Record found with the same rate criteria for DTHC '||lv_count||'--'||type5.rates_id_dthc
+									-- );
+
+								IF lv_count > 0 THEN
+									ROLLBACK;
+									sp_rates_error_login
+									(
+										pi_row_num			=> type5.row_num,
+										pi_error_message	=> 'Rates Record found with the same rate criteria for DTHC',
+										pi_type_message		=> gv_data_msg
+									);
+									sp_error_logging
+									(
+										pi_log_message         => 'Batch id:'||gv_batch_id||' Row num:'||type5.row_num||' Rates Record found with the same rate criteria for DTHC'
+									);
+									COMMIT;
+								END IF;
+
+								IF gv_error_status ='N' THEN
+									--DTHC Rates insertion
+									lv_sqlquery:='INSERT INTO t_inb_rates
+									(rates_id,shiptype_id,cost_type_id,carrier_id,origin_region_id,origin_country_id,port_loading_name,
+									 dest_region_id,discharge_country_id,discharge_port_name,final_dest_country_id,final_dest_name,
+									 port_loading_id,discharge_port_id,final_dest_id,yard_door,oncarriage_trans_mode,cost_unit,
+									 start_date,end_date,creation_date,modification_date,last_modified_by,active_status,created_by,
+									 dest_mode_of_transport,main_carrier_port_in_use,ship_mode_id,
+									 of_lt_fast,of_lt_slow,of_lt_oc_p2d_truck,of_lt_oc_p2d_rail
+									 )
+									 VALUES(:1,:2,:3,:4,:5,:6,:7,:8,:9,:10,:11,:12,:13,:14,:15,:16,:17,:18,:19,:20,:21,:22,:23,:24,:25,:26,:27,1,:29,:30,:31,:32) RETURNING rates_id INTO :28';
+
+									EXECUTE IMMEDIATE lv_sqlquery
+									USING inb_rates_seq.NEXTVAL,
+										  6,
+										  15,
+										  type5.carrier_id,
+										  type5.origin_region_id,
+										  type5.origin_ctry_unlocode_id,
+										  type5.orign_port_name,
+										  type5.dest_region_id,
+										  type5.dest_ctry_unlocode_id,
+										  type5.dest_port_name,
+										  type5.final_delivery_ctry_id,
+										  type5.final_dest_city,
+										  type5.origin_port_unlocde_id,
+										  type5.dest_port_unlocde_id,
+										  type5.final_dest_unlocode_id,
+										  type5.yard_door,
+										  type5.on_carriage_mode,
+										  'PerContainer', --Cost unit; added perContainer for Defect # 1379
+										  type5.start_date,
+										  type5.end_date,
+										  SYSDATE,
+										  SYSDATE,
+										  type5.modified_by, --Modified by,
+										  'Y',
+										  type5.modified_by, --Created by
+										  '', --Dest Mode Transport
+										  type5.main_carrier_port_in_use,
+										  type5.of_lt_fast,
+										  type5.of_lt_slow,
+										  type5.of_lt_oc_p2d_truck,
+										  type5.of_lt_oc_p2d_rail
+										  RETURNING  INTO lv_rates_seq;
+
+									lv_sqlquery:='INSERT INTO t_inb_rates_details
+												  (rates_det_id, rates_id, unit_type, currency_id, container_type, unit_rate,
+												   creation_date, modification_date, last_modified_by, active_status
+												  )
+												  SELECT :1,:2,''perContainer'',dest_currency_id,''20GP'',dthc_20gp,SYSDATE,SYSDATE,modified_by,''Y''
+												  FROM   t_inb_rates_type5_upload_temp
+												  WHERE  row_num = :3 AND dthc_data_flag =''Y''
+												  UNION ALL
+												  SELECT :4,:5,''perContainer'',dest_currency_id,''40GP'',dthc_40gp,SYSDATE,SYSDATE,modified_by,''Y''
+												  FROM   t_inb_rates_type5_upload_temp
+												  WHERE  row_num = :6 AND dthc_data_flag =''Y''
+												  UNION ALL
+												  SELECT :7,:8,''perContainer'',dest_currency_id,''40HC'',dthc_40hc,SYSDATE,SYSDATE,modified_by,''Y''
+												  FROM   t_inb_rates_type5_upload_temp
+												  WHERE  row_num = :9 AND dthc_data_flag =''Y''
+												  UNION ALL
+												  SELECT :10,:11,''perContainer'',dest_currency_id,''45HC'',dthc_45hc,SYSDATE,SYSDATE,modified_by,''Y''
+												  FROM   t_inb_rates_type5_upload_temp
+												  WHERE  row_num = :12 AND dthc_data_flag =''Y''
+												  UNION ALL
+												  SELECT :13,:14,''perContainer'',dest_currency_id,''40HREF'',dthc_40href,SYSDATE,SYSDATE,modified_by,''Y''
+												  FROM   t_inb_rates_type5_upload_temp
+												  WHERE  row_num = :15 AND dthc_data_flag =''Y''
+												  ';
+									EXECUTE IMMEDIATE 	lv_sqlquery USING inb_rates_det_seq.nextval,lv_rates_seq,type5.row_num,
+																		  inb_rates_det_seq.nextval,lv_rates_seq,type5.row_num,
+																		  inb_rates_det_seq.nextval,lv_rates_seq,type5.row_num,
+																		  inb_rates_det_seq.nextval,lv_rates_seq,type5.row_num,
+																		  inb_rates_det_seq.nextval,lv_rates_seq,type5.row_num;
+
+
+								END IF;
+							EXCEPTION
+								WHEN OTHERS THEN
+									ROLLBACK;
+									sp_rates_error_login
+									(
+										pi_row_num			=> type5.row_num,
+										pi_error_message	=> 'Problem During Rates Upload Process for DTHC',
+										pi_type_message		=> gv_database_msg
+									);
+									sp_error_logging
+									(
+										pi_log_message         => 'Batch id:'||gv_batch_id||' Row num:'||type5.row_num||' Problem During Rates Upload Process for DTHC'
+									);
+									COMMIT;
+							END;
+						END IF;
+					END IF;
+
+
+					lv_count:=NULL;
+
+					IF lv_nt_table_val(cost_type) = 'OC' THEN
+						IF type5.oc_data_flag ='Y' THEN
+							BEGIN
+								lv_sqlquery:='SELECT COUNT(1) FROM t_inb_rates s
+											  WHERE  s.cost_type_id = 20
+													 AND s.active_status =''Y''
+													 AND s.carrier_id =:1
+													 --AND s.origin_country_id =:2
+													 AND s.final_dest_id = :3
+													 AND s.discharge_port_id =:4
+													 AND (
+														   (s.start_date  BETWEEN :5 and :6)
+															OR
+															( s.end_date  BETWEEN :7 and :8)
+															OR
+															( s.start_date  BETWEEN :9 and :10)
+															OR
+															( s.end_date  BETWEEN :11 and :12)
+														) AND rates_id<>NVL(:13,-1)';
+								EXECUTE IMMEDIATE lv_sqlquery INTO lv_count
+								USING type5.carrier_id,
+									  --type5.origin_ctry_unlocode_id,
+									  type5.final_dest_unlocode_id,
+									  type5.dest_port_unlocde_id,
+									  type5.start_date,
+									  type5.end_date,
+									  type5.start_date,
+									  type5.end_date,
+									  type5.start_date,
+									  type5.end_date,
+									  type5.start_date,
+									  type5.end_date,
+									  type5.rates_id_oc;
+
+								IF lv_count > 0 THEN
+									ROLLBACK;
+									sp_rates_error_login
+									(
+										pi_row_num			=> type5.row_num,
+										pi_error_message	=> 'Rates Record found with the same rate criteria for Oncarriage',
+										pi_type_message		=> gv_data_msg
+									);
+									sp_error_logging
+									(
+										pi_log_message         => 'Batch id:'||gv_batch_id||' Row num:'||type5.row_num||' Rates Record found with the same rate criteria for Oncarriage'
+									);
+									COMMIT;
+								END IF;
+
+									-- sp_error_logging
+									-- (
+										-- pi_log_message         => 'Batch id:'||gv_batch_id||' OC:'||gv_error_status
+									-- );
+
+								IF gv_error_status ='N' THEN
+									--Ocean Freight Rates insertion
+									lv_sqlquery:='INSERT INTO t_inb_rates
+									(rates_id,shiptype_id,cost_type_id,carrier_id,origin_region_id,origin_country_id,port_loading_name,
+									 dest_region_id,discharge_country_id,discharge_port_name,final_dest_country_id,final_dest_name,
+									 port_loading_id,discharge_port_id,final_dest_id,yard_door,oncarriage_trans_mode,cost_unit,
+									 start_date,end_date,creation_date,modification_date,last_modified_by,active_status,created_by,
+									 dest_mode_of_transport,main_carrier_port_in_use,ship_mode_id,
+									 of_lt_fast,of_lt_slow,of_lt_oc_p2d_truck,of_lt_oc_p2d_rail
+									 )
+									 VALUES(:1,:2,:3,:4,:5,:6,:7,:8,:9,:10,:11,:12,:13,:14,:15,:16,:17,:18,:19,:20,:21,:22,:23,:24,:25,:26,:27,1,:29,:30,:31,:32) RETURNING rates_id INTO :28';
+
+									EXECUTE IMMEDIATE lv_sqlquery
+									USING inb_rates_seq.NEXTVAL,
+										  6,
+										  20,
+										  type5.carrier_id,
+										  type5.origin_region_id,
+										  type5.origin_ctry_unlocode_id,
+										  type5.orign_port_name,
+										  type5.dest_region_id,
+										  type5.dest_ctry_unlocode_id,
+										  type5.dest_port_name,
+										  type5.final_delivery_ctry_id,
+										  type5.final_dest_city,
+										  type5.origin_port_unlocde_id,
+										  type5.dest_port_unlocde_id,
+										  type5.final_dest_unlocode_id,
+										  type5.yard_door,
+										  type5.on_carriage_mode,
+										  'PerContainer', --Cost unit; added perContainer for Defect # 1379
+										  type5.start_date,
+										  type5.end_date,
+										  SYSDATE,
+										  SYSDATE,
+										  type5.modified_by, --Modified by,
+										  'Y',
+										  type5.modified_by, --Created by
+										  '', --Dest Mode Transport
+										  type5.main_carrier_port_in_use,
+										  type5.of_lt_fast,
+										  type5.of_lt_slow,
+										  type5.of_lt_oc_p2d_truck,
+										  type5.of_lt_oc_p2d_rail
+										  RETURNING  INTO lv_rates_seq;
+
+									lv_sqlquery:='INSERT INTO t_inb_rates_details
+												  (rates_det_id, rates_id, unit_type, currency_id, container_type, unit_rate,
+												   creation_date, modification_date, last_modified_by, active_status
+												  )
+												  SELECT :1,:2,''PerContainer'',dest_currency_id,''20GP'',oc_20gp,SYSDATE,SYSDATE,modified_by,''Y''
+												  FROM   t_inb_rates_type5_upload_temp
+												  WHERE  row_num = :3 AND oc_data_flag =''Y''
+												  UNION ALL
+												  SELECT :4,:5,''PerContainer'',dest_currency_id,''40GP'',oc_40gp,SYSDATE,SYSDATE,modified_by,''Y''
+												  FROM   t_inb_rates_type5_upload_temp
+												  WHERE  row_num = :6 AND oc_data_flag =''Y''
+												  UNION ALL
+												  SELECT :7,:8,''PerContainer'',dest_currency_id,''40HC'',oc_40hc,SYSDATE,SYSDATE,modified_by,''Y''
+												  FROM   t_inb_rates_type5_upload_temp
+												  WHERE  row_num = :9 AND oc_data_flag =''Y''
+												  UNION ALL
+												  SELECT :10,:11,''PerContainer'',dest_currency_id,''45HC'',oc_45hc,SYSDATE,SYSDATE,modified_by,''Y''
+												  FROM   t_inb_rates_type5_upload_temp
+												  WHERE  row_num = :12 AND oc_data_flag =''Y''
+												  UNION ALL
+												  SELECT :13,:14,''perContainer'',dest_currency_id,''40HREF'',oc_40href,SYSDATE,SYSDATE,modified_by,''Y''
+												  FROM   t_inb_rates_type5_upload_temp
+												  WHERE  row_num = :15 AND oc_data_flag =''Y''
+												  ';
+									EXECUTE IMMEDIATE 	lv_sqlquery USING inb_rates_det_seq.nextval,lv_rates_seq,type5.row_num,
+																		  inb_rates_det_seq.nextval,lv_rates_seq,type5.row_num,
+																		  inb_rates_det_seq.nextval,lv_rates_seq,type5.row_num,
+																		  inb_rates_det_seq.nextval,lv_rates_seq,type5.row_num,
+																		  inb_rates_det_seq.nextval,lv_rates_seq,type5.row_num;
+								END IF;
+							EXCEPTION
+							WHEN OTHERS THEN
+								ROLLBACK;
+								sp_rates_error_login
+								(
+									pi_row_num			=> type5.row_num,
+									pi_error_message	=> 'Problem During Rates Upload Process for Oncarriage',
+									pi_type_message		=> gv_database_msg
+								);
+								sp_error_logging
+								(
+									pi_log_message         => 'Batch id:'||gv_batch_id||' Row num:'||type5.row_num||' Problem During Rates Upload Process for Oncarriage'
+								);
+								COMMIT;
+							END;
+						END IF;
+					END IF;
+				END IF;
+			END LOOP;
+		END LOOP;
+	END IF;
+	COMMIT;
+
+	DELETE t_inb_rates_upld_errlog WHERE rowid NOT IN (
+	SELECT MAX(ROWID)
+	FROM t_inb_rates_upld_errlog
+	GROUP BY row_num,error_desc);
+	COMMIT;
+
+	UPDATE t_inb_rates s SET s.origin_country_id = (SELECT country_id FROM t_location_code WHERE location_id=port_loading_id) WHERE port_loading_id IS NOT NULL AND origin_country_id IS NULL;
+	UPDATE t_inb_rates s SET s.discharge_country_id = (SELECT country_id FROM t_location_code WHERE location_id=discharge_port_id) WHERE discharge_port_id IS NOT NULL AND discharge_country_id IS NULL;
+	UPDATE t_inb_rates s SET s.final_dest_country_id = (SELECT country_id FROM t_location_code WHERE location_id=final_dest_id) WHERE final_dest_id IS NOT NULL AND final_dest_country_id IS NULL;
+	COMMIT;
+
+	EXECUTE IMMEDIATE 'TRUNCATE TABLE t_inb_rates_type5_upload_temp';
+	sp_error_logging
+	(
+		pi_log_message         => 'Batch id:'||gv_batch_id||' Process Completed:'
+	);
+
+EXCEPTION
+	WHEN OTHERS THEN
+		sp_error_logging
+		(
+			pi_log_message         => 'Batch id:'||gv_batch_id||' Process Terminated: Due to '||SUBSTR(sqlerrm,1,200)
+		);
+END sp_type5_rates_upload_main;
+
+PROCEDURE sp_rates_error_login
+(
+	pi_row_num					IN NUMBER,
+	pi_error_message			IN VARCHAR2,
+	pi_type_message				IN VARCHAR2
+)
+IS
+BEGIN
+	gv_counter:=gv_counter+1;
+	INSERT INTO t_inb_rates_upld_errlog(seq_num, row_num,error_desc,valildate_check)
+	VALUES (gv_counter,pi_row_num,SUBSTR(pi_error_message,1,500),pi_type_message);
+	gv_error_status:='Y';
+	--ROLLBACK;
+EXCEPTION
+	WHEN OTHERS THEN
+		NULL;
+END sp_rates_error_login;
+
+PROCEDURE sp_duplicate_rates_in_sheet
+(
+	pi_type						IN VARCHAR2
+)
+IS
+	TYPE nt_duplicate_rows IS TABLE OF NUMBER;
+	nt_duplicate_rows_type nt_duplicate_rows;
+	lv_value					VARCHAR2(20);
+	lv_sqlquery					VARCHAR2(2000);
+	CURSOR cur_duplicate_row
+	IS
+	SELECT row_num,row_num batch_id
+	FROM t_inb_rates_type5_upload_temp WHERE 1=2;
+
+	TYPE nt_duplicate_row_cur IS TABLE OF cur_duplicate_row%ROWTYPE;
+	nt_duplicate_row_cur_type	nt_duplicate_row_cur;
+	lv_previous_batch			NUMBER;
+	lv_duplicate_string			VARCHAR(200);
+
+BEGIN
+	IF pi_type = 'OF' THEN
+		BEGIN
+			lv_value:=nt_duplicate_comb_exist_type(pi_type);
+			RETURN;
+		EXCEPTION
+			WHEN OTHERS THEN
+				nt_duplicate_comb_exist_type(pi_type):=pi_type;
+				lv_sqlquery:=
+				-- 'SELECT row_num,batch_id
+				 -- FROM
+				 -- (
+					 -- SELECT row_num,DENSE_RANK() OVER( ORDER BY carrier,origin_ctry_unlocode,origin_port_unlocde,dest_port_unlocde,of_ocean_currency,start_date,end_date) batch_id,
+							-- COUNT(1) OVER (PARTITION BY carrier,origin_ctry_unlocode,origin_port_unlocde,dest_port_unlocde,of_ocean_currency,start_date,end_date) count_rec
+					 -- FROM t_inb_rates_type5_upload_temp WHERE of_data_flag IN (''Y'' ,''X'')
+				 -- ) WHERE count_rec>1
+				 -- ORDER BY batch_id,row_num';
+
+				'SELECT row_num,batch_id
+				FROM
+				(
+				  SELECT row_num,DENSE_RANK() OVER( ORDER BY carrier,origin_ctry_unlocode,origin_port_unlocde,dest_port_unlocde,of_ocean_currency,start_date,end_date) batch_id,
+				  COUNT(1) OVER (PARTITION BY carrier,origin_ctry_unlocode,origin_port_unlocde,dest_port_unlocde,of_ocean_currency,start_date,end_date) count_rec
+				  FROM t_inb_rates_type5_upload_temp
+				  WHERE (carrier,origin_ctry_unlocode,origin_port_unlocde,dest_port_unlocde,of_ocean_currency,start_date,end_date)
+				  IN (
+				  SELECT carrier,origin_ctry_unlocode,origin_port_unlocde,dest_port_unlocde,of_ocean_currency,start_date,end_date
+				  FROM  t_inb_rates_type5_upload_temp WHERE of_data_flag IN (''Y'')
+				  GROUP BY carrier,origin_ctry_unlocode,origin_port_unlocde,dest_port_unlocde,of_ocean_currency,start_date,end_date
+				  HAVING COUNT(1)>1
+				  ) AND of_data_flag IN (''Y'',''X'')
+				) WHERE count_rec>1
+				ORDER BY batch_id,row_num';
+
+		END;
+
+	ELSIF pi_type = 'DTHC' THEN
+		BEGIN
+			lv_value:=nt_duplicate_comb_exist_type(pi_type);
+			RETURN;
+		EXCEPTION
+			WHEN OTHERS THEN
+				nt_duplicate_comb_exist_type(pi_type):=pi_type;
+				  -- FOR i in (SELECT COUNT(1) RR
+				  -- FROM  t_inb_rates_type5_upload_temp WHERE dthc_data_flag IN ('Y')
+				  -- GROUP BY carrier,dest_port_unlocde,dest_currency,start_date,end_date)
+				  -- LOOP
+						-- sp_error_logging
+						-- (
+							-- pi_log_message         => 'Batch id:'||gv_batch_id||'  '||i.rr||' at Duplicate records exist for '||pi_type
+						-- );
+
+				  --END LOOP;
+				lv_sqlquery:=
+				-- 'SELECT row_num,batch_id
+				 -- FROM
+				 -- (
+					 -- SELECT row_num,DENSE_RANK() OVER( ORDER BY carrier,dest_port_unlocde,dest_currency,start_date,end_date) batch_id,
+							-- COUNT(1) OVER (PARTITION BY carrier,dest_port_unlocde,dest_currency,start_date,end_date) count_rec
+					 -- FROM t_inb_rates_type5_upload_temp WHERE dthc_data_flag IN (''Y'' ,''X'')
+				 -- ) WHERE count_rec>1
+				 -- ORDER BY batch_id,row_num';
+				'SELECT row_num,batch_id
+				FROM
+				(
+				  SELECT row_num,DENSE_RANK() OVER( ORDER BY carrier,dest_port_unlocde,dest_currency,start_date,end_date) batch_id,
+				  COUNT(1) OVER (PARTITION BY carrier,dest_port_unlocde,dest_currency,start_date,end_date) count_rec
+				  FROM t_inb_rates_type5_upload_temp
+				  WHERE (carrier,dest_port_unlocde,dest_currency,start_date,end_date)
+				  IN (
+				  SELECT carrier,dest_port_unlocde,dest_currency,start_date,end_date
+				  FROM  t_inb_rates_type5_upload_temp WHERE dthc_data_flag IN (''Y'')
+				  GROUP BY carrier,dest_port_unlocde,dest_currency,start_date,end_date
+				  HAVING COUNT(1)>1
+				  ) AND dthc_data_flag IN (''Y'',''X'')
+				) WHERE count_rec>1
+				ORDER BY batch_id,row_num';
+
+		END;
+	ELSIF pi_type = 'OC' THEN
+		BEGIN
+			lv_value:=nt_duplicate_comb_exist_type(pi_type);
+			RETURN;
+		EXCEPTION
+			WHEN OTHERS THEN
+				nt_duplicate_comb_exist_type(pi_type):=pi_type;
+				lv_sqlquery:=
+				-- 'SELECT row_num,batch_id
+				 -- FROM
+				 -- (
+					 -- SELECT row_num,DENSE_RANK() OVER( ORDER BY carrier,dest_port_unlocde,final_dest_unlocode,dest_currency,start_date,end_date) batch_id,
+							-- COUNT(1) OVER (PARTITION BY carrier,dest_port_unlocde,final_dest_unlocode,dest_currency,start_date,end_date) count_rec
+					 -- FROM t_inb_rates_type5_upload_temp WHERE oc_data_flag IN (''Y'' ,''X'')
+				 -- ) WHERE count_rec>1
+				 -- ORDER BY batch_id,row_num';
+				'SELECT row_num,batch_id
+				FROM
+				(
+				  SELECT row_num,DENSE_RANK() OVER( ORDER BY carrier,dest_port_unlocde,final_dest_unlocode,dest_currency,start_date,end_date) batch_id,
+				  COUNT(1) OVER (PARTITION BY carrier,dest_port_unlocde,final_dest_unlocode,dest_currency,start_date,end_date) count_rec
+				  FROM t_inb_rates_type5_upload_temp
+				  WHERE (carrier,dest_port_unlocde,final_dest_unlocode,dest_currency,start_date,end_date)
+				  IN (
+				  SELECT carrier,dest_port_unlocde,final_dest_unlocode,dest_currency,start_date,end_date
+				  FROM  t_inb_rates_type5_upload_temp WHERE oc_data_flag IN (''Y'')
+				  GROUP BY carrier,dest_port_unlocde,final_dest_unlocode,dest_currency,start_date,end_date
+				  HAVING COUNT(1)>1
+				  ) AND oc_data_flag IN (''Y'',''X'')
+				) WHERE count_rec>1
+				ORDER BY batch_id,row_num';
+		END;
+	END IF;
+
+	EXECUTE IMMEDIATE lv_sqlquery BULK COLLECT INTO nt_duplicate_row_cur_type;
+	lv_previous_batch:=-1;
+
+	IF nt_duplicate_row_cur_type.COUNT>0 THEN
+		FOR i IN nt_duplicate_row_cur_type.FIRST..nt_duplicate_row_cur_type.COUNT
+		LOOP
+
+				 -- sp_error_logging
+				 -- (
+				     -- pi_log_message         => 'Batch id:'||gv_batch_id||' Rows: '||nt_duplicate_row_cur_type(i).row_num||'-'||nt_duplicate_row_cur_type(i).batch_id||' at Duplicate records exist'
+				 -- );
+
+			IF lv_previous_batch<>nt_duplicate_row_cur_type(i).batch_id AND lv_previous_batch<>-1 THEN
+				sp_rates_error_login
+				(
+					pi_row_num			=> null,
+					pi_error_message	=> 'Rows: '||lv_duplicate_string||' at Duplicate records exist for '||pi_type,
+					pi_type_message		=> gv_duplicate_msg
+				);
+				sp_error_logging
+				(
+					pi_log_message         => 'Batch id:'||gv_batch_id||' Rows: '||lv_duplicate_string||' at Duplicate records exist for '||pi_type
+				);
+				lv_duplicate_string:='';
+			END IF;
+
+			--Log only 190 Characters
+			IF LENGTH(lv_duplicate_string)>190 THEN
+				sp_rates_error_login
+				(
+					pi_row_num			=> null,
+					pi_error_message	=> 'Rows: '||lv_duplicate_string||' at Duplicate records exist for '||pi_type,
+					pi_type_message		=> gv_duplicate_msg
+				);
+				sp_error_logging
+				(
+					pi_log_message         => 'Batch id:'||gv_batch_id||' Rows: '||lv_duplicate_string||' at Duplicate records exist for '||pi_type
+				);
+				lv_duplicate_string:='';
+			END IF;
+
+			lv_duplicate_string:=RTRIM(LTRIM(lv_duplicate_string||','||nt_duplicate_row_cur_type(i).row_num,','),',');
+			lv_previous_batch:=nt_duplicate_row_cur_type(i).batch_id;
+
+		END LOOP;
+
+		IF  lv_duplicate_string IS NOT NULL THEN
+			sp_rates_error_login
+			(
+				pi_row_num			=> null,
+				pi_error_message	=> 'Rows: '||lv_duplicate_string||' at Duplicate records exist for '||pi_type,
+				pi_type_message		=> gv_duplicate_msg
+			);
+			sp_error_logging
+			(
+				pi_log_message         => 'Batch id:'||gv_batch_id||' Rows: '||lv_duplicate_string||' at Duplicate records exist for '||pi_type
+			);
+		END IF;
+
+	END IF;
+
+EXCEPTION
+	WHEN OTHERS THEN
+	sp_error_logging
+	(
+		pi_log_message         => 'Batch id:'||gv_batch_id||' at Duplicate records exist for '||pi_type||' '||SUBSTR(SQLERRM,1,200)
+	);
+END sp_duplicate_rates_in_sheet;
+
+PROCEDURE sp_error_logging
+(
+	pi_log_message         IN VARCHAR2
+)
+IS
+	PRAGMA AUTONOMOUS_TRANSACTION;
+BEGIN
+	pkg_common_util.pr_error_log
+	(
+		p_event_id            => NULL,
+		p_fia_error_code      => NULL,
+		p_error_type          => pkg_common_util.v_technical_error,
+		p_error_process       => pkg_common_util.v_inb_err_process_inld,
+		p_log_level           => pkg_common_util.v_error_5,
+		p_log_message         => pi_log_message,
+		p_created_by          =>'PKG_INB_RATES_UPLOAD'
+	);
+	COMMIT;
+
+EXCEPTION
+	WHEN OTHERS THEN
+		dbms_output.put_line('welcome error logging exception');
+END sp_error_logging;
+
+PROCEDURE sp_cost_type_length_check
+(
+	pi_row_num							IN NUMBER,
+	pi_type								IN VARCHAR2, --MIN, FLAT
+	pi_cost_type_unit_rate				IN NUMBER,        --10021.236 15.1875
+	pi_total_digits						IN NUMBER,  --9
+	pi_precision_position				IN NUMBER,  --6
+	pi_without_precision_digits			IN NUMBER,  --5
+	pi_cost_type_desc					IN VARCHAR2
+)
+IS
+	lv_len								NUMBER;
+	lv_precision_position				NUMBER;
+BEGIN
+	lv_len:=LENGTH(ABS(pi_cost_type_unit_rate));--9 7
+	lv_precision_position:=INSTR(ABS(pi_cost_type_unit_rate),'.');--6 3
+
+	IF pi_cost_type_unit_rate <=0 THEN
+		sp_rates_error_login
+		(
+			pi_row_num			=> pi_row_num,
+			pi_error_message	=> pi_cost_type_desc||' value should be greater than Zero',
+			pi_type_message		=> gv_data_msg
+		);
+		sp_error_logging
+		(
+			pi_log_message         => 'Batch id:'||gv_batch_id||' '||pi_cost_type_desc||' value('||pi_cost_type_unit_rate||') should be greater than Zero for Row num:'||pi_row_num
+		);
+	END IF;
+
+	IF pi_precision_position = 0 THEN
+		IF lv_precision_position > 0 THEN
+			sp_rates_error_login
+			(
+				pi_row_num			=> pi_row_num,
+				pi_error_message	=> pi_cost_type_desc||' value should not contain decimals',
+				pi_type_message		=> gv_data_msg
+			);
+			sp_error_logging
+			(
+				pi_log_message         => 'Batch id:'||gv_batch_id||' '||pi_cost_type_desc||' value('||pi_cost_type_unit_rate||') value should not contain decimals for Row num:'||pi_row_num
+			);
+		END IF;
+	END IF;
+
+	--Total no of digits
+	IF lv_len > pi_total_digits THEN
+		sp_rates_error_login
+		(
+			pi_row_num			=> pi_row_num,
+			pi_error_message	=> pi_cost_type_desc||' value length should not be more than '||pi_total_digits||' digits ',
+			pi_type_message		=> gv_data_msg
+		);
+		sp_error_logging
+		(
+			pi_log_message         => 'Batch id:'||gv_batch_id||' '||pi_cost_type_desc||' value('||pi_cost_type_unit_rate||') length should not be more than '||pi_total_digits||' digits for Row num:'||pi_row_num
+		);
+	END IF;
+
+	IF lv_precision_position > pi_precision_position AND pi_precision_position<>0 THEN
+		sp_rates_error_login
+		(
+			pi_row_num			=> pi_row_num,
+			pi_error_message	=> pi_cost_type_desc||' numeric part should be of length <='||CASE WHEN pi_type='MIN' or pi_precision_position=0 THEN '3' ELSE '5' END||CASE WHEN pi_precision_position<>0 THEN ' and decimal part should be of length <=3' END,
+			pi_type_message		=> gv_data_msg
+		);
+		sp_error_logging
+		(
+			pi_log_message         => 'Batch id:'||gv_batch_id||' '||pi_cost_type_desc||' numeric part should be of length <='||CASE WHEN pi_type='MIN' THEN '3' ELSE '5' END||' and decimal part should be of length <=3 of ('||pi_cost_type_unit_rate||') for Row num:'||pi_row_num
+		);
+
+	END IF;
+
+	--Only Numeric value
+	IF lv_precision_position = 0 AND lv_len > pi_without_precision_digits AND pi_without_precision_digits<>0 THEN
+		sp_rates_error_login
+		(
+			pi_row_num			=> pi_row_num,
+			pi_error_message	=> pi_cost_type_desc||' should be of length <='||pi_without_precision_digits||' digits',
+			pi_type_message		=> gv_data_msg
+		);
+		sp_error_logging
+		(
+			pi_log_message         => 'Batch id:'||gv_batch_id||' '||pi_cost_type_desc||' should be of length <='||pi_without_precision_digits||' digits of ('||pi_cost_type_unit_rate||') for Row num:'||pi_row_num
+		);
+	END IF;
+
+	--After decimal positions 12.56369 8 -3= 5 1.1548=> 6 -2=4
+	IF (lv_len-lv_precision_position) > 3 AND lv_precision_position>0 THEN
+		sp_rates_error_login
+		(
+			pi_row_num			=> pi_row_num,
+			pi_error_message	=> pi_cost_type_desc||' decimal part should be of length <=3',
+			pi_type_message		=> gv_data_msg
+		);
+		sp_error_logging
+		(
+			pi_log_message         => 'Batch id:'||gv_batch_id||' '||pi_cost_type_desc||' decimal part should be of length <=3 of ('||pi_cost_type_unit_rate||') for Row num:'||pi_row_num
+		);
+	END IF;
+
+		-- sp_error_logging
+		-- (
+			-- pi_log_message         => 'Batch id:'||gv_batch_id||' '||pi_cost_type_desc||' of ('||pi_cost_type_unit_rate||') for Row num:'||pi_row_num
+		-- );
+
+EXCEPTION
+	WHEN OTHERS THEN
+		NULL;
+END sp_cost_type_length_check;
+
+
+END pkg_inb_rates_upload;

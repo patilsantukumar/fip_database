@@ -1,0 +1,19 @@
+create or replace PACKAGE PKG_SAP_PUBLISH_OUTBOUND
+AS
+    /*
+    1. The header level data will be taken from the T_INVOICE_SUMMARY table
+    2. Insert the header level data into T_INB_PUBLISH_SAP_HDR table
+    */
+   PROCEDURE pr_publish_header_outbound;
+
+    /*
+    1. The line item level data will be taken from the T_INVOICE_SUMMARY,
+    T_INVOICE_ORDER, T_INVOICE_SHIPMENTS tables
+    2. Insert the line item level data into T_INB_PUBLISH_SAP_LINE_ITM table
+    */
+   PROCEDURE pr_publish_line_item_outbound;
+
+   /* Controller script for job verification and start processing */
+   PROCEDURE pr_sap_publish_controller_outb ;
+
+END PKG_SAP_PUBLISH_OUTBOUND;

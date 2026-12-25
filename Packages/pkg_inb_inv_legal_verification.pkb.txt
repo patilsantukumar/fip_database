@@ -1,0 +1,897 @@
+create or replace PACKAGE BODY PKG_INB_INV_LEGAL_VERIFICATION
+IS
+/*---------------------------------------------------------------------------------------
+NAME        : PKG_INB_INV_LEGAL_VERIFICATION
+PURPOSE     : This package is used for legal verifications and Tax code assignment
+REVISIONS   :
+VER            DATE                   AUTHOR             DESCRIPTION
+---------  ----------            ---------------        -----------------------
+1.0        13/11/2015            Venkata Sudheer        CREATED THIS PACKAGE BODY
+---------------------------------------------------------------------------------------*/
+v_interface_name     	VARCHAR2 (30) := 'PKG_INB_INV_LEGAL_VERIFICATION'; -- Package Name
+v_procedure_name     	VARCHAR2 (30) := 'PR_INV_FINAL_PROCESSING'; -- Procedure Name
+v_last_modified_by   	VARCHAR2 (30);
+v_no_of_rec_proces   	NUMBER;
+v_process_id         	NUMBER;
+v_err_msg            	VARCHAR2 (4000);
+v_idx                	NUMBER;
+v_errno              	NUMBER;
+v_event_id           	NUMBER;
+v_tax_id_updated     	NUMBER;
+v_tax_id_rw          	NUMBER;
+v_final_dest_country_ids VARCHAR2(100);
+lv_config_error_codes	 VARCHAR2(120);
+lv_status 				 NUMBER;
+lr_fia_conf_rec			t_fia_config%ROWTYPE;
+lv_tax_check_ctry       t_fia_config.KEY_VALUE%TYPE; --RFC 195
+lv_vat_v0_applicable_dest_ctry	t_fia_config.key_value%TYPE; --RFC 226
+lv_tax_id     NUMBER;
+lv_bl_tax_id   number;
+lv_cl_tax_id  number;
+
+FUNCTION fn_derive_vendor_no
+(
+p_vendor_name                 VARCHAR2,
+p_final_dest_ctry_id          INTEGER,
+p_service_provider_city_id    INTEGER,
+p_currency_id                 INTEGER
+)   RETURN VARCHAR2
+IS
+v_ctry_id_match         INTEGER;
+v_city_id_match         INTEGER;
+v_currency_id_match     INTEGER;
+v_default_ctry_id       INTEGER:=247;
+v_default_city_id       INTEGER:=999;
+v_default_currency_id   INTEGER:=99;
+v_vendor_no             VARCHAR2 (20);
+lv_query				VARCHAR2(2000);
+BEGIN
+BEGIN
+	lv_query:=' SELECT  COUNT(1)
+				FROM    t_vendor_map
+				WHERE   vendor_id = (SELECT vendor_id FROM t_vendor WHERE UPPER (TRIM (vendor_name)) =  UPPER (TRIM (:1)))
+						AND final_dest_ctry_id =:2 AND active_status=''Y''';
+	EXECUTE IMMEDIATE lv_query 	INTO v_ctry_id_match USING p_vendor_name,p_final_dest_ctry_id;
+
+	lv_query:='SELECT 	COUNT (1)
+			   FROM 	t_vendor_map
+			   WHERE    vendor_id = (SELECT vendor_id FROM t_vendor WHERE UPPER (TRIM (vendor_name)) = UPPER (TRIM (:1)))
+						AND SRV_PRVDR_CITY_ID = :2 AND active_status=''Y''';
+	EXECUTE IMMEDIATE lv_query 	INTO v_city_id_match USING p_vendor_name,p_service_provider_city_id;
+
+	lv_query:='SELECT 	COUNT (1)
+			   FROM 	t_vendor_map
+			   WHERE    vendor_id = (SELECT vendor_id	FROM t_vendor	WHERE UPPER (TRIM (vendor_name)) =	UPPER (TRIM (:1)))
+						AND currency_id = :3 AND active_status=''Y''';
+	EXECUTE IMMEDIATE lv_query 	INTO v_currency_id_match USING p_vendor_name,p_currency_id;
+
+	lv_query:='SELECT 	vendor_no
+			   FROM 	t_vendor_map
+			   WHERE    final_dest_ctry_id = DECODE (:1,:2,:3,:4)
+						AND srv_prvdr_city_id = DECODE(:5,:6,:7,:8)
+						AND currency_id = DECODE(:9,:10,:11,:12)
+						AND vendor_id = (SELECT vendor_id FROM t_vendor WHERE UPPER (TRIM (vendor_name)) = UPPER (TRIM (:13)))
+						AND active_status=''Y''';
+
+	EXECUTE IMMEDIATE lv_query 	INTO v_vendor_no USING  v_ctry_id_match,pkg_common_util.v_not_matched,v_default_ctry_id,p_final_dest_ctry_id,
+														v_city_id_match,pkg_common_util.v_not_matched, v_default_city_id,p_service_provider_city_id,
+														v_currency_id_match,pkg_common_util.v_not_matched, v_default_currency_id,p_currency_id,
+														p_vendor_name;
+EXCEPTION
+	WHEN OTHERS THEN
+		lv_query:='SELECT vendor_no
+				   FROM t_vendor_map
+				   WHERE     final_dest_ctry_id = :1
+						AND SRV_PRVDR_CITY_ID = :2
+						AND currency_id = :3
+						AND vendor_id = (SELECT vendor_id FROM t_vendor	WHERE UPPER (TRIM (vendor_name)) = UPPER (TRIM (:4))) AND active_status=''Y''';
+		EXECUTE IMMEDIATE lv_query INTO v_vendor_no USING v_default_ctry_id,v_default_city_id,v_default_currency_id,p_vendor_name;
+END;
+	RETURN v_vendor_no;
+EXCEPTION
+WHEN OTHERS THEN
+	RETURN v_vendor_no;
+END fn_derive_vendor_no;
+
+
+/* Fetches Approved invoices and performs legal requirement check and tax code assignment */
+PROCEDURE pr_inv_final_processing (p_job_id NUMBER)
+IS
+/*---------------------------------------------------------------------------------------
+   NAME        : PR_INV_FINAL_PROCESSING
+   PURPOSE     : This procedure is used for legal verifications and Tax code assignment
+   REVISIONS   :
+   VER            DATE                   AUTHOR             DESCRIPTION
+   ---------  ----------            ---------------        -----------------------
+   1.0        09/11/2015            Venkata Sudheer        CREATED THIS PROCEDURE
+---------------------------------------------------------------------------------------*/
+
+/* Collection of Invoice Data with Invoice status as Approved  and Cost Calculation has completed */
+CURSOR Fetch_Invoice
+IS
+SELECT /*+ ALL_ROWS */
+   *
+FROM t_inb_invoice
+WHERE     Invoice_status IN
+		   (pkg_common_util.v_invoice_approved,
+			pkg_common_util.v_auto_approved_status)
+	AND status = pkg_common_util.v_inb_inv_matching_completed
+	AND active_status = pkg_common_util.v_y_status
+	AND inv_version = pkg_common_util.v_inb_inv_version_def
+	AND job_id = p_job_id
+	--PRB0053005 Excluding the invoices which are not having PDF from revalidation
+	AND invoice_file_name IS NOT NULL AND invoice_file_path IS NOT NULL;
+
+TYPE FetchInvoice_tab IS TABLE OF Fetch_Invoice%ROWTYPE;
+v_FetchInvoice_tab         FetchInvoice_tab;
+
+/* Collection of Columns for Legal Check Requirement */
+CURSOR Fetch_Legal_Checks(pi_country_id 	NUMBER)
+IS
+SELECT 	column_name,column_value
+FROM 	t_legal_requirements_mapping
+WHERE	NVL(final_dest_ctry_id,-1)  = pi_country_id
+		AND eligible ='Y'
+ORDER BY key_id;
+
+TYPE legal_checks_list IS VARRAY (30) OF t_legal_requirements_mapping.column_name%TYPE;
+v_legalchecks              legal_checks_list := legal_checks_list ();
+
+TYPE CreditNoteIndicator IS TABLE OF VARCHAR2 (100) INDEX BY PLS_INTEGER;
+TYPE ReceiverName IS TABLE OF VARCHAR2 (100) INDEX BY PLS_INTEGER;
+TYPE Receivervatreg IS TABLE OF VARCHAR2 (100) 	INDEX BY PLS_INTEGER;
+TYPE ReceiverCtry IS TABLE OF VARCHAR2 (100) INDEX BY PLS_INTEGER;
+
+v_CreditNoteIndicator      CreditNoteIndicator;
+v_ReceiverName             ReceiverName;
+v_Receivervatreg           Receivervatreg;
+v_ReceiverCtry             ReceiverCtry;
+v_creditNoteInd_match      INTEGER;
+v_ReceiverName_match       INTEGER;
+v_Receivervatreg_match     INTEGER;
+v_ReceiverCtry_match       INTEGER;
+v_ReferenceInvoice_match   INTEGER;
+v_VatSentenceMatch         INTEGER;
+v_cmp_column               VARCHAR2 (30);
+lv_idx                     NUMBER;
+v_count                    NUMBER;
+v_ref                      VARCHAR2 (30);
+st_check_null              VARCHAR2 (1000);
+st_check_valid             VARCHAR2 (1000);
+v_fail_counter             NUMBER := 0;
+v_country_id               NUMBER;
+v_sentence_id_chk          VARCHAR2 (1);
+v_tax_id_rw                NUMBER;
+lv_tax_exist_check		   NUMBER;
+lv_err_msg                 VARCHAR2 (1000);
+lv_rev_err_msg             VARCHAR2 (1000);
+
+TYPE lv_legal_requirement IS TABLE OF VARCHAR2(1000) INDEX BY VARCHAR2(200);
+lv_legal_requirement_assoc lv_legal_requirement;
+
+TYPE lv_country IS TABLE OF VARCHAR2(10) INDEX BY PLS_INTEGER;
+lv_country_assoc lv_country;
+
+lv_count					NUMBER;
+lv_final_dest_ctry_id		NUMBER;
+lr_rec				t_inb_invoice%ROWTYPE;
+lv_invoiced_status	NUMBER;
+lv_failed_reason	VARCHAR2(100);
+
+--Cursor for fetching service provider code
+--Removed as part of RFC 182
+/*CURSOR cur_service_provider_code
+IS
+SELECT  inv.inv_id,rowid rowids
+FROM	t_inb_invoice inv
+WHERE 	invoice_status IN (pkg_common_util.v_invoice_approved,pkg_common_util.v_auto_approved_status)
+		AND status = pkg_common_util.v_inb_inv_legalCheck_start
+		AND inv_version = pkg_common_util.v_inb_inv_version_def
+		--PRB0053005 Excluding the invoices which are not having PDF from revalidation
+		AND invoice_file_name IS NOT NULL AND invoice_file_path IS NOT NULL;
+
+TYPE nt_service_provider_code	IS TABLE OF cur_service_provider_code%ROWTYPE;
+nt_service_provider_code_type						 nt_service_provider_code;*/
+
+
+BEGIN
+dbms_output.put_line('In pr_inv_final_processing');
+/* ------------------------------ Recording Event ------------------------------------- */
+/*  Logging an event in the event log table */
+v_no_of_rec_proces 		:= 0;
+v_process_id 			:= p_job_id;
+v_event_id 				:= sq_event_id.NEXTVAL;
+v_last_modified_by 		:= v_interface_name;
+
+SELECT 	KEY_VALUE INTO v_final_dest_country_ids
+FROM 	T_FIA_CONFIG
+WHERE 	KEY_CATEGORY = 'LEGAL_CHECK';
+
+v_final_dest_country_ids := ','|| v_final_dest_country_ids || ',';
+
+SELECT 	KEY_VALUE INTO lv_tax_check_ctry
+FROM 	T_FIA_CONFIG
+WHERE 	KEY_CATEGORY = 'COUNTRIES'
+AND  KEY_NAME ='Receiver_countries_for_tax_check';
+
+
+SELECT 	key_value INTO lv_vat_v0_applicable_dest_ctry
+FROM   	t_fia_config
+WHERE  	key_category = 'TAX_V0_COUNTRIES'
+AND key_name = 'COUNTRIES';
+
+
+pkg_common_util.pr_event_log
+(
+	p_event_id           => v_event_id,
+	p_process_id         => v_process_id,
+	p_proc_name          => v_procedure_name,
+	p_no_of_rec_proce    => v_no_of_rec_proces,
+	p_status             => pkg_common_util.v_status_start,
+	p_process_name       => v_interface_name,
+	p_last_modified_by   => v_last_modified_by
+);
+
+lv_status:=pkg_common_util.fn_get_fia_config_det
+		(
+			pi_key_category		=> 'INVOICE_LOADING_ERROR',
+			pi_key_name			=> 'LOADING_ERROR',
+			po_config_rec		=> lr_fia_conf_rec
+		);
+lv_config_error_codes:=lr_fia_conf_rec.key_value;
+
+  ----------------------------------------------------------------------------------------------------------------------------------------
+
+--If user approved the status from UI then allow to start the process from Invoice Matching
+UPDATE 	t_inb_invoice s
+SET 	s.job_id = p_job_id
+WHERE   s.invoice_status IN ( pkg_common_util.v_invoice_approved,pkg_common_util.v_auto_approved_status)
+		AND s.status = pkg_common_util.v_inb_inv_matching_completed
+		AND s.job_id <> p_job_id
+		AND s.inv_version = pkg_common_util.v_inb_inv_version_def
+		--PRB0053005 Excluding the invoices which are not having PDF from revalidation
+		AND invoice_file_name IS NOT NULL AND invoice_file_path IS NOT NULL;
+COMMIT;
+
+lv_idx := 1;                                                -- VArray index
+
+
+
+FOR country IN (SELECT country_id,country_code FROM t_country)
+LOOP
+	lv_country_assoc(country.country_id):=country.country_code;
+END LOOP;
+
+  /* Statement for splitting the values stored in t_legel_requirements_mapping based on delimiter | */
+  st_check_valid :=
+	 'SELECT trim(regexp_substr(t.column_value, ''[^|]+'', 1, lines.column_value)) column_value
+				   FROM t_legal_requirements_mapping t,
+				   TABLE (CAST (MULTISET
+				   (SELECT LEVEL FROM dual
+				   CONNECT BY instr(t.column_value, ''|'', 1, LEVEL - 1) > 0
+				   ) AS sys.odciNumberList ) ) lines
+				   WHERE COLUMN_NAME = :1
+				   ORDER BY key_id, lines.column_value';
+
+  /*Loading of Valid Credit Note Indicator values into Table type Variable*/
+  EXECUTE IMMEDIATE st_check_valid
+	 BULK COLLECT INTO v_CreditNoteIndicator
+	 USING 'INV_CREDIT_NOTE_INDICATOR';
+
+  EXECUTE IMMEDIATE st_check_valid
+	 BULK COLLECT INTO v_ReceiverName
+	 USING 'RECEIVER_NAME';
+
+  EXECUTE IMMEDIATE st_check_valid
+	 BULK COLLECT INTO v_Receivervatreg
+	 USING 'RECEIVER_VAT_REG_NO';
+
+  EXECUTE IMMEDIATE st_check_valid
+	 BULK COLLECT INTO v_ReceiverCtry
+	 USING 'RECEIVER_CTRY_ID';
+	OPEN Fetch_Invoice;
+  LOOP
+	 FETCH Fetch_Invoice
+		BULK COLLECT INTO v_FetchInvoice_tab
+		LIMIT pkg_common_util.v_inb_batch_size;
+	EXIT WHEN v_FetchInvoice_tab.COUNT = 0;
+ /* Updating status of records to Legal Verification Started i.e., 320 */
+	FORALL idx IN 1 .. v_FetchInvoice_tab.COUNT SAVE EXCEPTIONS
+	UPDATE 	t_inb_invoice
+	SET 	status = pkg_common_util.v_inb_inv_legalCheck_start
+	WHERE 	inv_id = v_FetchInvoice_tab (idx).inv_id;
+
+	/* Checking the data against each field eligible for Legal Checks */
+	FOR idx IN 1 .. v_FetchInvoice_tab.COUNT
+	LOOP
+		BEGIN
+       	v_fail_counter			:=0;
+			v_tax_id_updated		:=NULL;
+			v_VatSentenceMatch		:=NULL;
+			v_creditNoteInd_match 	:=NULL;
+			v_ReceiverName_match 	:=NULL;
+			v_Receivervatreg_match 	:=NULL;
+			v_ReceiverCtry_match 	:=NULL;
+			v_ReferenceInvoice_match:=NULL;
+			lv_err_msg              :='Updated to special tax code as ';
+			lv_rev_err_msg			:='Updated to special tax code as VAT sentence is not matching for the reverse tax code';
+			v_legalchecks.DELETE;
+			lv_idx:=1;
+			--v_legalchecks:=legal_checks_list ();
+			lv_legal_requirement_assoc.DELETE;
+			/* Loading the columns from table t_legal_requriements_mapping to Varray for performing Legal Verification */
+			lv_tax_id               := NULL; --GLC-625 Variable initialised to null
+
+			EXECUTE IMMEDIATE 'SELECT COUNT(1) FROM t_legal_requirements_mapping WHERE final_dest_ctry_id = :1' INTO lv_count USING v_FetchInvoice_tab (idx).final_dest_ctry_id;
+
+			IF lv_count >0 THEN
+				lv_final_dest_ctry_id := v_FetchInvoice_tab (idx).final_dest_ctry_id ; --Only configured countries
+			ELSE
+				lv_final_dest_ctry_id := -1; -- This is for all country which are not configured in the table
+			END IF;
+
+			FOR r1 IN Fetch_Legal_Checks(lv_final_dest_ctry_id)
+			LOOP
+				v_legalchecks.EXTEND;
+				v_legalchecks (lv_idx) := r1.column_name;
+				lv_idx := lv_idx + 1;
+				lv_legal_requirement_assoc(r1.column_name):=r1.column_value;
+				--dbms_output.put_line(''||r1.column_name||' '||r1.column_value);
+			END LOOP;
+
+	/* Running a loop to check data for each field */
+			FOR I IN v_legalchecks.FIRST .. v_legalchecks.LAST
+			LOOP
+				v_ref := v_legalchecks (I);
+				/* InvoiceCreditNoteIndicator value should be one among the data mentioned in column_value of t_legal_requirements_mapping table */
+				IF v_ref = 'INV_CREDIT_NOTE_INDICATOR' THEN
+					BEGIN
+					--dbms_output.put_line('lv_legal_requirement_assoc(INV_CREDIT_NOTE_INDICATOR):::'||lv_legal_requirement_assoc('INV_CREDIT_NOTE_INDICATOR')||' ----- v_FetchInvoice_tab (idx).INV_CREDIT_NOTE_INDICATOR'||v_FetchInvoice_tab (idx).INV_CREDIT_NOTE_INDICATOR);
+						IF INSTR('|'||lv_legal_requirement_assoc('INV_CREDIT_NOTE_INDICATOR')||'|','|'||v_FetchInvoice_tab (idx).INV_CREDIT_NOTE_INDICATOR||'|')>0 THEN
+							v_creditNoteInd_match := pkg_common_util.v_matched;
+						ELSE
+							v_creditNoteInd_match := pkg_common_util.v_not_matched;
+							lv_err_msg := lv_err_msg||v_ref||', ';
+						END IF;
+					EXCEPTION
+						WHEN OTHERS THEN
+							v_creditNoteInd_match := pkg_common_util.v_not_matched;
+							lv_err_msg := lv_err_msg||v_ref||', ';
+					END;
+				/* ReceiverName value should be one among the data mentioned in column_value of t_legal_requirements_mapping table */
+				ELSIF v_ref = 'RECEIVER_NAME' THEN
+					BEGIN
+						IF INSTR('|'||UPPER(TRIM(lv_legal_requirement_assoc('RECEIVER_NAME')))||'|',UPPER(TRIM(v_FetchInvoice_tab (idx).RECEIVER_NAME)))>0 THEN
+                            v_ReceiverName_match := pkg_common_util.v_matched;
+						ELSE
+							v_ReceiverName_match := pkg_common_util.v_not_matched;
+							lv_err_msg := lv_err_msg||v_ref||', ';
+						END IF;
+					EXCEPTION
+						WHEN OTHERS THEN
+							v_ReceiverName_match := pkg_common_util.v_not_matched;
+							lv_err_msg := lv_err_msg||v_ref||', ';
+					END;
+				/* ReceiverVatRegNo value should be one among the data mentioned in column_value of t_legal_requirements_mapping table */
+				ELSIF v_ref = 'RECEIVER_VAT_REG_NO' THEN
+					BEGIN
+					--dbms_output.put_line('UPPER(TRIM(lv_legal_requirement_assoc(RECEIVER_VAT_REG_NO))):::'||UPPER(TRIM(lv_legal_requirement_assoc('RECEIVER_VAT_REG_NO')))||' ----- UPPER(TRIM(v_FetchInvoice_tab (idx).RECEIVER_VAT_REG_NO))'||UPPER(TRIM(v_FetchInvoice_tab (idx).RECEIVER_VAT_REG_NO)));
+						IF INSTR('|'||UPPER(TRIM(lv_legal_requirement_assoc('RECEIVER_VAT_REG_NO')))||'|','|'||UPPER(TRIM(v_FetchInvoice_tab (idx).RECEIVER_VAT_REG_NO))||'|')>0 THEN
+							v_Receivervatreg_match := pkg_common_util.v_matched;
+						ELSE
+							v_Receivervatreg_match := pkg_common_util.v_not_matched;
+							lv_err_msg := lv_err_msg||v_ref||', ';
+						END IF;
+					EXCEPTION
+						WHEN OTHERS THEN
+							v_Receivervatreg_match := pkg_common_util.v_not_matched;
+							lv_err_msg := lv_err_msg||v_ref||', ';
+					END;
+				/* ReceiverCtryId value should be one among the data mentioned in column_value of t_legal_requirements_mapping table */
+				--PRB0045744  Wrongly mapping local variable
+				ELSIF v_ref = 'RECEIVER_CTRY_ID' THEN
+					BEGIN
+					--dbms_output.put_line('UPPER(TRIM(lv_legal_requirement_assoc(RECEIVER_CTRY_ID))):::'||UPPER(TRIM(lv_legal_requirement_assoc('RECEIVER_CTRY_ID')))||' ----- UPPER(TRIM(v_FetchInvoice_tab (idx).RECEIVER_CTRY_ID))'||UPPER(TRIM(v_FetchInvoice_tab (idx).RECEIVER_CTRY_ID)));
+						IF INSTR('|'||lv_legal_requirement_assoc('RECEIVER_CTRY_ID')||'|','|'||lv_country_assoc(v_FetchInvoice_tab (idx).RECEIVER_CTRY_ID)||'|')>0 THEN
+							v_ReceiverCtry_match := pkg_common_util.v_matched;
+						ELSE
+							v_ReceiverCtry_match := pkg_common_util.v_not_matched;
+							lv_err_msg := lv_err_msg||v_ref||', ';
+						END IF;
+					EXCEPTION
+						WHEN OTHERS THEN
+							v_ReceiverCtry_match := pkg_common_util.v_not_matched;
+							lv_err_msg := lv_err_msg||v_ref||', ';
+					END;
+				/* ReferenceInvoiceNo should be existing if InvoiceCreditNoteIndicator is CreditNote i.e. 'ZZ' */
+				ELSIF v_ref = 'REFERENCE_INVOICE_NO' THEN
+				--dbms_output.put_line('v_FetchInvoice_tab (idx).inv_credit_note_indicator:::: '||v_FetchInvoice_tab (idx).inv_credit_note_indicator||' --- pkg_common_util.v_credit_note_indicator'||pkg_common_util.v_credit_note_indicator);
+					IF  v_FetchInvoice_tab (idx).inv_credit_note_indicator = pkg_common_util.v_credit_note_indicator
+						AND v_FetchInvoice_tab (idx).reference_invoice_no IS NULL THEN
+						v_referenceinvoice_match :=	pkg_common_util.v_not_matched;
+						lv_err_msg := lv_err_msg||v_ref||', ';
+					ELSE
+						v_referenceinvoice_match := pkg_common_util.v_matched;
+					END IF;
+				ELSE
+					--If final destination country is US then no need to check SRV PROVIDER VAT REG NO Column check
+					-- IF v_FetchInvoice_tab (idx).final_dest_ctry_id in (v_final_dest_country_id_us,v_final_dest_country_id_jp) AND v_ref='SRV_PRVDR_VAT_REG_NO' THEN
+					--dbms_output.put_line('-----v_final_dest_country_ids::: '||v_final_dest_country_ids ||'  --- v_FetchInvoice_tab (idx).final_dest_ctry_id'||v_FetchInvoice_tab (idx).final_dest_ctry_id);
+					IF v_FetchInvoice_tab (idx).final_dest_ctry_id IS NOT NULL AND  INSTR (v_final_dest_country_ids,','||v_FetchInvoice_tab (idx).final_dest_ctry_id||',')>0 AND v_ref='SRV_PRVDR_VAT_REG_NO' THEN
+						V_COUNT:=0;
+					ELSE
+						BEGIN
+							--For Truck Pick invoices having no shipment date at header, it is present at SO Level
+							IF v_ref IN ('ORIGIN_PORT_ID','ORIGIN_CTRY_ID','SHIPMENT_DATE') AND (v_FetchInvoice_tab (idx).ORIGIN_PORT_ID IS NULL OR  v_FetchInvoice_tab (idx).ORIGIN_CTRY_ID IS NULL OR v_FetchInvoice_tab (idx).SHIPMENT_DATE IS NULL)
+							   AND v_FetchInvoice_tab (idx).ship_mode_id = pkg_common_util.v_truck_shipmode_2
+							THEN
+								IF v_ref='SHIPMENT_DATE' THEN
+									v_ref:='FCR_DATE';
+								END IF;
+								st_check_null :='SELECT COUNT(*) FROM t_inb_inv_so  WHERE inv_id = :1 AND  '|| v_ref|| '  IS NULL';
+								--dbms_output.put_line('st_check_null ---- '||st_check_null);
+							ELSE
+								/* Checking if the fields are populated with values or not */
+								st_check_null :='SELECT COUNT(*) FROM t_inb_invoice  WHERE inv_id = :1 AND  '|| v_ref|| '  IS NULL';
+							END IF;
+							EXECUTE IMMEDIATE ST_CHECK_NULL INTO v_count USING v_FetchInvoice_tab (idx).inv_id;
+							IF V_COUNT > 0 	THEN
+								v_fail_counter := v_fail_counter + 1;
+								lv_err_msg := lv_err_msg||v_ref||', ';
+							END IF;
+						EXCEPTION
+							WHEN OTHERS THEN
+								----dbms_output.put_line('Error no:'||v_FetchInvoice_tab (idx).inv_id);
+								v_fail_counter := v_fail_counter + 1;
+								lv_err_msg := lv_err_msg||v_ref||', ';
+						END ;
+					END IF;
+				END IF;
+			END LOOP;
+			dbms_output.put_line('pkg_common_util.v_not_matched ---- '||pkg_common_util.v_not_matched);
+			dbms_output.put_line('v_creditNoteInd_match ---- '||v_creditNoteInd_match);
+			dbms_output.put_line('v_ReceiverName_match ---- '||v_ReceiverName_match);
+			dbms_output.put_line('v_Receivervatreg_match ---- '||v_Receivervatreg_match);
+			dbms_output.put_line('v_ReceiverCtry_match ---- '||v_ReceiverCtry_match);
+			dbms_output.put_line('v_ReferenceInvoice_match ---- '||v_ReferenceInvoice_match);
+			dbms_output.put_line('v_fail_counter ---- '||v_fail_counter);
+	/* Checking if all the legal requirement checks are met */
+			IF ( (v_creditNoteInd_match = pkg_common_util.v_not_matched)   OR (v_ReceiverName_match = pkg_common_util.v_not_matched)
+				OR (v_Receivervatreg_match = pkg_common_util.v_not_matched)  OR (v_ReceiverCtry_match = pkg_common_util.v_not_matched)
+				OR (v_ReferenceInvoice_match = pkg_common_util.v_not_matched) OR (v_fail_counter > pkg_common_util.v_not_matched))
+			THEN
+            dbms_output.put_line('inside special tax code loop');
+				----dbms_output.put_line('v_creditNoteInd_match:'||v_creditNoteInd_match||' v_ReceiverName_match:'||
+				--v_ReceiverName_match||' v_Receivervatreg_match:'||v_Receivervatreg_match||' v_ReceiverCtry_match:'||
+				--v_ReceiverCtry_match||' v_ReferenceInvoice_match:'||v_ReferenceInvoice_match||' v_fail_counter:'||v_fail_counter );
+				/* Updating SpecialTax for the invoices that are not met with legal requirements */
+				lv_err_msg :=RTRIM(lv_err_msg,', ') ||' fields are not matched with the legal requirements';
+                 dbms_output.put_line('update in 468');
+				UPDATE 	t_inb_invoice
+				SET 	tax_id =  pkg_common_util.v_special_tax_id,
+						validation_notes = LTRIM(validation_notes ||' |'||lv_err_msg,' |'),
+						payment_block =	pkg_common_util.v_inb_default_payment_block
+				WHERE 	inv_id = v_FetchInvoice_tab (idx).inv_id;
+			ELSE
+                --RFC 226 updating TAX ID V0 for corresponding cost type id
+          IF INSTR(','||lv_vat_v0_applicable_dest_ctry||',',','||v_FetchInvoice_tab (idx).final_dest_ctry_id||',')>0
+            THEN
+            dbms_output.put_line('IN package 482');
+             UPDATE 	t_inb_invoice
+					SET 	tax_id =(case when (SELECT COST_TYPE_ID FROM T_INB_INV_BL_LINE_ITEM where inv_id=v_FetchInvoice_tab (idx).inv_id and rownum<=1) in
+                                                (SELECT cost_type_id FROM t_tax_validation where DESTINATION_COUNTRY=v_FetchInvoice_tab (idx).final_dest_ctry_id
+                                                        and  INSTR(','||lv_vat_v0_applicable_dest_ctry||',',','||v_FetchInvoice_tab (idx).final_dest_ctry_id||',')>0)
+                                            then (select tax_id  from t_taxcode where tax_code=
+                                                    (select tax_code from t_tax_validation where DESTINATION_COUNTRY=v_FetchInvoice_tab (idx).final_dest_ctry_id and INSTR(','||lv_vat_v0_applicable_dest_ctry||',',','||v_FetchInvoice_tab (idx).final_dest_ctry_id||',')>0
+                                                        and cost_type_id=(SELECT COST_TYPE_ID FROM T_INB_INV_BL_LINE_ITEM where inv_id=v_FetchInvoice_tab (idx).inv_id and rownum<=1))and rownum<=1
+                                                        )
+                                            when (SELECT COST_TYPE_ID FROM t_inb_inv_cont_line_item where inv_id=v_FetchInvoice_tab (idx).inv_id and rownum<=1) in
+                                                (SELECT cost_type_id FROM t_tax_validation where DESTINATION_COUNTRY=v_FetchInvoice_tab (idx).final_dest_ctry_id
+                                                        and  INSTR(','||lv_vat_v0_applicable_dest_ctry||',',','||v_FetchInvoice_tab (idx).final_dest_ctry_id||',')>0)
+                                            then (select tax_id  from t_taxcode where tax_code=
+                                                    (select tax_code from t_tax_validation where DESTINATION_COUNTRY=v_FetchInvoice_tab (idx).final_dest_ctry_id and INSTR(','||lv_vat_v0_applicable_dest_ctry||',',','||v_FetchInvoice_tab (idx).final_dest_ctry_id||',')>0
+                                                        and cost_type_id=(SELECT COST_TYPE_ID FROM t_inb_inv_cont_line_item where inv_id=v_FetchInvoice_tab (idx).inv_id and rownum<=1))and rownum<=1
+                                                    )
+                                            when (SELECT COST_TYPE_ID FROM t_inb_inv_so_line_item where inv_id=v_FetchInvoice_tab (idx).inv_id and rownum<=1) in
+                                                (SELECT cost_type_id FROM t_tax_validation where DESTINATION_COUNTRY=v_FetchInvoice_tab (idx).final_dest_ctry_id
+                                                        and  INSTR(','||lv_vat_v0_applicable_dest_ctry||',',','||v_FetchInvoice_tab (idx).final_dest_ctry_id||',')>0)
+                                            then (select tax_id  from t_taxcode where tax_code=
+                                                    (select tax_code from t_tax_validation where DESTINATION_COUNTRY=v_FetchInvoice_tab (idx).final_dest_ctry_id and INSTR(','||lv_vat_v0_applicable_dest_ctry||',',','||v_FetchInvoice_tab (idx).final_dest_ctry_id||',')>0
+                                                        and cost_type_id=(SELECT COST_TYPE_ID FROM t_inb_inv_so_line_item where inv_id=v_FetchInvoice_tab (idx).inv_id and rownum<=1))and rownum<=1
+                                                    )else null end)
+                     WHERE   inv_id = v_FetchInvoice_tab (idx).inv_id and tax_level='H' returning tax_id into lv_tax_id;
+                   dbms_output.put_line('lv_tax_id: '||lv_tax_id);
+                   commit;
+            END IF;
+          lv_bl_tax_id:=null;
+            lv_cl_tax_id:=null;
+            dbms_output.put_line('IN package 494');
+         /*   select tax_id into lv_bl_tax_id from t_taxcode where tax_code=
+                    (select tax_code from t_tax_validation where DESTINATION_COUNTRY=v_FetchInvoice_tab (idx).final_dest_ctry_id and INSTR(','||lv_vat_v0_applicable_dest_ctry||',',','||v_FetchInvoice_tab (idx).final_dest_ctry_id||',')>0
+                    and cost_type_id=(SELECT COST_TYPE_ID FROM T_INB_INV_BL_LINE_ITEM where inv_id=v_FetchInvoice_tab (idx).inv_id and rownum<=1));
+
+            select tax_id into lv_cl_tax_id from t_taxcode where tax_code=
+                    (select tax_code from t_tax_validation where DESTINATION_COUNTRY=v_FetchInvoice_tab (idx).final_dest_ctry_id and INSTR(','||lv_vat_v0_applicable_dest_ctry||',',','||v_FetchInvoice_tab (idx).final_dest_ctry_id||',')>0
+                    and cost_type_id=(SELECT COST_TYPE_ID FROM t_inb_inv_cont_line_item where inv_id=v_FetchInvoice_tab (idx).inv_id and rownum<=1));
+			*/dbms_output.put_line('lv_bl_tax_id:'||lv_bl_tax_id||'lv_cl_tax_id:'||lv_cl_tax_id);
+           	/* Updating Tax derived based on ServiceProviderCtry , OriginCtry , FinalDestCtry for the invoices that are met with legal requirements */
+            dbms_output.put_line('lv_cl_tax_id:'||lv_cl_tax_id);
+                IF v_FetchInvoice_tab (idx).ORIGIN_PORT_ID IS NOT NULL and lv_tax_id is null THEN
+                dbms_output.put_line('tax_coe 510');
+					UPDATE 	t_inb_invoice
+					SET 	tax_id = /*(case when lv_bl_tax_id is not null then lv_bl_tax_id
+                                          when lv_cl_tax_id is not null then lv_cl_tax_id
+                                          else */(SELECT tax_id FROM t_tax_code_map taxcode WHERE  vendor_estd_id = srv_prvdr_ctry_id
+                                                    AND ship_from_id = origin_ctry_id AND ship_to_id = final_dest_ctry_id)
+                                                    --end)
+					WHERE   inv_id = v_FetchInvoice_tab (idx).inv_id;
+                    dbms_output.put_line('tax_coe 518');
+				ELSIF lv_tax_id is null THEN
+                dbms_output.put_line('tax_coe 519');
+					UPDATE 	t_inb_invoice
+					SET 	tax_id = /*(case when lv_bl_tax_id is not null then lv_bl_tax_id
+                                          when lv_cl_tax_id is not null then lv_cl_tax_id
+                                          else*/ (SELECT tax_id FROM t_tax_code_map taxcode WHERE  vendor_estd_id = srv_prvdr_ctry_id
+                                                    AND ship_from_id IN (SELECT origin_ctry_id FROM t_inb_inv_so WHERE inv_id = v_FetchInvoice_tab (idx).inv_id )
+                                                    AND ship_to_id = final_dest_ctry_id
+                                                    AND ROWNUM=1)
+                                                    --end)
+					WHERE   inv_id = v_FetchInvoice_tab (idx).inv_id;
+                  --  dbms_output.put_line('tax_coe 518');
+				END IF;
+
+				/* Finding the TaxID updated to Invoice */
+				SELECT  tax_id  INTO v_tax_id_updated
+				FROM 	t_inb_invoice
+				WHERE   inv_id = v_FetchInvoice_tab (idx).inv_id;
+			dbms_output.put_line('v_tax_id_updated:::' ||v_tax_id_updated);
+				/* Finding the TaxID for Reverse Tax*/
+				SELECT 	tax_id INTO v_tax_id_rw
+				FROM 	t_taxcode
+				WHERE 	tax_code = pkg_common_util.v_inb_reverse_tax_code;
+			--dbms_output.put_line('pkg_common_util.v_inb_reverse_tax_code:::' ||pkg_common_util.v_inb_reverse_tax_code);
+			dbms_output.put_line('v_tax_id_rw:::' ||v_tax_id_rw);
+				/* Matching the VatSentenceID based on ServiceProviderCtry */
+				SELECT 	COUNT (1) INTO v_VatSentenceMatch
+				FROM 	t_vat_sentence_code_map
+				WHERE   country_id =  v_fetchinvoice_tab (idx).srv_prvdr_ctry_id
+						AND vat_sentence_id = v_FetchInvoice_tab (idx).vat_sentence_id;
+			--dbms_output.put_line('v_fetchinvoice_tab (idx).srv_prvdr_ctry_id:::' ||v_fetchinvoice_tab (idx).srv_prvdr_ctry_id);
+			--dbms_output.put_line('v_FetchInvoice_tab (idx).vat_sentence_id:::' ||v_FetchInvoice_tab (idx).vat_sentence_id);
+			dbms_output.put_line('v_VatSentenceMatch:::' ||v_VatSentenceMatch);
+				SELECT 	key_value INTO v_sentence_id_chk
+				FROM 	t_fia_config
+				WHERE 	key_name = pkg_common_util.v_inb_inv_vatsentence_key;
+				--dbms_output.put_line('pkg_common_util.v_inb_inv_vatsentence_key:::' ||pkg_common_util.v_inb_inv_vatsentence_key);
+				--dbms_output.put_line('v_sentence_id_chk:::' ||v_sentence_id_chk);
+				dbms_output.put_line('v_sentence_id_chk:'||v_sentence_id_chk||' v_tax_id_updated:'||v_tax_id_updated);
+				  /*Update SpecialTax if VatSentence is not matching when TaxCode is ReverseTax or Null     */
+				IF (((v_tax_id_updated = v_tax_id_rw) AND (v_VatSentenceMatch = pkg_common_util.v_not_matched)
+					AND (v_sentence_id_chk = pkg_common_util.v_y_status)) OR v_tax_id_updated IS NULL)
+				THEN
+                dbms_output.put_line('update in 569');
+					UPDATE 	t_inb_invoice
+					SET 	tax_id =  pkg_common_util.v_special_tax_id,
+							validation_notes = LTRIM(validation_notes ||' |'||lv_rev_err_msg,' |'),
+							payment_block = pkg_common_util.v_inb_default_payment_block
+					WHERE 	INV_ID = v_FetchInvoice_tab (idx).inv_id;
+
+                    pkg_common_util.pr_error_log
+                            (
+                                p_event_id        => v_event_id,
+                                p_invoice_no      => v_FetchInvoice_tab (idx).invoice_no,
+                                p_carrier_id      => v_FetchInvoice_tab (idx).carrier_id,
+                                p_error_type      => pkg_common_util.v_business_error,
+                                p_error_process   => pkg_common_util.v_inb_inv_verf_error_process,
+                                p_log_level       => 5,
+                                p_log_message     => lv_rev_err_msg||' v_tax_id_updated '||v_tax_id_updated
+                                                                    ||' v_tax_id_rw '||v_tax_id_rw
+                                                                    ||' v_VatSentenceMatch '||v_VatSentenceMatch
+                                                                    ||' v_sentence_id_chk '||v_sentence_id_chk,--SUBSTR ( SQLERRM || ' , ' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE (), 0, 300),--v_err_msg,
+                                p_created_by      => v_interface_name
+                            );
+				END IF;
+			END IF;
+
+			v_no_of_rec_proces := v_no_of_rec_proces + 1;
+
+			--dbms_output.put_line('-------------------------------------------------');
+		EXCEPTION
+			WHEN OTHERS THEN
+			v_err_msg := SQLERRM;
+			--log record into t_fia_error_log table for the failure records
+            dbms_output.put_line(dbms_utility.format_error_backtrace);
+			pkg_common_util.pr_error_log
+			(
+				p_event_id        => v_event_id,
+				p_invoice_no      => v_FetchInvoice_tab (idx).invoice_no,
+				p_carrier_id      => v_FetchInvoice_tab (idx).carrier_id,
+				p_error_type      => pkg_common_util.v_technical_error,
+				p_error_process   => pkg_common_util.v_inb_inv_verf_error_process,
+				p_log_level       => pkg_common_util.v_error_5,
+				p_log_message     => SUBSTR ( SQLERRM || ' , ' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE (), 0, 300),--v_err_msg,
+				p_created_by      => v_interface_name
+			);
+		END;
+
+		COMMIT;
+	END LOOP;
+
+	COMMIT;
+END LOOP;
+---------------------------------
+--creit not check for tax id
+---------------------------------
+/*BEGIN
+FOR i IN (  SELECT invoice_no,inv_id,carrier_id,reference_invoice_no,invoice_status,status,job_id,inv_version,service_provider_code,invoiced_cost,tax_id FROM t_inb_invoice inv
+				WHERE 	inv.job_id = p_job_id
+						AND inv_credit_note_indicator=pkg_common_util.v_credit_note_indicator
+						AND inv.inv_version = pkg_common_util.v_inb_inv_version_def
+						AND status NOT IN ( pkg_common_util.g_awaiting_ion_sts,pkg_common_util.g_po_missing_material_ctry,pkg_common_util.g_cost_split_err) --Status 241 is added as part of PRB0054482   --<<WAVE2 Requirement >>----
+						AND active_status = pkg_common_util.v_y_status
+						--PRB0053005 Excluding the invoices which are not having PDF from revalidation
+						AND invoice_file_name IS NOT NULL AND invoice_file_path IS NOT NULL
+			 )
+	LOOP
+    dbms_output.put_line('credit note tax_id loop');
+    lv_invoiced_status:=NULL;
+		lr_rec			  :=NULL;
+		lv_failed_reason  :=NULL;
+		BEGIN
+        SELECT * INTO lr_rec
+			FROM	t_inb_invoice inv
+			WHERE	inv.carrier_id				= i.carrier_id
+					AND inv.invoice_no 			= i.reference_invoice_no
+					AND inv.inv_version         = i.inv_version
+					AND inv.active_status  = pkg_common_util.v_y_status
+					AND inv_credit_note_indicator=pkg_common_util.v_inv_indicator
+					AND inv.service_provider_code	= i.service_provider_code
+					AND status >= pkg_common_util.v_inb_inv_matching_completed
+					AND NVL(inv.invoice_status,-1) NOT IN (-1,2)
+					AND status NOT IN ( pkg_common_util.g_awaiting_ion_sts,pkg_common_util.g_cost_split_err,pkg_common_util.g_po_missing_material_ctry);
+  dbms_output.put_line('lr_rec.tax_id:'||lr_rec.tax_id||'i.tax_id'||i.tax_id);
+ IF nvl(lr_rec.tax_id,0) <> nvl(i.tax_id,0)
+            THEN
+            lv_failed_reason:='Tax code is not matching';
+            lv_invoiced_status:=pkg_common_util.v_disputed_internal;
+            --Credit Note invoice updation
+		UPDATE t_inb_invoice inv
+		SET    status 			= pkg_common_util.v_inb_inv_matching_completed,
+			   invoice_status 	= lv_invoiced_status,
+			   modification_date 	= SYSDATE,
+			   last_modified_by	= gv_proc_name,
+			   is_cancelled_cn  = CASE WHEN lv_invoiced_status = pkg_common_util.v_auto_approved_status THEN pkg_common_util.v_y_status ELSE NULL END,
+			   error_message	= RTRIM(LTRIM(error_message||'|'||lv_failed_reason,'|'),'|'),
+			   error_status = pkg_common_util.v_y_status
+		WHERE 	inv.job_id = p_job_id
+				AND inv_credit_note_indicator=pkg_common_util.v_credit_note_indicator
+			    AND inv.inv_version = pkg_common_util.v_inb_inv_version_def
+				AND inv.inv_id = i.inv_id
+				AND active_status = pkg_common_util.v_y_status;
+		COMMIT;
+           END IF;
+
+ pkg_load_inbound_invoices.sp_notification_rec_insertion
+			  (
+				 pi_invoice_no				=> i.invoice_no,
+				 pi_carrier_id				=> i.carrier_id,
+				 pi_notification_category	=> pkg_common_util.v_inb_inv_dispute_internal,
+				 pi_notification_reason		=> lv_failed_reason,
+				 pi_market_user_id			=> 108
+			  );
+
+
+		EXCEPTION
+			WHEN OTHERS THEN
+            dbms_output.put_line(dbms_utility.format_error_backtrace);
+				lv_invoiced_status:=pkg_common_util.v_disputed_internal;
+				lv_failed_reason:='Matching Reference Invoice with Service Provider combination does not exist';
+
+		END;
+    	--END RFC140
+ dbms_output.put_line('credit note tax_id loop before update');
+
+ dbms_output.put_line('credit note tax_id loop after update');
+    END LOOP;
+    EXCEPTION
+			WHEN OTHERS THEN
+            dbms_output.put_line(dbms_utility.format_error_backtrace);
+        END;*/
+/* Deriving VendorNo. based on VendorName , DestCtryId, ServiceProviderCity and CurrencyId */
+--CR98
+/*OPEN cur_service_provider_code;
+LOOP
+	FETCH cur_service_provider_code BULK COLLECT INTO nt_service_provider_code_type LIMIT 100;
+	EXIT WHEN nt_service_provider_code_type.COUNT =0;
+
+	BEGIN
+		FORALL i IN nt_service_provider_code_type.FIRST..nt_service_provider_code_type.COUNT SAVE EXCEPTIONS
+		UPDATE 	t_inb_invoice inv
+		SET 	service_provider_code = NVL(fn_derive_vendor_no (inv.service_provider,inv.final_dest_ctry_id,inv.srv_prvdr_city_id,inv.currency_id),pkg_load_inbound_invoices.gv_def_vendor_no)
+		WHERE   rowid = nt_service_provider_code_type(i).rowids
+				AND inv_id = nt_service_provider_code_type(i).inv_id;
+		COMMIT;
+	EXCEPTION
+		WHEN OTHERS THEN
+			NULL;
+	END;
+END LOOP;*/
+
+  /* Deriving SCBid based on vendorCode , OriginCtryId and FinalDestCtryId */
+UPDATE t_inb_invoice inv
+SET scb_id = (SELECT scb_id
+			  FROM 	 t_scb_map smap
+			  WHERE  vendor_no = inv.service_provider_code
+					 AND ship_from_ctry_id = inv.origin_ctry_id
+					 AND ship_to_ctry_id = inv.final_dest_ctry_id
+			  )
+WHERE  invoice_status IN (pkg_common_util.v_invoice_approved,pkg_common_util.v_auto_approved_status)
+		AND status = pkg_common_util.v_inb_inv_legalCheck_start
+		AND active_status = pkg_common_util.v_y_status
+		AND inv_version = pkg_common_util.v_inb_inv_version_def
+		--PRB0053005 Excluding the invoices which are not having PDF from revalidation
+		AND invoice_file_name IS NOT NULL AND invoice_file_path IS NOT NULL;
+
+--Tax code exists or not in T_TAXCODE table before sending to Publish --<<WAVE2 Requirement>>
+FOR tax_check IN (
+		SELECT inv_id,tax_level,material_tax_code
+		FROM   t_inb_invoice
+		WHERE  job_id = p_job_id
+			   AND status = pkg_common_util.v_inb_inv_legalCheck_start
+			   AND active_status = pkg_common_util.v_y_status
+			   AND inv_version = pkg_common_util.v_inb_inv_version_def
+			   AND tax_level IN ('H','I')
+			   --PRB0053005 Excluding the invoices which are not having PDF from revalidation
+			   --RFC 195 : Including receiver and destination countries AE and ZA
+			   AND invoice_file_name IS NOT NULL AND invoice_file_path IS NOT NULL
+			   AND INSTR(','||lv_tax_check_ctry||',',','||dest_ctry_id||',')>0
+			   AND INSTR(','||lv_tax_check_ctry||',',','||receiver_ctry_id||',')>0
+			   AND dest_ctry_id = receiver_ctry_id
+)
+LOOP
+	BEGIN
+		lv_tax_exist_check:=0;
+
+		IF tax_check.tax_level = 'H' THEN
+			--If tax code exists then it will return 1 otherwise 0, non exist case we have to update the status
+			SELECT COUNT(1) INTO lv_tax_exist_check
+			FROM   t_taxcode
+			WHERE  tax_code = tax_check.material_tax_code;
+
+			IF lv_tax_exist_check <> 0 THEN
+				lv_tax_exist_check:=0;
+			ELSE
+				lv_tax_exist_check:=1;
+			END IF;
+
+		ELSE
+			--If tax code does not exist then it will return non zero
+			SELECT COUNT(1) INTO lv_tax_exist_check
+			FROM
+			(
+				SELECT  cont.material_tax_code
+				FROM 	t_inb_inv_cont_line_item cont
+				WHERE   cont.inv_id = tax_check.inv_id
+				AND NOT EXISTS (SELECT 1 FROM t_taxcode tax WHERE tax.tax_code = cont.material_tax_code)
+				UNION ALL
+				SELECT  cont.material_tax_code
+				FROM 	t_inb_inv_bl_line_item cont
+				WHERE   cont.inv_id = tax_check.inv_id
+				AND NOT EXISTS (SELECT 1 FROM t_taxcode tax WHERE tax.tax_code = cont.material_tax_code)
+			);
+		END IF;
+	EXCEPTION
+		WHEN OTHERS THEN
+			lv_tax_exist_check:=1;
+	END;
+
+	IF lv_tax_exist_check = 1 THEN
+		UPDATE t_inb_invoice
+		SET    status = pkg_common_util.g_taxcode_check_failed,
+			   failed_reason = pkg_common_util.v_taxcode_failed_reason,
+			   error_message = pkg_common_util.v_taxcode_failed_reason,
+			   error_status = pkg_common_util.v_y_status,--PRB0052468
+			   invoice_status=pkg_common_util.v_disputed_internal
+		WHERE  inv_id = tax_check.inv_Id
+			   AND job_id = p_job_id
+			   AND status = pkg_common_util.v_inb_inv_legalCheck_start
+			   AND active_status = pkg_common_util.v_y_status
+			   AND inv_version = pkg_common_util.v_inb_inv_version_def
+			   AND tax_level IN ('H','I') ;
+		COMMIT;
+	END IF;
+END LOOP;
+
+UPDATE t_inb_invoice inv
+	 SET status = pkg_common_util.v_ilti_publish_start,
+		 modification_date = SYSDATE,
+		 last_modified_by = v_last_modified_by
+	 WHERE     invoice_status IN
+				(pkg_common_util.v_invoice_approved,
+				 pkg_common_util.v_auto_approved_status)
+		 AND status = pkg_common_util.v_inb_inv_legalCheck_start
+		 AND active_status = pkg_common_util.v_y_status
+		 AND inv_version = pkg_common_util.v_inb_inv_version_def
+		 --PRB0053005 Excluding the invoices which are not having PDF from revalidation
+		 AND invoice_file_name IS NOT NULL AND invoice_file_path IS NOT NULL;
+	COMMIT;
+
+
+--As part of RFC 182, this check has been moved to PKG_INB_INV_COST_CALCULATION
+  /* Updating the final status of Legal Verification
+	 Updating the status to processing error if VendorCode ( Service_Provider_code ) is not updated
+	 Updating the status to Ready for Ilti Publish if VendorCode is updated */
+  --CR98	 if default vendor is tagged also mark it as vendor data is missed
+ /* UPDATE t_inb_invoice inv
+	 SET status =
+			DECODE (service_provider_code,
+					NULL, pkg_common_util.v_inb_inv_legalCheck_error,
+					pkg_load_inbound_invoices.gv_def_vendor_no,pkg_common_util.v_inb_inv_legalCheck_error,
+					pkg_common_util.v_ilti_publish_start),
+		 failed_reason = DECODE (service_provider_code,
+					NULL,  REPLACE(pkg_common_util.v_legalcheck_failed_reason,'XX',service_provider),
+					pkg_load_inbound_invoices.gv_def_vendor_no, REPLACE(pkg_common_util.v_legalcheck_failed_reason,'XX',service_provider),failed_reason),--PRB0052468
+		 modification_date = SYSDATE,
+		 last_modified_by = v_last_modified_by,
+		 error_status = DECODE(service_provider_code,NULL,pkg_common_util.v_y_status,error_status,pkg_load_inbound_invoices.gv_def_vendor_no,pkg_common_util.v_y_status),
+		 error_message = LTRIM(DECODE(service_provider_code,NULL,error_message||'|Vendor Name to Vendor Number mapping not found',
+		 pkg_load_inbound_invoices.gv_def_vendor_no,error_message||'|Vendor Name to Vendor Number mapping not found',error_message),'|')
+   WHERE     invoice_status IN
+				(pkg_common_util.v_invoice_approved,
+				 pkg_common_util.v_auto_approved_status)
+		 AND status = pkg_common_util.v_inb_inv_legalCheck_start
+		 AND active_status = pkg_common_util.v_y_status
+		 AND inv_version = pkg_common_util.v_inb_inv_version_def
+		 --PRB0053005 Excluding the invoices which are not having PDF from revalidation
+		 AND invoice_file_name IS NOT NULL AND invoice_file_path IS NOT NULL;
+	COMMIT;
+
+/*  --Service Provider Number is missed then send the notification if configured in error list (340)
+  --Send notifications to FSS Team and In CC (FIP IT SUPPORT and FIP Support)
+  --//6.10.1 Send notification to Carriers
+	IF INSTR(lv_config_error_codes,pkg_common_util.v_inb_inv_legalCheck_error)>0 THEN
+		FOR legal IN (SELECT invoice_no,carrier_id,
+					  service_provider,
+					  fn_get_common_description(final_dest_ctry_id,'COUNTRY') country ,
+					  fn_get_common_description(currency_id,'CURRENCY_CODE') currency,
+					  fn_get_column_descriptions('T_LOCATION_CODE','LOCATION_ID',srv_prvdr_city_id) city
+					  FROM t_inb_invoice WHERE job_id = p_job_id AND status = pkg_common_util.v_inb_inv_legalCheck_error
+													AND invoice_file_name IS NOT NULL AND invoice_file_path IS NOT NULL)--PRB0053005 Excluding the invoices which are not having PDF from revalidation
+		LOOP
+
+			pkg_load_inbound_invoices.sp_notification_rec_insertion
+			(
+				pi_invoice_no				=> legal.invoice_no,
+				pi_carrier_id				=> legal.carrier_id,
+				pi_notification_category	=> pkg_common_util.v_inb_legal_cat,
+				pi_notification_reason		=> pkg_common_util.v_inb_legal_processing_error||' Vendor <'||legal.service_provider||'>, City<'||legal.city||'>, Country<'||legal.country||'>, Currency<'||legal.currency||'>  combination in this invoice.',
+				pi_market_user_id			=> 7 --pkg_load_inbound_invoices.fn_get_carrier_assigned_roleid(legal.carrier_id)
+			);
+		END LOOP;
+	END IF;*/
+
+
+  -- Updating the event as completed
+  pkg_common_util.pr_event_log (
+	 p_event_id           => v_event_id,
+	 p_process_id         => v_process_id,
+	 p_proc_name          => v_procedure_name,
+	 p_no_of_rec_proce    => v_no_of_rec_proces,
+	 p_status             => pkg_common_util.v_status_end,
+	 p_process_name       => v_interface_name,
+	 p_last_modified_by   => v_last_modified_by);
+EXCEPTION
+  WHEN OTHERS
+  THEN
+	 -- Updating the event as error
+	 pkg_common_util.pr_event_log (
+		p_event_id           => v_event_id,
+		p_process_id         => v_process_id,
+		p_proc_name          => v_procedure_name,
+		p_no_of_rec_proce    => v_no_of_rec_proces,
+		p_error_message      => dbms_utility.format_error_backtrace||' '||SQLERRM,
+		p_status             => pkg_common_util.v_status_error,
+		p_process_name       => v_interface_name,
+		p_last_modified_by   => v_last_modified_by);
+END pr_inv_final_processing;
+END PKG_INB_INV_LEGAL_VERIFICATION;

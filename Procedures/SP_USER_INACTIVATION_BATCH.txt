@@ -1,0 +1,20 @@
+create or replace PROCEDURE SP_USER_INACTIVATION_BATCH
+IS 
+BEGIN 
+	UPDATE 	T_USER SET ACTIVE_STATUS='N',last_modified_by='DB_SCHEDULER_JOB'
+	WHERE 	ACTIVE_STATUS='Y'
+			AND LAST_LOGIN<SYSDATE-180 
+			AND last_name NOT IN ('carrier','Support')
+            AND user_id in (
+                SELECT ur.user_id
+                FROM t_user_roles_map ur
+                where ur.role_id not IN (SELECT g.role_id
+                                         FROM t_groups g
+                                         where g.role like 'carrier_%'
+                                        )
+            );
+	COMMIT;		
+EXCEPTION 
+	WHEN OTHERS THEN 
+		NULL;
+END SP_USER_INACTIVATION_BATCH;

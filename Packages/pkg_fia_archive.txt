@@ -1,0 +1,15 @@
+create or replace PACKAGE PKG_FIA_ARCHIVE
+IS
+   /***************************************************************************************************************************************************
+         NAME:       PKG_FIA_ARCHIVE
+         PURPOSE:    To publish the shipment, simulation and invoice data from FIA main tables to Archive tables
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------        -----------------------
+         1.0        12/03/2014                 Suneeja           CREATED THIS PACKAGE SPEC.
+      ****************************************************************************************************************************************************/
+
+   PROCEDURE PR_ARCHIVE_TBLS_DEL;
+
+   PROCEDURE PR_ARCHIVE;
+END;

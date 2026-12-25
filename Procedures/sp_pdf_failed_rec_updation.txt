@@ -1,0 +1,134 @@
+create or replace PROCEDURE sp_pdf_failed_rec_updation
+IS
+	v_count             NUMBER;
+	v_batch_proc_name   VARCHAR2 (30);
+	v_batch_event_id    NUMBER;
+	v_enable_flag       VARCHAR2 (2);
+	v_status_flag       VARCHAR2 (2);
+	v_batch_job_id		NUMBER:=26;
+	v_process_id		NUMBER;
+BEGIN
+	v_batch_proc_name := 'SP_PDF_FAILED_REC_UPDATION';
+	v_batch_event_id := sq_event_id.NEXTVAL;
+	v_process_id := sq_job_id.NEXTVAL;
+
+	-- Get the status
+	v_status_flag := pkg_common_util.fn_check_job (v_batch_job_id);
+
+	-- Get the enable flag
+	v_enable_flag := pkg_common_util.fn_enable_flag (v_batch_job_id);
+
+	IF v_enable_flag = pkg_common_util.v_y_status THEN
+		IF v_status_flag = pkg_common_util.v_n_status THEN
+			--This will mark the job status to Y before start
+			pkg_common_util.pr_update_start_t_job
+			(
+				v_batch_job_id,
+				pkg_common_util.v_y_status
+			);
+
+			-- Get the count from invoice pdf check failed records
+			SELECT COUNT (*)
+			INTO v_count
+			FROM t_inb_invoice
+			WHERE status = 222
+			AND inv_version = pkg_common_util.v_inb_inv_version_def;
+
+			-- If count is 0, no records exists to main table for pdf check
+			IF v_count = 0 THEN
+				-- if no invoice available to process, log the event in t_fia_event_log table
+				pkg_common_util.pr_event_log
+				(
+					p_event_id          => v_batch_event_id,
+					p_process_id        => v_process_id,
+					p_proc_name         => v_batch_proc_name,
+					p_no_of_rec_proce   => 0,
+					p_status            => pkg_common_util.v_no_records_to_process,
+					p_process_name      => v_batch_proc_name
+				);
+			ELSE
+				-- log event into t_fia_event_log table with Started status
+				pkg_common_util.pr_event_log
+				(
+					p_event_id          => v_batch_event_id,
+					p_process_id        => v_process_id,
+					p_proc_name         => v_batch_proc_name,
+					p_no_of_rec_proce   => 0,
+					p_status            => pkg_common_util.v_status_start,
+					p_process_name      => v_batch_proc_name
+				);
+
+				-- update status to 210 in invoice main tables
+				UPDATE t_inb_invoice
+				SET status = pkg_common_util.v_inb_inv_load_to_final_comp,
+				modification_date = SYSDATE,
+				last_modified_by = v_batch_proc_name
+				WHERE status = 222
+				AND inv_version = pkg_common_util.v_inb_inv_version_def;
+
+				COMMIT;
+
+			END IF;
+
+			--This will mark the job status to N, once the loading is completed
+			pkg_common_util.pr_update_t_job
+			(
+				v_batch_job_id,
+				pkg_common_util.v_n_status
+			);
+		ELSE
+		--This will log in the event log that the job is already running
+			pkg_common_util.pr_event_log
+			(
+				p_event_id          => v_batch_event_id,
+				p_process_id        => v_process_id,
+				p_proc_name         => v_batch_proc_name,
+				p_no_of_rec_proce   => 0,
+				p_status            => pkg_common_util.v_status_running,
+				p_process_name      => v_batch_proc_name
+			);
+		END IF;
+	ELSE
+	-- if job enable flag is N this will log in the t_fia_event_log table that the job is disabled
+		pkg_common_util.pr_event_log
+		(
+			p_event_id          => v_batch_event_id,
+			p_process_id        => v_process_id,
+			p_proc_name         => v_batch_proc_name,
+			p_no_of_rec_proce   => 0,
+			p_status            => pkg_common_util.v_status_job_disabled,
+			p_process_name      => v_batch_proc_name
+		);
+	END IF;
+
+	-- log event into t_fia_event_log table with Completed status
+	pkg_common_util.pr_event_log
+	(
+		p_event_id          => v_batch_event_id,
+		p_process_id        => v_process_id,
+		p_proc_name         => v_batch_proc_name,
+		p_no_of_rec_proce   => 0,
+		p_status            => pkg_common_util.v_status_end,
+		p_process_name      => v_batch_proc_name
+	);
+EXCEPTION
+WHEN OTHERS THEN
+	--v_err_msg := SQLERRM;
+	-- log record into t_fia_error_log table for the failure records
+	pkg_common_util.pr_error_log
+	(
+		p_event_id        => v_batch_event_id,
+		p_error_type      => pkg_common_util.v_technical_error,
+		p_error_process   => pkg_common_util.v_inb_err_process_inld,
+		p_log_level       => pkg_common_util.v_error_5,
+		p_log_message     => DBMS_UTILITY.FORMAT_ERROR_BACKTRACE,--v_err_msg,
+		p_created_by      => v_batch_proc_name
+	);
+
+	-- update current status back to N, when there is an exception during the loading
+	pkg_common_util.pr_update_t_job
+	(
+		v_batch_job_id,
+		pkg_common_util.v_n_status
+	);
+END;

@@ -1,0 +1,705 @@
+create or replace PACKAGE BODY     PKG_ONB_ION_ASSIGNMENT
+IS
+
+   v_procedure_name          VARCHAR2 (100):='PKG_ONB_ION_ASSIGNMENT';
+   c_status_start   CONSTANT VARCHAR2 (50) := 'STARTED';
+   c_status_comp    CONSTANT VARCHAR2 (50) := 'COMPLETED';
+   v_interface_name          VARCHAR2 (100) := 'PKG_ONB_ION_ASSIGNMENT';
+   v_last_modified_by        VARCHAR2 (30):='PKG_ONB_ION_ASSIGNMENT';
+   v_no_of_rec_proces        NUMBER := 0;
+   v_idx                     NUMBER;
+   v_errno                   NUMBER;
+   v_err_msg                 VARCHAR2 (4000);
+   v_warehouse_code          VARCHAR2 (20);
+   gv_default_ion_id         VARCHAR2(30):='99999999';
+   gv_default_rule_id         NUMBER:=9;
+       gv_unique_time_rec         VARCHAR2(40);
+	   gv_job_id				NUMBER;
+
+PROCEDURE pr_main_controller
+(
+    pi_start_date            IN         VARCHAR2,
+    pi_end_date                IN        VARCHAR2
+)
+/***************************************************************************************************************************************************
+       NAME:       pr_main_controller
+       PURPOSE:    1) Call all required procedures
+
+       REVISIONS:
+       VER            DATE                   AUTHOR             DESCRIPTION
+       ---------  ----------            ---------------     ------------------------------------
+       1.0       04/06/2016                 NARESH               CREATED THIS PACKAGE BODY.
+****************************************************************************************************************************************************/
+IS
+    v_main_event_id        NUMBER;
+    v_cnt                  NUMBER;
+    v_m_no_of_rec_proces   NUMBER;
+    lv_event_id                NUMBER:= sq_event_id.NEXTVAL;
+BEGIN
+    gv_unique_time_rec         :=TO_CHAR(SYSTIMESTAMP,'YYYYMMDDHH24MISSFF6');
+    v_m_no_of_rec_proces := 0;
+    v_no_of_rec_proces    :=0;
+	gv_job_id:=SQ_JOB_ID.nextval;
+    --Start Process
+    pkg_common_util.pr_event_log
+    (
+        p_event_id           => lv_event_id,
+        p_process_id         => gv_job_id,
+        p_proc_name          => 'PR_MAIN_CONTROLLER',
+        p_no_of_rec_proce    => v_no_of_rec_proces,
+        p_status             => c_status_start,
+        p_process_name       => v_interface_name,
+        p_error_message         => 'Start date:'||pi_start_date||' End Date:'||pi_end_date,
+        p_warehouse_code     => v_warehouse_code,
+        p_last_modified_by   => v_last_modified_by||'-'||gv_unique_time_rec
+    );
+
+    pr_ion_assignment(pi_start_date,pi_end_date);
+
+    pr_shipment_ion_update(pi_start_date,pi_end_date);
+
+    --End Process
+    pkg_common_util.pr_event_log
+    (
+         p_event_id           => lv_event_id,
+         p_process_id         => gv_job_id,
+         p_proc_name          => 'PR_MAIN_CONTROLLER',
+         p_no_of_rec_proce    => v_no_of_rec_proces,
+         p_status             => c_status_comp,
+         p_process_name       => v_interface_name,
+         p_error_message         => 'Start date:'||pi_start_date||' End Date:'||pi_end_date,
+         p_warehouse_code     => v_warehouse_code,
+         p_last_modified_by   => v_last_modified_by||'-'||gv_unique_time_rec
+    );
+
+EXCEPTION
+  WHEN OTHERS
+  THEN
+    v_err_msg :=SQLERRM || SUBSTR (DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, 1, 300);
+    pkg_common_util.pr_error_log
+    (
+        p_event_id        => lv_event_id,
+        p_error_type      => pkg_common_util.v_technical_error,
+        p_error_process   => pkg_common_util.v_error_process_shsm,
+        p_log_level       => pkg_common_util.v_error_5,
+        p_log_message     => v_err_msg,
+        p_created_by      => v_interface_name
+    );
+END pr_main_controller;
+
+/*-------------------------------------------------------------------------------
+   NAME:       pr_ion_assignment
+   PURPOSE:    1) Used to Update ION based on Rules
+
+   REVISIONS:
+   VER            DATE                   AUTHOR             DESCRIPTION
+   ---------  ----------            ---------------     ------------------------------------
+   1.0       04/06/2016                 NARESH               Procedure is created
+-------------------------------------------------------------------------------*/
+
+--create index idx_wms_order_status on t_wms_order(status);
+
+PROCEDURE pr_ion_assignment
+(
+    pi_start_date            IN         VARCHAR2,
+    pi_end_date                IN        VARCHAR2
+)
+IS
+    CURSOR cur_wm_order--(cur_start_date VARCHAR2,cur_end_date VARCHAR2)
+    IS
+    SELECT orders.rowid rowid_no,
+           orders.warehouse_id,
+           orders.customer_id,
+           orders.channel_code,
+           orders.sales_office,
+           shpment.shiptype_id,
+           shpment.to_country_id,
+           shpment.rowid ship_rowid_no
+    FROM   t_wms_order orders,
+           t_wms_shipments shpment
+    WHERE  --orders.status = pkg_common_util.v_orders_load_completed
+           --AND
+           shpment.pickup_date Between TO_DATE(pi_start_date,'DD/MM/YYYY') AND TO_DATE(pi_end_date,'DD/MM/YYYY')
+           AND orders.rule_id = 0
+           AND orders.wms_id IS NOT NULL
+           AND orders.active_status = pkg_common_util.v_y_status
+           AND orders.wms_id        = shpment.wms_id
+          -- AND orders.warehouse_id in (1,2,3,5,6,7)
+           --AND shpment.warehouse_id in (1,2,3,5,6,7)
+		   AND  orders.warehouse_id in (select war.warehouse_id from t_warehouse war where war.active_status='Y')
+           AND  shpment.warehouse_id in (select war.warehouse_id from t_warehouse  war where war.active_status='Y')          
+
+           AND shpment.active_status = pkg_common_util.v_y_status
+           --AND orders.wms_id in (9622763,9622763,9622766,9628734)
+          ;
+
+    TYPE ass_array_rowtype IS TABLE OF cur_wm_order%ROWTYPE INDEX BY PLS_INTEGER;
+
+    vass_array_rowtype   ass_array_rowtype;
+
+    TYPE ass_gl_acct IS TABLE OF VARCHAR2(100) INDEX BY PLS_INTEGER;
+
+    ass_gl_acct_type     ass_gl_acct;
+
+    lv_rule_id            NUMBER;
+    lv_ion                VARCHAR2(30);
+    lv_gl_acct_no        VARCHAR2(40);
+    lv_misc2_channel      VARCHAR2(100);
+    lv_event_id          NUMBER:= sq_event_id.NEXTVAL;
+    lv_count             NUMBER:=0;
+    lv_query             VARCHAR2(1000);
+BEGIN
+
+ pkg_common_util.pr_event_log
+    (
+        p_event_id           => lv_event_id,
+        p_process_id         => gv_job_id,
+        p_proc_name          => 'PR_ION_ASSIGNMENT',
+        p_no_of_rec_proce    => lv_count,
+        p_status             => c_status_start,
+        p_process_name       => v_interface_name,
+        p_warehouse_code     => v_warehouse_code,
+        p_last_modified_by   => v_last_modified_by||'-'||gv_unique_time_rec
+    );
+
+    --Assign gl acct information
+    FOR i IN (SELECT shiptype_id,gl_account
+              FROM t_gl_account_config WHERE active_status=pkg_common_util.v_y_status)
+    LOOP
+        BEGIN
+            ass_gl_acct_type(i.shiptype_id):=i.gl_account;
+        EXCEPTION
+            WHEN OTHERS THEN
+                NULL;
+        END;
+    END LOOP;
+   -- dbms_output.put_line('ok welcome');
+    --ION fetching start
+      OPEN cur_wm_order;--(pi_start_date,pi_end_date);
+
+      LOOP
+         FETCH cur_wm_order BULK COLLECT INTO vass_array_rowtype LIMIT 10000;
+
+         EXIT WHEN vass_array_rowtype.COUNT = 0;
+         lv_count:=vass_array_rowtype.COUNT+lv_count;
+         FOR i IN 1..vass_array_rowtype.COUNT
+         LOOP
+            lv_rule_id    :=NULL;
+            lv_ion        :=NULL;
+
+            BEGIN
+            --if shiptype is not exist in table
+                BEGIN
+                    lv_gl_acct_no:=ass_gl_acct_type(vass_array_rowtype(i).shiptype_id);
+                EXCEPTION
+                    WHEN OTHERS THEN
+                        --If exception occurs then assign default ion and rule id
+                        lv_ion         :=    gv_default_ion_id;
+                        lv_rule_id     := gv_default_rule_id;
+                        lv_gl_acct_no:= '999999';
+                END ;
+
+            --Rule1
+                IF lv_ion IS NULL THEN
+                    BEGIN
+                        -- SELECT ion INTO lv_ion
+                        -- FROM   t_ion_matrix
+                        -- WHERE  warehouse_id      = vass_array_rowtype(i).warehouse_id
+                               -- AND customer_nbr  = vass_array_rowtype(i).customer_id
+                               -- AND sales_org       = vass_array_rowtype(i).channel_code
+                               -- AND active_status = pkg_common_util.v_y_status
+                               -- AND rule_id = 1
+                               -- AND rownum = 1;
+
+                        lv_query:='SELECT ion,misc2_channel
+								   FROM (
+						            SELECT ion,misc2_channel,ROW_NUMBER() OVER (ORDER BY ion_matrix_id desc) rr
+                                    FROM   t_ion_matrix
+                                    WHERE  warehouse_id      = :1
+                                           AND customer_nbr  = :2
+                                           AND sales_org       = :3
+                                           AND active_status = '''||pkg_common_util.v_y_status||'''
+                                           AND rule_id = 1 )
+                                           WHERE rr = 1       ';
+                        EXECUTE IMMEDIATE lv_query INTO lv_ion,lv_misc2_channel USING vass_array_rowtype(i).warehouse_id,vass_array_rowtype(i).customer_id,vass_array_rowtype(i).channel_code;
+
+                        lv_rule_id:=1;
+                        --dbms_output.put_line('ok fine');
+                    EXCEPTION
+                        WHEN OTHERS THEN
+                            lv_ion:=NULL;
+                            --dbms_output.put_line('ok error '||substr(sqlerrm,1,200));
+                    END;
+                END IF;
+            --Rule2
+                IF lv_ion IS NULL THEN
+                    lv_rule_id:=NULL;
+                    BEGIN
+                        -- SELECT ion INTO lv_ion
+                        -- FROM   t_ion_matrix
+                        -- WHERE  warehouse_id = vass_array_rowtype(i).warehouse_id
+                               -- AND sales_org       = vass_array_rowtype(i).channel_code
+                               -- AND dest_country_id = vass_array_rowtype(i).to_country_id
+                               -- AND SUBSTR(sales_office,1,2)    = SUBSTR(vass_array_rowtype(i).sales_office,1,2)
+                               -- AND active_status   = pkg_common_util.v_y_status
+                               -- AND rule_id = 2
+                               -- AND rownum = 1                               ;
+                        lv_query:='SELECT ion,misc2_channel
+								   FROM (
+								   SELECT ion,misc2_channel,ROW_NUMBER() OVER (ORDER BY ion_matrix_id desc) rr
+                                    FROM   t_ion_matrix
+                                    WHERE  warehouse_id = :1
+                                           AND sales_org       = :2
+                                           AND dest_country_id = :3
+                                           AND SUBSTR(sales_office,1,2)    = :4
+                                           AND active_status   = '''||pkg_common_util.v_y_status||'''
+                                           AND rule_id = 2)
+                                           WHERE rr = 1     ';
+                        EXECUTE IMMEDIATE lv_query INTO lv_ion,lv_misc2_channel USING vass_array_rowtype(i).warehouse_id,vass_array_rowtype(i).channel_code,vass_array_rowtype(i).to_country_id,SUBSTR(vass_array_rowtype(i).sales_office,1,2);
+                        lv_rule_id:=2;
+
+                    EXCEPTION
+                        WHEN OTHERS THEN
+                            lv_ion:=NULL;
+                    END;
+                END IF;
+            --Rule3
+                IF lv_ion IS NULL THEN
+                    lv_rule_id:=NULL;
+                    BEGIN
+                        -- SELECT ion INTO lv_ion
+                        -- FROM   t_ion_matrix
+                        -- WHERE  warehouse_id = vass_array_rowtype(i).warehouse_id
+                               -- AND sales_org       = vass_array_rowtype(i).channel_code
+                               -- AND SUBSTR(sales_office,1,2)    = SUBSTR(vass_array_rowtype(i).sales_office,1,2)
+                               -- AND active_status   = pkg_common_util.v_y_status
+                               -- AND rule_id = 3
+                               -- AND rownum = 1
+                               -- ;
+                        lv_query:='SELECT ion,misc2_channel
+								   FROM (SELECT ion,misc2_channel,ROW_NUMBER() OVER (ORDER BY ion_matrix_id desc) rr
+                                    FROM   t_ion_matrix
+                                    WHERE  warehouse_id = :1
+                                           AND sales_org       = :2
+                                           AND SUBSTR(sales_office,1,2)    = :3
+                                           AND active_status   = '''||pkg_common_util.v_y_status||'''
+                                           AND rule_id = 3)
+                                           WHERE rr = 1    ';
+
+                        EXECUTE IMMEDIATE lv_query INTO lv_ion,lv_misc2_channel USING vass_array_rowtype(i).warehouse_id,vass_array_rowtype(i).channel_code,SUBSTR(vass_array_rowtype(i).sales_office,1,2);
+                        lv_rule_id:=3;
+
+                    EXCEPTION
+                        WHEN OTHERS THEN
+                            lv_ion:=NULL;
+                    END;
+                END IF;
+
+            --Rule4
+                IF lv_ion IS NULL THEN
+                    lv_rule_id:=NULL;
+                    BEGIN
+                        -- SELECT ion INTO lv_ion
+                        -- FROM   t_ion_matrix
+                        -- WHERE  warehouse_id = vass_array_rowtype(i).warehouse_id
+                               -- AND dest_country_id = vass_array_rowtype(i).to_country_id
+                               -- AND SUBSTR(sales_office,1,2)    = SUBSTR(vass_array_rowtype(i).sales_office,1,2)
+                               -- AND active_status   = pkg_common_util.v_y_status
+                               -- AND rule_id = 4
+                               -- AND rownum = 1
+                               -- ;
+                        lv_query:='SELECT ion,misc2_channel
+								   FROM ( SELECT ion,misc2_channel ,ROW_NUMBER() OVER (ORDER BY ion_matrix_id desc) rr
+                                    FROM   t_ion_matrix
+                                    WHERE  warehouse_id = :1
+                                           AND dest_country_id = :2
+                                           AND SUBSTR(sales_office,1,2)    = :3
+                                           AND active_status   = '''||pkg_common_util.v_y_status||'''
+                                           AND rule_id = 4)
+                                           WHERE rr = 1    ';
+                        EXECUTE IMMEDIATE lv_query INTO lv_ion,lv_misc2_channel USING vass_array_rowtype(i).warehouse_id,vass_array_rowtype(i).to_country_id,SUBSTR(vass_array_rowtype(i).sales_office,1,2);
+
+                        lv_rule_id:=4;
+
+                    EXCEPTION
+                        WHEN OTHERS THEN
+                            lv_ion:=NULL;
+                    END;
+                END IF;
+            --Rule5
+                IF lv_ion IS NULL THEN
+                    lv_rule_id:=NULL;
+                    BEGIN
+                        -- SELECT ion INTO lv_ion
+                        -- FROM   t_ion_matrix
+                        -- WHERE  warehouse_id = vass_array_rowtype(i).warehouse_id
+                               -- AND SUBSTR(sales_office,1,2)    = SUBSTR(vass_array_rowtype(i).sales_office,1,2)
+                               -- AND active_status   = pkg_common_util.v_y_status
+                               -- AND rule_id = 5
+                               -- AND rownum = 1;
+                        lv_query:='SELECT ion,misc2_channel
+								   FROM (SELECT ion,misc2_channel ,ROW_NUMBER() OVER (ORDER BY ion_matrix_id desc) rr
+                                  FROM   t_ion_matrix
+                                    WHERE  warehouse_id = :1
+                                           AND SUBSTR(sales_office,1,2)    = :2
+                                           AND active_status   = '''||pkg_common_util.v_y_status||'''
+                                           AND rule_id = 5)
+                                           WHERE rr = 1    ';
+                        EXECUTE IMMEDIATE lv_query INTO lv_ion,lv_misc2_channel USING vass_array_rowtype(i).warehouse_id,SUBSTR(vass_array_rowtype(i).sales_office,1,2);
+                        lv_rule_id:=5;
+
+                    EXCEPTION
+                        WHEN OTHERS THEN
+                            lv_ion:=NULL;
+                    END;
+                END IF;
+
+            --Rule6
+                IF lv_ion IS NULL THEN
+                    BEGIN
+                        -- SELECT ion INTO lv_ion
+                        -- FROM   t_ion_matrix
+                        -- WHERE  warehouse_id = vass_array_rowtype(i).warehouse_id
+                               -- AND sales_org       = vass_array_rowtype(i).channel_code
+                               -- AND dest_country_id = vass_array_rowtype(i).to_country_id
+                               -- AND active_status   = pkg_common_util.v_y_status
+                               -- AND rule_id = 6
+                               -- AND rownum = 1
+                               -- ;
+                        lv_query:='SELECT ion,misc2_channel
+								   FROM (SELECT ion,misc2_channel,ROW_NUMBER() OVER (ORDER BY ion_matrix_id desc) rr
+                                    FROM   t_ion_matrix
+                                    WHERE  warehouse_id = :1
+                                           AND sales_org       = :2
+                                           AND dest_country_id = :3
+                                           AND active_status   = '''||pkg_common_util.v_y_status||'''
+                                           AND rule_id = 6)
+                                           WHERE rr = 1                           ';
+                        EXECUTE IMMEDIATE lv_query INTO lv_ion,lv_misc2_channel USING vass_array_rowtype(i).warehouse_id,vass_array_rowtype(i).channel_code,vass_array_rowtype(i).to_country_id ;
+                        lv_rule_id:=6;
+
+                    EXCEPTION
+                        WHEN OTHERS THEN
+                            lv_ion:=NULL;
+                    END;
+                END IF;
+
+            --Rule7
+                IF lv_ion IS NULL THEN
+                    lv_rule_id:=NULL;
+                    BEGIN
+                        -- SELECT ion INTO lv_ion
+                        -- FROM   t_ion_matrix
+                        -- WHERE  warehouse_id = vass_array_rowtype(i).warehouse_id
+                               -- AND sales_org       = vass_array_rowtype(i).channel_code
+                               -- AND active_status   = pkg_common_util.v_y_status
+                               -- AND rule_id = 7
+                               -- AND rownum = 1;
+                        lv_query:='SELECT ion,misc2_channel
+								   FROM (SELECT ion,misc2_channel,ROW_NUMBER() OVER (ORDER BY ion_matrix_id desc) rr
+                                    FROM   t_ion_matrix
+                                    WHERE  warehouse_id = :1
+                                           AND sales_org       = :2
+                                           AND active_status   = '''||pkg_common_util.v_y_status||'''
+                                           AND rule_id = 7)
+                                           WHERE rr = 1    ';
+                        EXECUTE IMMEDIATE lv_query INTO lv_ion,lv_misc2_channel USING vass_array_rowtype(i).warehouse_id,vass_array_rowtype(i).channel_code;
+
+                        lv_rule_id:=7;
+
+                    EXCEPTION
+                        WHEN OTHERS THEN
+                            lv_ion:=NULL;
+                    END;
+                END IF;
+
+            --Rule8
+                IF lv_ion IS NULL THEN
+                    lv_rule_id:=NULL;
+                    BEGIN
+                        -- SELECT ion INTO lv_ion
+                        -- FROM   t_ion_matrix
+                        -- WHERE  warehouse_id = vass_array_rowtype(i).warehouse_id
+                               -- AND dest_country_id = vass_array_rowtype(i).to_country_id
+                               -- AND active_status   = pkg_common_util.v_y_status
+                               -- AND rule_id = 8
+                               -- AND rownum = 1;
+                        lv_query:=' SELECT ion,misc2_channel
+								   FROM (SELECT ion,misc2_channel,ROW_NUMBER() OVER (ORDER BY ion_matrix_id desc) rr
+                                    FROM   t_ion_matrix
+                                    WHERE  warehouse_id = :1
+                                           AND dest_country_id = :2
+                                           AND active_status   = '''||pkg_common_util.v_y_status||'''
+                                           AND rule_id = 8)
+                                           WHERE rr = 1    ';
+                        EXECUTE IMMEDIATE lv_query INTO lv_ion,lv_misc2_channel USING vass_array_rowtype(i).warehouse_id,vass_array_rowtype(i).to_country_id ;
+                        lv_rule_id:=8;
+
+                    EXCEPTION
+                        WHEN OTHERS THEN
+                            lv_ion:=NULL;
+                    END;
+                END IF;
+
+            --Rule9 --need to discuss
+                IF lv_ion IS NULL THEN
+                    lv_ion        :=    gv_default_ion_id;
+                    lv_rule_id    :=  gv_default_rule_id;
+                    lv_gl_acct_no:= '999999';
+                END IF;
+
+            EXCEPTION
+                WHEN OTHERS THEN
+                    lv_ion        :=    gv_default_ion_id;
+                    lv_rule_id    :=  gv_default_rule_id;
+            END;
+
+            UPDATE t_wms_order
+            SET    Internal_order_no    = CASE WHEN UPPER(lv_misc2_channel)='STOCK' THEN '510027'||lv_ion ELSE lv_gl_acct_no||lv_ion END,
+                   rule_id              = lv_rule_id,
+                   modification_date    = SYSDATE,
+                   status               = 300,
+                   last_modified_by     = v_procedure_name
+            WHERE  rowid   = vass_array_rowtype(i).rowid_no;
+            COMMIT;
+
+         END LOOP;
+
+      END LOOP;
+      CLOSE cur_wm_order;
+     pkg_common_util.pr_event_log
+        (
+            p_event_id           => lv_event_id,
+            p_process_id         => gv_job_id,
+            p_proc_name          => 'PR_ION_ASSIGNMENT',
+            p_no_of_rec_proce    => lv_count,
+            p_status             => c_status_comp,
+            p_process_name       => v_interface_name,
+            p_warehouse_code     => v_warehouse_code,
+            p_last_modified_by   => v_last_modified_by||'-'||gv_unique_time_rec
+        );
+
+        v_no_of_rec_proces:=lv_count;
+
+EXCEPTION
+    WHEN OTHERS THEN
+        dbms_output.put_line('ok error outside '||substr(sqlerrm,1,200));
+    pkg_common_util.pr_error_log
+    (
+        p_event_id        => lv_event_id,
+        p_error_type      => pkg_common_util.v_technical_error,
+        p_error_process   => pkg_common_util.v_error_process_shsm,
+        p_log_level       => pkg_common_util.v_error_5,
+        p_log_message     => SQLERRM || SUBSTR (DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, 1, 300),
+        p_created_by      => v_interface_name
+    );
+END pr_ion_assignment;
+
+/*-------------------------------------------------------------------------------
+   NAME:       pr_shipment_ion_update
+   PURPOSE:    1) Used to update the ION update based on orders
+
+   REVISIONS:
+   VER            DATE                   AUTHOR             DESCRIPTION
+   ---------  ----------            ---------------     ------------------------------------
+   1.0       04/06/2016                 NARESH               Procedure is created.
+-------------------------------------------------------------------------------*/
+PROCEDURE pr_shipment_ion_update
+(
+    pi_start_date            IN         VARCHAR2,
+    pi_end_date                IN        VARCHAR2
+)
+IS
+    CURSOR shipment_cur
+    IS
+    SELECT /*+parallel(2)*/ shp.rowid shpment_rowid,
+           Min(shp.internal_order_no) shipment_ion,
+           Min(orders.internal_order_no) order_ion,
+           COUNT(CASE WHEN orders.rule_id = 9 THEN 1 END) default_cnt
+    FROM   t_wms_shipments shp,
+           t_wms_order orders
+    WHERE  shp.shipment_no = orders.shipment_no
+           AND shp.active_status = pkg_common_util.v_y_status
+           AND shp.pickup_date Between TO_DATE(pi_start_date,'DD/MM/YYYY') AND TO_DATE(pi_end_date,'DD/MM/YYYY')
+           AND  shp.wms_id = orders.wms_id
+          -- AND  orders.warehouse_id in (1,2,3,5,6,7)
+		    --AND  shp.warehouse_id in (1,2,3,5,6,7)
+		    AND  orders.warehouse_id in (select war.warehouse_id from t_warehouse war where war.active_status='Y')
+           AND  shp.warehouse_id in (select war.warehouse_id from t_warehouse  war where war.active_status='Y')          
+           AND  orders.active_status = pkg_common_util.v_y_status
+    GROUP BY shp.rowid;
+         --  AND  shp.delivery_note_no = orders.delivery_note_no;
+          -- AND  shp.status IN (pkg_common_util.v_pltshpmt_load_completed,pkg_common_util.v_parshpmt_load_completed);
+
+    TYPE ass_array_shp_rowtype IS TABLE OF shipment_cur%ROWTYPE INDEX BY PLS_INTEGER;
+
+    vass_array_shp_rowtype   ass_array_shp_rowtype;
+
+    lv_ion                     VARCHAR2(40);
+    lv_no_update             NUMBER;
+    lv_event_id                NUMBER:= sq_event_id.NEXTVAL;
+    lv_count                 NUMBER:=0;
+BEGIN
+
+     pkg_common_util.pr_event_log
+        (
+            p_event_id           => lv_event_id,
+            p_process_id         => gv_job_id,
+            p_proc_name          => 'PR_SHIPMENT_ION_UPDATE',
+            p_no_of_rec_proce    => lv_count,
+            p_status             => c_status_start,
+            p_process_name       => v_interface_name,
+            p_warehouse_code     => v_warehouse_code,
+            p_last_modified_by   => v_last_modified_by||'-'||gv_unique_time_rec
+        );
+
+    OPEN shipment_cur;
+    LOOP
+        FETCH shipment_cur BULK COLLECT INTO vass_array_shp_rowtype LIMIT 10000;
+
+        EXIT WHEN vass_array_shp_rowtype.COUNT = 0;
+
+        --v_no_of_rec_proces:=vass_array_shp_rowtype.COUNT+v_no_of_rec_proces;
+
+        FOR i IN 1..vass_array_shp_rowtype.COUNT
+        LOOP
+            lv_ion            :=NULL;
+            lv_no_update    :=0;
+
+             BEGIN
+                IF vass_array_shp_rowtype(i).default_cnt > 0 THEN
+                    lv_ion:='999999'||gv_default_ion_id;
+                END IF;
+            EXCEPTION
+                WHEN OTHERS THEN
+                    NULL;
+            END;
+
+            IF lv_ion IS NULL THEN
+                --If already existing ship has same ion from order table then dont updated the ion in shipment table
+                IF vass_array_shp_rowtype(i).shipment_ion=vass_array_shp_rowtype(i).order_ion THEN
+                    lv_no_update:=1;
+                ELSE
+                    lv_ion:=vass_array_shp_rowtype(i).order_ion;
+                END IF;
+            END IF;
+
+            IF lv_no_update = 0 THEN
+                lv_count:=lv_count+1;
+                UPDATE t_wms_shipments
+                       SET internal_order_no = lv_ion,
+                           modification_date = SYSDATE,
+                           status            = 300,
+                           last_modified_by  = v_procedure_name
+                WHERE  rowid = vass_array_shp_rowtype(i).shpment_rowid;
+                COMMIT;
+            END IF;
+
+        END LOOP;
+
+    END LOOP;
+
+    close shipment_cur;
+     pkg_common_util.pr_event_log
+        (
+            p_event_id           => lv_event_id,
+            p_process_id         => gv_job_id,
+            p_proc_name          => 'PR_SHIPMENT_ION_UPDATE',
+            p_no_of_rec_proce    => lv_count,
+            p_status             => c_status_comp,
+            p_process_name       => v_interface_name,
+            p_warehouse_code     => v_warehouse_code,
+            p_last_modified_by   => v_last_modified_by||'-'||gv_unique_time_rec
+        );
+     v_no_of_rec_proces:=lv_count+v_no_of_rec_proces;
+EXCEPTION
+        WHEN OTHERS THEN
+            pkg_common_util.pr_error_log
+            (
+                p_event_id        => lv_event_id,
+                p_error_type      => pkg_common_util.v_technical_error,
+                p_error_process   => pkg_common_util.v_error_process_shsm,
+                p_log_level       => pkg_common_util.v_error_5,
+                p_log_message     => SQLERRM || SUBSTR (DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, 1, 300),
+                p_created_by      => v_interface_name
+            );
+END pr_shipment_ion_update;
+
+
+PROCEDURE PR_MAIN_CONTROLLER_UI
+(
+    pi_start_date            IN         VARCHAR2,
+    pi_end_date                IN        VARCHAR2
+)
+/***************************************************************************************************************************************************
+       NAME:       PR_MAIN_CONTROLLER_UI
+       PURPOSE:    1) Call all required procedures
+
+       REVISIONS:
+       VER            DATE                   AUTHOR             DESCRIPTION
+       ---------  ----------            ---------------     ------------------------------------
+       1.0        30/Apr/2020                 Sarath               CREATED THIS PACKAGE BODY.
+****************************************************************************************************************************************************/
+IS
+    v_main_event_id        NUMBER;
+    lv_event_id                NUMBER:= sq_event_id.NEXTVAL;
+BEGIN
+    gv_unique_time_rec         :=TO_CHAR(SYSTIMESTAMP,'YYYYMMDDHH24MISSFF6');
+	gv_job_id:=SQ_JOB_ID.nextval;
+    --Start Process
+    pkg_common_util.pr_event_log
+    (
+        p_event_id           => lv_event_id,
+        p_process_id         => gv_job_id,
+        p_proc_name          => 'PR_MAIN_CONTROLLER_UI',
+        p_no_of_rec_proce    => v_no_of_rec_proces,
+        p_status             => c_status_start,
+        p_process_name       => v_interface_name,
+        p_error_message         => 'Start date:'||pi_start_date||' End Date:'||pi_end_date,
+        p_warehouse_code     => v_warehouse_code,
+        p_last_modified_by   => v_last_modified_by||'-'||gv_unique_time_rec
+    );
+
+	UPDATE T_WMS_ORDER ORDR 
+		SET ORDR.RULE_ID = 0, ORDR.MODIFICATION_DATE = SYSDATE
+	WHERE ORDR.WMS_ID IS NOT NULL
+		  AND ORDR.ACTIVE_STATUS = pkg_common_util.v_y_status
+		  AND ORDR.WMS_ID IN (SELECT SHP.WMS_ID FROM T_WMS_SHIPMENTS SHP WHERE SHP.ACTIVE_STATUS = pkg_common_util.v_y_status
+								AND SHP.PICKUP_DATE Between TO_DATE(pi_start_date,'DD/MM/YYYY') AND TO_DATE(pi_end_date,'DD/MM/YYYY'));
+
+	COMMIT;
+
+    pr_ion_assignment(pi_start_date,pi_end_date);
+
+    pr_shipment_ion_update(pi_start_date,pi_end_date);
+
+    --End Process
+    pkg_common_util.pr_event_log
+    (
+         p_event_id           => lv_event_id,
+         p_process_id         => gv_job_id,
+         p_proc_name          => 'PR_MAIN_CONTROLLER_UI',
+         p_no_of_rec_proce    => v_no_of_rec_proces,
+         p_status             => c_status_comp,
+         p_process_name       => v_interface_name,
+         p_error_message         => 'Start date:'||pi_start_date||' End Date:'||pi_end_date,
+         p_warehouse_code     => v_warehouse_code,
+         p_last_modified_by   => v_last_modified_by||'-'||gv_unique_time_rec
+    );
+
+EXCEPTION
+  WHEN OTHERS
+  THEN
+    v_err_msg :=SQLERRM || SUBSTR (DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, 1, 300);
+    pkg_common_util.pr_error_log
+    (
+        p_event_id        => lv_event_id,
+        p_error_type      => pkg_common_util.v_technical_error,
+        p_error_process   => pkg_common_util.v_error_process_shsm,
+        p_log_level       => pkg_common_util.v_error_5,
+        p_log_message     => v_err_msg,
+        p_created_by      => 'PR_MAIN_CONTROLLER_UI'
+    );
+END PR_MAIN_CONTROLLER_UI;
+
+END PKG_ONB_ION_ASSIGNMENT;

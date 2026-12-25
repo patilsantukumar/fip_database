@@ -1,0 +1,421 @@
+create or replace PROCEDURE sp_daily_monitoring_mails_exp_1
+IS
+	lv_mail_from		varchar2(100) := 'FIP_IT_Support@adidas-group.com';
+	lv_mail_server  	varchar2(30);
+	lv_mail_footer		constant varchar2(1000) := '</font></body></html>';
+	lv_recip_CDC		VARCHAR2(200);
+    lv_recip_SEF_UFF	VARCHAR2(200);
+	lv_recip_MGL		VARCHAR2(200);
+	lv_recip_XPO		VARCHAR2(200);
+
+	v_connection		UTL_SMTP.connection;
+    v_connection1       UTL_SMTP.connection;
+	v_connection2       UTL_SMTP.connection;
+	v_connection3       UTL_SMTP.connection;
+
+	-- mime blocks (the sections of the email body that can become attachments)
+	-- must be delimited by a string, this particular string is just an example
+	c_mime_boundary		CONSTANT VARCHAR2(256) := '-----AABCDEFBBCCC0123456789DE';
+
+
+
+	lv_wms_id			NUMBER;
+	lv_wms_ord_id		NUMBER;
+	lv_wms_carton_id	NUMBER;
+	lv_date				DATE:=SYSDATE;
+	lv_start_date		DATE;
+	lv_end_date			DATE;
+	lv_count			NUMBER;
+	lv_no_rec			NUMBER;
+	pi_file_CDC 		VARCHAR2(20):='SKUS_CDC'||TO_CHAR(SYSDATE,'MON');
+    pi_file_SEF		    VARCHAR2(20):='SKUS_SEF'||TO_CHAR(SYSDATE,'MON');
+	pi_file_UFF		    VARCHAR2(20):='SKUS_UFF'||TO_CHAR(SYSDATE,'MON');
+	pi_file_MGL 		VARCHAR2(20):='SKUS_MGL'||TO_CHAR(SYSDATE,'MON');
+	pi_file_XPO 		VARCHAR2(20):='SKUS_XPO'||TO_CHAR(SYSDATE,'MON');
+	pi_file_ext			VARCHAR2(20):='csv';
+	lv_database_type	VARCHAR2(20):= CASE WHEN sys_context('USERENV','DB_NAME')='FIA_P' THEN 'Prod' 
+											WHEN sys_context('USERENV','DB_NAME')='FIA_T' THEN 'Test'
+											WHEN sys_context('USERENV','DB_NAME')='OSDEV' THEN 'Dev' ELSE 'Other' END;
+BEGIN 
+	--Mailing Server
+	SELECT key_value
+	INTO   lv_mail_server
+	FROM   t_fia_config
+	WHERE  key_category = 'EMAIL' AND key_name = 'HOST_NAME';	
+
+	BEGIN
+		SELECT key_value
+		INTO   lv_recip_CDC
+		FROM   t_fia_config
+		WHERE  key_category = 'OUT_MONITORING_NOTIFICATION' AND key_name = 'RECIEVERS';	
+	EXCEPTION 
+		WHEN OTHERS THEN 
+			lv_recip_CDC := 'Santhosh_Dadi@infosys.com,Phani.Pullabhatla@externals.adidas-group.com,santhosh.dadi@externals.adidas.com';
+
+	END;	
+
+    BEGIN
+		SELECT key_value
+		INTO   lv_recip_SEF_UFF
+		FROM   t_fia_config
+		WHERE  key_category = 'OUT_MONITORING_NOTIFICATION' AND key_name = 'RECIEVERS';	
+	EXCEPTION 
+		WHEN OTHERS THEN 
+            lv_recip_SEF_UFF := 'Santhosh_Dadi@infosys.com,Phani.Pullabhatla@externals.adidas-group.com,santhosh.dadi@externals.adidas.com';
+	END;
+
+   BEGIN
+		SELECT key_value
+		INTO   lv_recip_MGL
+		FROM   t_fia_config
+		WHERE  key_category = 'OUT_MONITORING_NOTIFICATION' AND key_name = 'RECIEVERS';	
+	EXCEPTION 
+		WHEN OTHERS THEN 
+            lv_recip_MGL := 'Santhosh_Dadi@infosys.com,Phani.Pullabhatla@externals.adidas-group.com,santhosh.dadi@externals.adidas.com';
+	END;
+
+    BEGIN
+		SELECT key_value
+		INTO   lv_recip_XPO
+		FROM   t_fia_config
+		WHERE  key_category = 'OUT_MONITORING_NOTIFICATION' AND key_name = 'RECIEVERS';	
+	EXCEPTION 
+		WHEN OTHERS THEN 
+            lv_recip_XPO := 'Santhosh_Dadi@infosys.com,Phani.Pullabhatla@externals.adidas-group.com,santhosh.dadi@externals.adidas.com';
+	END;
+
+
+	SELECT MIN(wms_id) INTO lv_wms_id
+	FROM   t_wms_shipments shp
+	WHERE  shp.pickup_date>=(lv_date-2);
+
+	SELECT MIN(wms_ord_id) INTO lv_wms_ord_id
+	FROM   t_wms_order ord
+	WHERE  wms_id=lv_wms_id;
+
+	SELECT MIN(wms_carton_id) INTO lv_wms_carton_id
+	FROM   t_wms_carton ord
+	WHERE  wms_id=lv_wms_id;
+
+	dbms_output.put_line('wms_id : '||lv_wms_id||' wms_ord_id : '||lv_wms_ord_id||' wms_carton_id : '||lv_wms_carton_id);
+
+
+
+---------------CDC------------------	
+    v_connection := UTL_SMTP.open_connection(lv_mail_server);
+    UTL_SMTP.helo(v_connection, lv_mail_server);
+    UTL_SMTP.mail(v_connection, lv_mail_from);
+
+	For i IN (SELECT ''||(column_value)||'' rec FROM  xmltable(('"'|| REPLACE(lv_recip_CDC, ',', '","')|| '"')))
+	LOOP
+		UTL_SMTP.rcpt(v_connection, i.rec);
+	END LOOP;	
+    UTL_SMTP.open_data(v_connection);	
+
+    UTL_SMTP.write_data(v_connection, 'From: ' || lv_mail_from || UTL_TCP.crlf);
+    UTL_SMTP.write_data(v_connection, 'To: ' || lv_recip_CDC || UTL_TCP.crlf);
+    UTL_SMTP.write_data(v_connection, 'Subject: FIP Outbound Monitoring - CDC - '||lv_database_type||' - '||TO_CHAR(SYSTIMESTAMP,'DD/MON/YYYY') /*||TO_CHAR(SYSTIMESTAMP,'DD-MON-YYYY HH24:MI:SS')*/ || UTL_TCP.crlf);
+    UTL_SMTP.write_data(v_connection, 'MIME-Version: 1.0' || UTL_TCP.crlf);
+    UTL_SMTP.write_data(v_connection, 'Content-Type: multipart/mixed; boundary="' || c_mime_boundary || '"' || UTL_TCP.crlf);
+
+    UTL_SMTP.write_data(v_connection,'This is a multi-part message in MIME format.' || UTL_TCP.crlf);
+    UTL_SMTP.write_data(v_connection, '--' || c_mime_boundary || UTL_TCP.crlf);
+
+	UTL_SMTP.write_data(v_connection, 'Content-Type: text/html "' || UTL_TCP.crlf||  UTL_TCP.crlf);
+	UTL_SMTP.write_data(v_connection, 'Hi Team,</BR>');	
+	UTL_SMTP.write_data(v_connection, 'Please find below the Outbound Monitoring Checks.');
+	UTL_SMTP.write_data(v_connection, '</BR>');	
+	UTL_SMTP.write_data(v_connection, UTL_TCP.crlf||UTL_TCP.crlf);		
+	UTL_SMTP.write_data(v_connection,'<table cellspacing="0" cellpadding="0" border = 2>');		
+
+	utl_smtp.write_data(v_connection,'</table>');	
+	--utl_smtp.write_data(v_connection,'</BR></BR>Note: Do actions on respective categories if problem exists');	
+	--utl_smtp.write_data(v_connection,'</BR></BR>Have a good Day!!!!!! ');	
+	--utl_smtp.write_data(v_connection,'</BR></BR>Appreciate Your Support');	
+	UTL_SMTP.write_data(v_connection, '</BR></BR>Thanks &'||' Regards,');		
+	utl_smtp.write_data(v_connection,'</BR>FIP IT Support Automation</BR></BR>');
+	UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);	
+	--UTL_SMTP.write_data(v_connection, '--' || c_mime_boundary || UTL_TCP.crlf);	
+
+	--skus Attachment 
+	--UTL_SMTP.write_data(v_connection, 'Content-Type: text/plain charset="iso-8859-1"' || UTL_TCP.crlf||  UTL_TCP.crlf);
+	--UTL_SMTP.write_data(v_connection, 'Hi');	
+	UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);	
+    UTL_SMTP.write_data(v_connection, '--' || c_mime_boundary || UTL_TCP.crlf);	
+	-- Set up attachment header	
+	UTL_SMTP.write_data(v_connection,'Content-Disposition: attachment; filename="'|| pi_file_CDC||'.'||pi_file_ext|| '"'|| UTL_TCP.crlf);
+	UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);		
+	UTL_SMTP.write_data(v_connection, 'Pickup_date,Count of SKUS');	
+	UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);
+	FOR sku IN (
+			SELECT TO_CHAR(pickup_date,'DD-MON-YYYY') pickup_date,SUM(total_skus) skus 
+			FROM t_wms_shipments a where PICKUP_DATE >= ADD_MONTHS(LAST_DAY(trunc(lv_date)),-1)+1
+				 AND pickup_date <=LAST_DAY(lv_date) AND warehouse_id = 1
+				AND active_status='Y'				 
+				 GROUP BY TO_CHAR(pickup_date,'DD-MON-YYYY')
+			ORDER BY pickup_date
+			)
+	LOOP 
+		UTL_SMTP.write_data(v_connection,sku.pickup_date||','||sku.skus);
+		UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);
+		--dbms_output.put_line('hi');
+	END LOOP;
+
+
+	-- End attachment
+	UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);	
+
+
+
+--------------SEF/UFF----------------    
+    v_connection1 := UTL_SMTP.open_connection(lv_mail_server);
+    UTL_SMTP.helo(v_connection1, lv_mail_server);
+    UTL_SMTP.mail(v_connection1, lv_mail_from);
+
+	For i IN (SELECT ''||(column_value)||'' rec FROM  xmltable(('"'|| REPLACE(lv_recip_SEF_UFF, ',', '","')|| '"')))
+	LOOP
+		UTL_SMTP.rcpt(v_connection1, i.rec);
+	END LOOP;	
+    UTL_SMTP.open_data(v_connection1);	
+
+    UTL_SMTP.write_data(v_connection1, 'From: ' || lv_mail_from || UTL_TCP.crlf);
+    UTL_SMTP.write_data(v_connection1, 'To: ' || lv_recip_SEF_UFF || UTL_TCP.crlf);
+    UTL_SMTP.write_data(v_connection1, 'Subject: FIP Outbound Monitoring - SEF/UFF - '||lv_database_type||' - '||TO_CHAR(SYSTIMESTAMP,'DD/MON/YYYY') /*||TO_CHAR(SYSTIMESTAMP,'DD-MON-YYYY HH24:MI:SS')*/ || UTL_TCP.crlf);
+    UTL_SMTP.write_data(v_connection1, 'MIME-Version: 1.0' || UTL_TCP.crlf);
+    UTL_SMTP.write_data(v_connection1, 'Content-Type: multipart/mixed; boundary="' || c_mime_boundary || '"' || UTL_TCP.crlf);
+
+    UTL_SMTP.write_data(v_connection1,'This is a multi-part message in MIME format.' || UTL_TCP.crlf);
+    UTL_SMTP.write_data(v_connection1, '--' || c_mime_boundary || UTL_TCP.crlf);
+
+	UTL_SMTP.write_data(v_connection1, 'Content-Type: text/html "' || UTL_TCP.crlf||  UTL_TCP.crlf);
+	UTL_SMTP.write_data(v_connection1, 'Hi Team,</BR>');	
+	UTL_SMTP.write_data(v_connection1, 'Please find below the Outbound Monitoring Checks.');
+	UTL_SMTP.write_data(v_connection1, '</BR>');	
+	UTL_SMTP.write_data(v_connection1, UTL_TCP.crlf||UTL_TCP.crlf);		
+	UTL_SMTP.write_data(v_connection1,'<table cellspacing="0" cellpadding="0" border = 2>');		
+
+	utl_smtp.write_data(v_connection1,'</table>');	
+	--utl_smtp.write_data(v_connection1,'</BR></BR>Note: Do actions on respective categories if problem exists');	
+	--utl_smtp.write_data(v_connection1,'</BR></BR>Have a good Day!!!!!! ');	
+	--utl_smtp.write_data(v_connection1,'</BR></BR>Appreciate Your Support');	
+	UTL_SMTP.write_data(v_connection1, '</BR></BR>Thanks &'||' Regards,');		
+	utl_smtp.write_data(v_connection1,'</BR>FIP IT Support Automation</BR></BR>');
+	UTL_SMTP.write_data(v_connection1, UTL_TCP.crlf);	
+	--UTL_SMTP.write_data(v_connection1, '--' || c_mime_boundary || UTL_TCP.crlf);	
+
+	--skus Attachment 
+	--UTL_SMTP.write_data(v_connection1, 'Content-Type: text/plain charset="iso-8859-1"' || UTL_TCP.crlf||  UTL_TCP.crlf);
+	--UTL_SMTP.write_data(v_connection1, 'Hi');	
+	UTL_SMTP.write_data(v_connection1, UTL_TCP.crlf);	
+    UTL_SMTP.write_data(v_connection1, '--' || c_mime_boundary || UTL_TCP.crlf);	
+	-- Set up attachment header	
+	UTL_SMTP.write_data(v_connection1,'Content-Disposition: attachment; filename="'|| pi_file_SEF||'.'||pi_file_ext|| '"'|| UTL_TCP.crlf);
+	UTL_SMTP.write_data(v_connection1, UTL_TCP.crlf);		
+	UTL_SMTP.write_data(v_connection1, 'Pickup_date,Count of SKUS');	
+	UTL_SMTP.write_data(v_connection1, UTL_TCP.crlf);
+	FOR sku IN (
+			SELECT TO_CHAR(pickup_date,'DD-MON-YYYY') pickup_date,SUM(total_skus) skus 
+			FROM t_wms_shipments a where PICKUP_DATE >= ADD_MONTHS(LAST_DAY(trunc(lv_date)),-1)+1
+				 AND pickup_date <=LAST_DAY(lv_date) AND warehouse_id = 2
+				AND active_status='Y'				 
+				 GROUP BY TO_CHAR(pickup_date,'DD-MON-YYYY')
+			ORDER BY pickup_date
+			)
+	LOOP 
+		UTL_SMTP.write_data(v_connection1,sku.pickup_date||','||sku.skus);
+		UTL_SMTP.write_data(v_connection1, UTL_TCP.crlf);
+		--dbms_output.put_line('hi');
+	END LOOP;
+
+	--skus Attachment 
+	--UTL_SMTP.write_data(v_connection1, 'Content-Type: text/plain charset="iso-8859-1"' || UTL_TCP.crlf||  UTL_TCP.crlf);
+	--UTL_SMTP.write_data(v_connection1, 'Hi');	
+	UTL_SMTP.write_data(v_connection1, UTL_TCP.crlf);	
+    UTL_SMTP.write_data(v_connection1, '--' || c_mime_boundary || UTL_TCP.crlf);	
+	-- Set up attachment header	
+	UTL_SMTP.write_data(v_connection1,'Content-Disposition: attachment; filename="'|| pi_file_UFF||'.'||pi_file_ext|| '"'|| UTL_TCP.crlf);
+	UTL_SMTP.write_data(v_connection1, UTL_TCP.crlf);		
+	UTL_SMTP.write_data(v_connection1, 'Pickup_date,Count of SKUS');	
+	UTL_SMTP.write_data(v_connection1, UTL_TCP.crlf);
+	FOR sku IN (
+			SELECT TO_CHAR(pickup_date,'DD-MON-YYYY') pickup_date,SUM(total_skus) skus 
+			FROM t_wms_shipments a where PICKUP_DATE >= ADD_MONTHS(LAST_DAY(trunc(lv_date)),-1)+1
+				 AND pickup_date <=LAST_DAY(lv_date) AND warehouse_id = 3
+				AND active_status='Y'				 
+				 GROUP BY TO_CHAR(pickup_date,'DD-MON-YYYY')
+			ORDER BY pickup_date
+			)
+	LOOP 
+		UTL_SMTP.write_data(v_connection1,sku.pickup_date||','||sku.skus);
+		UTL_SMTP.write_data(v_connection1, UTL_TCP.crlf);
+		--dbms_output.put_line('hi');
+	END LOOP;
+
+	-- End attachment
+	UTL_SMTP.write_data(v_connection1, UTL_TCP.crlf);
+
+
+
+------------MGL--------------	
+	v_connection2 := UTL_SMTP.open_connection(lv_mail_server);
+    UTL_SMTP.helo(v_connection2, lv_mail_server);
+    UTL_SMTP.mail(v_connection2, lv_mail_from);
+
+	For i IN (SELECT ''||(column_value)||'' rec FROM  xmltable(('"'|| REPLACE(lv_recip_MGL, ',', '","')|| '"')))
+	LOOP
+		UTL_SMTP.rcpt(v_connection2, i.rec);
+	END LOOP;	
+    UTL_SMTP.open_data(v_connection2);	
+
+    UTL_SMTP.write_data(v_connection2, 'From: ' || lv_mail_from || UTL_TCP.crlf);
+    UTL_SMTP.write_data(v_connection2, 'To: ' || lv_recip_MGL || UTL_TCP.crlf);
+    UTL_SMTP.write_data(v_connection2, 'Subject: FIP Outbound Monitoring - MGL - '||lv_database_type||' - '||TO_CHAR(SYSTIMESTAMP,'DD/MON/YYYY') /*||TO_CHAR(SYSTIMESTAMP,'DD-MON-YYYY HH24:MI:SS')*/ || UTL_TCP.crlf);
+    UTL_SMTP.write_data(v_connection2, 'MIME-Version: 1.0' || UTL_TCP.crlf);
+    UTL_SMTP.write_data(v_connection2, 'Content-Type: multipart/mixed; boundary="' || c_mime_boundary || '"' || UTL_TCP.crlf);
+
+    UTL_SMTP.write_data(v_connection2,'This is a multi-part message in MIME format.' || UTL_TCP.crlf);
+    UTL_SMTP.write_data(v_connection2, '--' || c_mime_boundary || UTL_TCP.crlf);
+
+	UTL_SMTP.write_data(v_connection2, 'Content-Type: text/html "' || UTL_TCP.crlf||  UTL_TCP.crlf);
+	UTL_SMTP.write_data(v_connection2, 'Hi Team,</BR>');	
+	UTL_SMTP.write_data(v_connection2, 'Please find below the Outbound Monitoring Checks.');
+	UTL_SMTP.write_data(v_connection2, '</BR>');	
+	UTL_SMTP.write_data(v_connection2, UTL_TCP.crlf||UTL_TCP.crlf);		
+	UTL_SMTP.write_data(v_connection2,'<table cellspacing="0" cellpadding="0" border = 2>');		
+
+	utl_smtp.write_data(v_connection2,'</table>');	
+	--utl_smtp.write_data(v_connection2,'</BR></BR>Note: Do actions on respective categories if problem exists');	
+	--utl_smtp.write_data(v_connection2,'</BR></BR>Have a good Day!!!!!! ');	
+	--utl_smtp.write_data(v_connection2,'</BR></BR>Appreciate Your Support');	
+	UTL_SMTP.write_data(v_connection2, '</BR></BR>Thanks &'||' Regards,');		
+	utl_smtp.write_data(v_connection2,'</BR>FIP IT Support Automation</BR></BR>');
+	UTL_SMTP.write_data(v_connection2, UTL_TCP.crlf);	
+	--UTL_SMTP.write_data(v_connection2, '--' || c_mime_boundary || UTL_TCP.crlf);	
+
+	--skus Attachment 
+	--UTL_SMTP.write_data(v_connection2, 'Content-Type: text/plain charset="iso-8859-1"' || UTL_TCP.crlf||  UTL_TCP.crlf);
+	--UTL_SMTP.write_data(v_connection2, 'Hi');	
+	UTL_SMTP.write_data(v_connection2, UTL_TCP.crlf);	
+    UTL_SMTP.write_data(v_connection2, '--' || c_mime_boundary || UTL_TCP.crlf);	
+	-- Set up attachment header	
+	UTL_SMTP.write_data(v_connection2,'Content-Disposition: attachment; filename="'|| pi_file_MGL||'.'||pi_file_ext|| '"'|| UTL_TCP.crlf);
+	UTL_SMTP.write_data(v_connection2, UTL_TCP.crlf);		
+	UTL_SMTP.write_data(v_connection2, 'Pickup_date,Count of SKUS');	
+	UTL_SMTP.write_data(v_connection2, UTL_TCP.crlf);
+	FOR sku IN (
+			SELECT TO_CHAR(pickup_date,'DD-MON-YYYY') pickup_date,SUM(total_skus) skus 
+			FROM t_wms_shipments a where PICKUP_DATE >= ADD_MONTHS(LAST_DAY(trunc(lv_date)),-1)+1
+				 AND pickup_date <=LAST_DAY(lv_date) AND warehouse_id = 5
+				AND active_status='Y'				 
+				 GROUP BY TO_CHAR(pickup_date,'DD-MON-YYYY')
+			ORDER BY pickup_date
+			)
+	LOOP 
+		UTL_SMTP.write_data(v_connection2,sku.pickup_date||','||sku.skus);
+		UTL_SMTP.write_data(v_connection2, UTL_TCP.crlf);
+		--dbms_output.put_line('hi');
+	END LOOP;
+
+	-- End attachment
+	UTL_SMTP.write_data(v_connection2, UTL_TCP.crlf);
+
+
+----------XPO------------	
+	v_connection3 := UTL_SMTP.open_connection(lv_mail_server);
+    UTL_SMTP.helo(v_connection3, lv_mail_server);
+    UTL_SMTP.mail(v_connection3, lv_mail_from);
+
+	For i IN (SELECT ''||(column_value)||'' rec FROM  xmltable(('"'|| REPLACE(lv_recip_XPO, ',', '","')|| '"')))
+	LOOP
+		UTL_SMTP.rcpt(v_connection3, i.rec);
+	END LOOP;	
+    UTL_SMTP.open_data(v_connection3);	
+
+    UTL_SMTP.write_data(v_connection3, 'From: ' || lv_mail_from || UTL_TCP.crlf);
+    UTL_SMTP.write_data(v_connection3, 'To: ' || lv_recip_XPO || UTL_TCP.crlf);
+    UTL_SMTP.write_data(v_connection3, 'Subject: FIP Outbound Monitoring - XPO - '||lv_database_type||' - '||TO_CHAR(SYSTIMESTAMP,'DD/MON/YYYY') /*||TO_CHAR(SYSTIMESTAMP,'DD-MON-YYYY HH24:MI:SS')*/ || UTL_TCP.crlf);
+    UTL_SMTP.write_data(v_connection3, 'MIME-Version: 1.0' || UTL_TCP.crlf);
+    UTL_SMTP.write_data(v_connection3, 'Content-Type: multipart/mixed; boundary="' || c_mime_boundary || '"' || UTL_TCP.crlf);
+
+    UTL_SMTP.write_data(v_connection3,'This is a multi-part message in MIME format.' || UTL_TCP.crlf);
+    UTL_SMTP.write_data(v_connection3, '--' || c_mime_boundary || UTL_TCP.crlf);
+
+	UTL_SMTP.write_data(v_connection3, 'Content-Type: text/html "' || UTL_TCP.crlf||  UTL_TCP.crlf);
+	UTL_SMTP.write_data(v_connection3, 'Hi Team,</BR>');	
+	UTL_SMTP.write_data(v_connection3, 'Please find below the Outbound Monitoring Checks.');
+	UTL_SMTP.write_data(v_connection3, '</BR>');	
+	UTL_SMTP.write_data(v_connection3, UTL_TCP.crlf||UTL_TCP.crlf);		
+	UTL_SMTP.write_data(v_connection3,'<table cellspacing="0" cellpadding="0" border = 2>');		
+
+	utl_smtp.write_data(v_connection3,'</table>');	
+	--utl_smtp.write_data(v_connection3,'</BR></BR>Note: Do actions on respective categories if problem exists');	
+	--utl_smtp.write_data(v_connection3,'</BR></BR>Have a good Day!!!!!! ');	
+	--utl_smtp.write_data(v_connection3,'</BR></BR>Appreciate Your Support');	
+	UTL_SMTP.write_data(v_connection3, '</BR></BR>Thanks &'||' Regards,');		
+	utl_smtp.write_data(v_connection3,'</BR>FIP IT Support Automation</BR></BR>');
+	UTL_SMTP.write_data(v_connection3, UTL_TCP.crlf);	
+	--UTL_SMTP.write_data(v_connection3, '--' || c_mime_boundary || UTL_TCP.crlf);	
+
+	--skus Attachment 
+	--UTL_SMTP.write_data(v_connection3, 'Content-Type: text/plain charset="iso-8859-1"' || UTL_TCP.crlf||  UTL_TCP.crlf);
+	--UTL_SMTP.write_data(v_connection3, 'Hi');	
+	UTL_SMTP.write_data(v_connection3, UTL_TCP.crlf);	
+    UTL_SMTP.write_data(v_connection3, '--' || c_mime_boundary || UTL_TCP.crlf);	
+	-- Set up attachment header	
+	UTL_SMTP.write_data(v_connection3,'Content-Disposition: attachment; filename="'|| pi_file_XPO||'.'||pi_file_ext|| '"'|| UTL_TCP.crlf);
+	UTL_SMTP.write_data(v_connection3, UTL_TCP.crlf);		
+	UTL_SMTP.write_data(v_connection3, 'Pickup_date,Count of SKUS');	
+	UTL_SMTP.write_data(v_connection3, UTL_TCP.crlf);
+	FOR sku IN (
+			SELECT TO_CHAR(pickup_date,'DD-MON-YYYY') pickup_date,SUM(total_skus) skus 
+			FROM t_wms_shipments a where PICKUP_DATE >= ADD_MONTHS(LAST_DAY(trunc(lv_date)),-1)+1
+				 AND pickup_date <=LAST_DAY(lv_date) AND warehouse_id = 6
+				AND active_status='Y'				 
+				 GROUP BY TO_CHAR(pickup_date,'DD-MON-YYYY')
+			ORDER BY pickup_date
+			)
+	LOOP 
+		UTL_SMTP.write_data(v_connection3,sku.pickup_date||','||sku.skus);
+		UTL_SMTP.write_data(v_connection3, UTL_TCP.crlf);
+		--dbms_output.put_line('hi');
+	END LOOP;
+
+	-- End attachment
+	UTL_SMTP.write_data(v_connection3, UTL_TCP.crlf);
+	--UTL_SMTP.write_data(v_connection3, '--' || c_mime_boundary || UTL_TCP.crlf);
+
+
+---Quit Connection------
+-----CDC-----
+	UTL_SMTP.write_data(v_connection, '--' || c_mime_boundary || '--' || UTL_TCP.crlf);	
+	utl_smtp.close_data(v_connection);
+	utl_smtp.quit(v_connection);	
+
+----SEF/UFF----    
+	UTL_SMTP.write_data(v_connection1, '--' || c_mime_boundary || '--' || UTL_TCP.crlf);	
+	utl_smtp.close_data(v_connection1);
+	utl_smtp.quit(v_connection1);
+
+----MGL------
+    UTL_SMTP.write_data(v_connection2, '--' || c_mime_boundary || '--' || UTL_TCP.crlf);	
+	utl_smtp.close_data(v_connection2);
+	utl_smtp.quit(v_connection2);	
+
+------XPO-----		
+	UTL_SMTP.write_data(v_connection3, '--' || c_mime_boundary || '--' || UTL_TCP.crlf);	
+	utl_smtp.close_data(v_connection3);
+	utl_smtp.quit(v_connection3);
+
+
+EXCEPTION 
+	WHEN OTHERS THEN
+	pkg_common_util.pr_error_log
+	(
+		p_event_id        => NULL,
+		p_error_type      => pkg_common_util.v_technical_error,
+		p_error_process   => pkg_common_util.v_inb_err_process_inld,
+		p_log_level       => pkg_common_util.v_error_5,
+		p_log_message     => DBMS_UTILITY.FORMAT_ERROR_BACKTRACE||'-Error:'||SUBSTR(SQLERRM,1,500),--v_err_msg,
+		p_created_by      => 'SP_DAILY_MONITORING_MAILS'
+	);
+END sp_daily_monitoring_mails_exp_1;

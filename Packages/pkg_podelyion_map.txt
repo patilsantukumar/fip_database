@@ -1,0 +1,69 @@
+create or replace package pkg_podelyion_map
+IS
+
+	gv_return_success					NUMBER:=0;
+	gv_return_failed					NUMBER:=1;
+	gv_return_exception					NUMBER:=2;
+	gv_return_no_data_found				NUMBER:=3;
+	gv_package_name						VARCHAR2(30):='PKG_PODELYION_MAP';
+
+	PROCEDURE sp_podelyion_mapping_main
+	(
+		pi_job_id						IN VARCHAR2,--I-For Insertion,D--Delete,U--Update
+		pi_podely_ion_map_id			IN t_podely_ion_map.podely_ion_map_id%TYPE,
+		pi_notify_party_name			IN t_podely_ion_map.notify_party_name%TYPE,
+		pi_podely_country_code			IN t_podely_ion_map.podely_country_code%TYPE,
+		pi_podely_city			        IN t_podely_ion_map.podely_city%TYPE,
+		pi_podely_unlocode			    IN t_podely_ion_map.podely_unlocode%TYPE,
+        pi_default_ion			        IN t_podely_ion_map.default_ion%TYPE,
+		pi_mot_id					    IN t_podely_ion_map.mot_id%TYPE,
+        pi_sail_type_id					IN t_podely_ion_map.sail_type_id%TYPE,
+		pi_user							IN t_podely_ion_map.modified_by%TYPE,
+        pi_legal_entity                 IN t_podely_ion_map.legal_entity%TYPE,
+		po_response						OUT VARCHAR2
+	);
+
+	FUNCTION fn_check_podely_map_id_exists
+	(
+		pi_podely_ion_map_id				IN t_podely_ion_map.podely_ion_map_id%TYPE
+	) RETURN NUMBER;
+
+	FUNCTION fn_chk_podely_map_combination
+	(
+		pi_job_id						IN VARCHAR2,
+		pi_podely_ion_map_id			IN t_podely_ion_map.podely_ion_map_id%TYPE,
+		pi_notify_party_name			IN t_podely_ion_map.notify_party_name%TYPE,
+		pi_podely_country_code			IN t_podely_ion_map.podely_country_code%TYPE,
+		pi_podely_unlocode			    IN t_podely_ion_map.podely_unlocode%TYPE,
+        pi_mot_id					    IN t_podely_ion_map.mot_id%TYPE,
+        pi_sail_type_id					IN t_podely_ion_map.sail_type_id%TYPE,
+        pi_legal_entity                 IN t_podely_ion_map.legal_entity%TYPE,
+		po_error_message				OUT VARCHAR2
+	) RETURN NUMBER;
+
+	FUNCTION fn_insert_podely_map
+	(
+		pi_podely_ion_map_rec				IN t_podely_ion_map%ROWTYPE,
+		po_error_message				OUT VARCHAR2
+	) RETURN NUMBER;
+
+	FUNCTION fn_update_podely_ion_map
+	(
+		pi_podely_ion_map_id				IN t_podely_ion_map.podely_ion_map_id%TYPE,
+		pi_podely_ion_map_rec				IN t_podely_ion_map%ROWTYPE,
+		po_error_message				OUT VARCHAR2
+	) RETURN NUMBER;
+
+	FUNCTION fn_delete_podely_ion_map
+	(
+		pi_podely_ion_map_id				IN t_podely_ion_map.podely_ion_map_id%TYPE,
+		pi_user							IN t_podely_ion_map.modified_by%TYPE,
+		po_error_message				OUT VARCHAR2
+	) RETURN NUMBER;
+
+	PROCEDURE sp_podely_affected_invoices
+	(
+		pi_podely_ion_map_id				IN t_podely_ion_map.podely_ion_map_id%TYPE,
+		pi_default_ion			        IN t_podely_ion_map.default_ion%TYPE
+	);
+end pkg_podelyion_map;

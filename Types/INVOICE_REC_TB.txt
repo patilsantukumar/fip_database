@@ -1,0 +1,1 @@
+create or replace TYPE       "INVOICE_REC_TB"                                          AS TABLE OF invoice_rec_ob;

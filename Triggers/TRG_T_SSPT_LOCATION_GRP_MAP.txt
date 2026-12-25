@@ -1,0 +1,49 @@
+create or replace TRIGGER TRG_T_SSPT_LOCATION_GRP_MAP
+   BEFORE INSERT OR
+         UPDATE OF location_id_groups
+   ON t_sspt_location_grouping
+   FOR EACH ROW
+DECLARE
+	lv_group_id		t_sspt_location_grouping.location_id_groups%TYPE;
+	lv_country_check 	NUMBER;
+   --PRAGMA AUTONOMOUS_TRANSACTION;
+BEGIN
+	/*
+	--All port should have same country
+	SELECT COUNT(DISTINCT country_id) INTO lv_country_check
+	FROM t_location_code lc,xmltable(('"'    || REPLACE(:new.location_id_groups, ',', '","')      || '"'))
+	WHERE  lc.location_id=TO_NUMBER(column_value);
+
+	IF lv_country_check>1 THEN
+		Raise_Application_Error (-20022, 'All Ports should have same country '||:new.location_id_groups);
+	END IF;
+	*/
+	IF INSERTING THEN
+
+		SELECT LISTAGG(location_id_groups,',') WITHIN GROUP(ORDER BY NULL) INTO lv_group_id
+		FROM
+		(
+		SELECT DISTINCT g.location_id_groups
+		FROM   t_sspt_location_grouping g,xmltable(('"'    || REPLACE(:new.location_id_groups, ',', '","')      || '"'))
+		WHERE  INSTR(','||location_id_groups||',',','||TO_NUMBER(column_value)||',')>0
+		);
+	ELSIF UPDATING THEN
+		SELECT LISTAGG(location_id_groups,',') WITHIN GROUP(ORDER BY NULL) INTO lv_group_id
+		FROM
+		(
+		SELECT DISTINCT g.location_id_groups
+		FROM   t_sspt_location_grouping g,xmltable(('"'    || REPLACE(:new.location_id_groups, ',', '","')      || '"'))
+		WHERE  INSTR(','||location_id_groups||',',','||TO_NUMBER(column_value)||',')>0
+			   AND g.location_id_groups<>:old.location_id_groups
+		);
+	END IF;
+	IF lv_group_id IS NOT NULL THEN
+		Raise_Application_Error (-20021, 'One of the port code is already existed in '||lv_group_id);
+	END IF;
+
+
+EXCEPTION
+   WHEN OTHERS
+   THEN
+      Raise_Application_Error (-20020, 'Location Grouping Issue:'||SUBSTR (SQLERRM||'-'||DBMS_UTILITY.FORMAT_ERROR_BACKTRACE (), 1, 500));
+END TRG_T_SSPT_LOCATION_GRP_MAP;

@@ -1,0 +1,39 @@
+create or replace PROCEDURE sp_insert_notifications
+(
+    pi_notification_category			IN 	VARCHAR2,
+	pi_notification_reason				IN	VARCHAR2,
+	pi_container_no						IN	VARCHAR2 DEFAULT NULL,
+	pi_bl_no							IN	VARCHAR2 DEFAULT NULL,
+	pi_invoice_no						IN	VARCHAR2 DEFAULT NULL,
+	pi_carrier_id						IN	NUMBER DEFAULT NULL,
+	pi_customer_no						IN	VARCHAR2 DEFAULT NULL,
+	pi_shipment_id						IN	VARCHAR2 DEFAULT NULL,
+	pi_cost_type_id						IN	NUMBER	DEFAULT NULL,
+	pi_po_no							IN  VARCHAR2 DEFAULT NULL
+)
+IS
+	lr_rec						t_inb_notifications%ROWTYPE;
+BEGIN
+
+	lr_rec.msg_id					:= seq_inb_notifications.NEXTVAL;
+	lr_rec.notification_category    := pi_notification_category;
+	lr_rec.notification_reason		:= pi_notification_reason;
+	lr_rec.customer_no				:= pi_customer_no;
+	lr_rec.shipment_id				:= pi_shipment_id;
+	lr_rec.container_no				:= pi_container_no;
+	lr_rec.bl_no					:= pi_bl_no;
+	lr_rec.invoice_no				:= pi_invoice_no;
+	lr_rec.cost_type				:= fn_get_common_description(pi_cost_type_id,'COST_TYPE');
+	lr_rec.carrier					:= fn_get_common_description(pi_carrier_id,'CARRIER');
+	lr_rec.created_date				:= SYSDATE;
+	lr_rec.email_flag				:= 'N';
+	lr_rec.po_no					:= pi_po_no;
+
+	INSERT INTO t_inb_notifications VALUES lr_rec;
+
+	COMMIT;
+
+EXCEPTION
+	WHEN OTHERS THEN
+		NULL;
+END sp_insert_notifications;

@@ -1,0 +1,269 @@
+create or replace PACKAGE BODY pkg_factory_upload
+IS
+	PROCEDURE sp_factory_upload
+	IS
+		CURSOR cur_get_ids
+		IS
+		SELECT s.* FROM t_factory_temp s
+		WHERE  error_message IS NULL;
+
+		TYPE nt_get_id IS TABLE OF cur_get_ids%ROWTYPE;
+		nt_get_id_val				    	 nt_get_id;
+
+		CURSOR cur_missed_ids
+		IS
+		SELECT row_id,CASE WHEN NVL(operation,'-') NOT IN ('I','D','U') THEN 'Provide Valid operation:'||operation END||'|'||
+					  --CASE WHEN NVL(operation,'-') IN ('I','U') AND ocean_port_id	IS NULL THEN ',Provide Valid Origin Ocean Port:'||ocean_port_unlocode END||
+					  --CASE WHEN NVL(operation,'-') IN ('I','U') AND air_port_id	IS NULL THEN ',Provide Valid Origin Air Port:'||ocean_port_unlocode END||
+					  --CASE WHEN NVL(operation,'-') IN ('I','U') AND  rail_port_id	IS NULL THEN ',Provide Valid Origin Rail Port:'||rail_port_unlocode END||
+					  CASE WHEN NVL(operation,'-') IN ('I','U') AND country_id IS NULL THEN 'Provide Valid Country:'||country_code END||'|'||
+					  --CASE WHEN NVL(operation,'-') IN ('I','U') AND  region_id 	IS NULL THEN ',Provide Valid Region:'||region END||'|'||
+					  CASE WHEN NVL(operation,'-') IN ('I','U') AND incoterm_id	 IS NULL THEN ',Provide Valid Incoterm:'||incoterm END||'|'||
+					  CASE WHEN NVL(operation,'-') IN ('I','U') AND factory_name  IS NULL THEN ',Provide Factory Name'		  END remarks
+		FROM 	t_factory_temp
+		WHERE  (
+				 NVL(operation,'-')  NOT IN  ('I','D','U') OR
+				(NVL(operation,'-') IN ('I','U') AND incoterm_id	IS NULL) OR
+				--(NVL(operation,'-') IN ('I','U') AND ocean_port_id IS NULL) OR
+				--(NVL(operation,'-') IN ('I','U') AND air_port_id	IS NULL) OR
+				--(NVL(operation,'-') IN ('I','U') AND rail_port_id	 IS NULL) OR
+				--(NVL(operation,'-') IN ('I','U') AND region_id IS NULL) OR
+				(NVL(operation,'-') IN ('I','U') AND country_id IS NULL) OR
+				(NVL(operation,'-') IN ('I','U') AND factory_name IS NULL)
+				) AND error_message IS NULL;
+
+		TYPE nt_missed_id IS TABLE OF cur_missed_ids%ROWTYPE;
+		nt_missed_id_val				    	 nt_missed_id;
+
+		lv_count					NUMBER;
+
+	BEGIN
+		--Duplicates:
+		UPDATE t_factory_temp
+		SET  error_message='Duplicate Factories are existed'
+		WHERE row_id IN (
+			SELECT row_id
+			FROM
+				(
+					SELECT row_id row_id,ROW_NUMBER() OVER (PARTITION BY UPPER(factory_code) ORDER BY row_id) rr
+					FROM   t_factory_temp
+					WHERE  error_message IS NULL
+				)
+			WHERE rr<>1
+		);
+		COMMIT;
+
+		--operation validation
+		UPDATE t_factory_temp f
+		SET error_message='For Updation/Deletion should have valid Factory'
+		WHERE operation IN ('D','U')
+			  AND NOT EXISTS (
+							SELECT 1 FROM t_factory ff
+							WHERE ff.factory_code=UPPER(TRIM(f.factory_code))
+								  AND ff.status='Y'
+						  )
+			  AND error_message IS NULL;
+		COMMIT;
+
+		UPDATE t_factory_temp f
+		SET error_message='Already valid Factory code existed for Insertion'
+		WHERE operation IN ('I')
+			  AND EXISTS (
+							SELECT 1 FROM t_factory ff
+							WHERE ff.factory_code=UPPER(TRIM(f.factory_code))
+								  AND ff.status='Y'
+						  )
+			  AND error_message IS NULL;
+		COMMIT;
+
+		--Populate Ids
+		OPEN cur_get_ids;
+		LOOP
+			FETCH cur_get_ids BULK COLLECT INTO nt_get_id_val LIMIT 50;
+			EXIT WHEN nt_get_id_val.COUNT=0;
+			dbms_output.put_line('hello'||nt_get_id_val.COUNT);
+			BEGIN
+				FORALL i IN nt_get_id_val.FIRST..nt_get_id_val.COUNT SAVE EXCEPTIONS
+				UPDATE t_factory_temp t
+				SET incoterm_id		 =fn_get_incoterm(UPPER(TRIM(nt_get_id_val(i).incoterm))),
+					ocean_port_id	 =fn_get_location(UPPER(TRIM(nt_get_id_val(i).ocean_port_unlocode))),
+					air_port_id		 =fn_get_location(UPPER(TRIM(nt_get_id_val(i).air_port_unlocode))),
+					rail_port_id	 =fn_get_location(UPPER(TRIM(nt_get_id_val(i).rail_port_unlocode))),
+					country_id		 =(SELECT cc.country_id FROM t_country cc where cc.country_code=UPPER(TRIM(t.country_code))),
+					region_id		 =fn_get_region(UPPER(TRIM(nt_get_id_val(i).country_code)))
+				WHERE row_id = nt_get_id_val(i).row_id;
+				COMMIT;
+
+			EXCEPTION
+				WHEN OTHERS THEN
+					NULL;
+			END;
+
+		END LOOP;
+		CLOSE cur_get_ids;
+
+		--Missed ids or mandatory data is missed
+		OPEN cur_missed_ids;
+		LOOP
+			FETCH cur_missed_ids BULK COLLECT INTO nt_missed_id_val LIMIT 50;
+			EXIT WHEN nt_missed_id_val.COUNT=0;
+
+			BEGIN
+				FORALL i IN nt_missed_id_val.FIRST..nt_missed_id_val.COUNT SAVE EXCEPTIONS
+				UPDATE t_factory_temp
+				SET  error_message=	RTRIM(LTRIM(nt_missed_id_val(i).remarks,','),',')
+				WHERE row_id = nt_missed_id_val(i).row_id;
+				COMMIT;
+
+			EXCEPTION
+				WHEN OTHERS THEN
+					NULL;
+			END;
+
+		END LOOP;
+		CLOSE cur_missed_ids;
+
+		--Check if there is any errors then no need to go further.
+		SELECT COUNT(1) INTO lv_count
+		FROM t_factory_temp
+		WHERE error_message IS NOT NULL;
+
+		IF lv_count=0 THEN
+			sp_merge_factory_data;
+		END IF;
+	EXCEPTION
+		WHEN OTHERS THEN
+			NULL;
+	END sp_factory_upload;
+
+	FUNCTION fn_get_region
+	(
+		pi_country_code				VARCHAR2
+	) RETURN NUMBER
+	IS
+		lv_region_id				t_region.region_id%TYPE;
+	BEGIN
+		SELECT region_id INTO lv_region_id
+		FROM  t_region
+		WHERE region_id = (SELECT region_id from t_country s,t_market m
+							WHERE s.market_id=m.market_id
+								  AND s.country_code=pi_country_code);
+
+		RETURN lv_region_id;
+	EXCEPTION
+		WHEN OTHERS THEN
+			RETURN NULL;
+	END fn_get_region;
+
+	FUNCTION fn_get_location
+	(
+		pi_location_code			IN  t_location_code.location_code%TYPE
+	) RETURN NUMBER
+	IS
+		lv_location_id				t_location_code.location_id%TYPE;
+	BEGIN
+		SELECT location_id INTO lv_location_id
+		FROM   t_location_code
+		WHERE  location_code = pi_location_code;
+
+		RETURN lv_location_id;
+	EXCEPTION
+		WHEN OTHERS THEN
+			RETURN NULL;
+	END fn_get_location;
+
+	FUNCTION fn_get_incoterm
+	(
+		pi_incoterm					IN  t_incoterm.incoterm_code%TYPE
+	) RETURN NUMBER
+	IS
+		lv_incoterm_id				t_incoterm.incoterm_id%TYPE;
+	BEGIN
+		SELECT incoterm_id INTO lv_incoterm_id
+		FROM   t_incoterm
+		WHERE  incoterm_code=pi_incoterm;
+		DBMS_OUTPUT.PUT_LINE('INCOTERM:'||lv_incoterm_id);
+		RETURN lv_incoterm_id;
+	EXCEPTION
+		WHEN OTHERS THEN
+			RETURN NULL;
+	END fn_get_incoterm;
+
+	PROCEDURE sp_merge_factory_data
+	IS
+		CURSOR cur_merge_factory
+		IS
+		SELECT *
+		FROM   t_factory_temp
+		WHERE  error_message IS NULL;
+
+		TYPE nt_merge_factory IS TABLE OF cur_merge_factory%ROWTYPE;
+		nt_merge_factory_val				nt_merge_factory;
+
+	BEGIN
+
+		OPEN cur_merge_factory;
+		LOOP
+			FETCH cur_merge_factory BULK COLLECT INTO nt_merge_factory_val LIMIT 50;
+			EXIT WHEN nt_merge_factory_val.COUNT=0;
+			BEGIN
+				FORALL i IN nt_merge_factory_val.FIRST ..nt_merge_factory_val.COUNT SAVE EXCEPTIONS
+				MERGE INTO (SELECT * FROM t_factory WHERE status='Y') f USING DUAL ON (f.factory_code = UPPER(TRIM(nt_merge_factory_val(i).factory_code)))
+				  WHEN MATCHED THEN
+				  UPDATE SET
+						factory_name		=CASE WHEN nt_merge_factory_val(i).operation='D' THEN factory_name ELSE nt_merge_factory_val(i).factory_name END,
+						incoterm_id			=CASE WHEN nt_merge_factory_val(i).operation='D' THEN incoterm_id ELSE nt_merge_factory_val(i).incoterm_id END,
+						origin_port_id		=CASE WHEN nt_merge_factory_val(i).operation='D' THEN origin_port_id ELSE nt_merge_factory_val(i).ocean_port_id END ,
+						origin_air_port_id	=CASE WHEN nt_merge_factory_val(i).operation='D' THEN origin_air_port_id ELSE nt_merge_factory_val(i).air_port_id END,
+						origin_rail_port_id	=CASE WHEN nt_merge_factory_val(i).operation='D' THEN origin_rail_port_id ELSE nt_merge_factory_val(i).rail_port_id END,
+						region_id			=CASE WHEN nt_merge_factory_val(i).operation='D' THEN region_id ELSE nt_merge_factory_val(i).region_id END,
+						source				=CASE WHEN nt_merge_factory_val(i).operation='D' THEN source ELSE nt_merge_factory_val(i).source END,
+						country_id				=CASE WHEN nt_merge_factory_val(i).operation='D' THEN country_id ELSE nt_merge_factory_val(i).country_id END,
+						last_modified_by	=nt_merge_factory_val(i).last_modified_by,
+						modification_date	=SYSDATE,
+						status 				=CASE WHEN nt_merge_factory_val(i).operation='D' THEN 'N' ELSE status END,
+						address_line1		=CASE WHEN nt_merge_factory_val(i).operation='D' THEN address_line1 ELSE nt_merge_factory_val(i).address1 END,
+						address_line2		=CASE WHEN nt_merge_factory_val(i).operation='D' THEN address_line2 ELSE nt_merge_factory_val(i).address2 END,
+						address_line3		=CASE WHEN nt_merge_factory_val(i).operation='D' THEN address_line3 ELSE nt_merge_factory_val(i).address3 END,
+						city				=CASE WHEN nt_merge_factory_val(i).operation='D' THEN city ELSE nt_merge_factory_val(i).city END,
+						zip					=CASE WHEN nt_merge_factory_val(i).operation='D' THEN zip ELSE nt_merge_factory_val(i).zip END,
+						phone				=CASE WHEN nt_merge_factory_val(i).operation='D' THEN phone ELSE nt_merge_factory_val(i).phone END,
+						state				=CASE WHEN nt_merge_factory_val(i).operation='D' THEN state ELSE nt_merge_factory_val(i).state END,
+						fax					=CASE WHEN nt_merge_factory_val(i).operation='D' THEN fax ELSE nt_merge_factory_val(i).fax END,
+						contact				=CASE WHEN nt_merge_factory_val(i).operation='D' THEN contact ELSE nt_merge_factory_val(i).contact END
+
+
+
+				  WHEN NOT MATCHED THEN
+					INSERT
+					(
+						factory_id,factory_code, factory_name, incoterm_id	, origin_port_id, origin_air_port_id, origin_rail_port_id, region_id,source,created_by,
+						creation_date,status,country_id,
+						address_line1,address_line2,address_line3,city,zip	,phone,state,fax,contact
+					)
+					VALUES
+					(
+						SEQ_FACTORY_ID.NEXTVAL,nt_merge_factory_val(i).factory_code, nt_merge_factory_val(i).factory_name, nt_merge_factory_val(i).incoterm_id	,
+						nt_merge_factory_val(i).ocean_port_id, nt_merge_factory_val(i).air_port_id, nt_merge_factory_val(i).rail_port_id,
+						nt_merge_factory_val(i).region_id,nt_merge_factory_val(i).source,nt_merge_factory_val(i).last_modified_by,SYSDATE,
+						'Y',nt_merge_factory_val(i).country_id,nt_merge_factory_val(i).address1,nt_merge_factory_val(i).address2,nt_merge_factory_val(i).address3,nt_merge_factory_val(i).city,
+						nt_merge_factory_val(i).zip,nt_merge_factory_val(i).phone,	nt_merge_factory_val(i).state,	nt_merge_factory_val(i).fax,
+						nt_merge_factory_val(i).contact
+					);
+					COMMIT;
+			EXCEPTION
+				WHEN OTHERS THEN
+					dbms_output.put_line(sqlerrm);
+			END;
+		END LOOP;
+
+		CLOSE cur_merge_factory;
+
+
+
+	EXCEPTION
+		WHEN OTHERS THEN
+			NULL;
+	END sp_merge_factory_data;
+
+END pkg_factory_upload;

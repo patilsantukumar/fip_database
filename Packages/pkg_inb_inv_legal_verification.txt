@@ -1,0 +1,21 @@
+create or replace PACKAGE  PKG_INB_INV_LEGAL_VERIFICATION
+IS
+   /*-------------------------------------------------------------------------------------------------
+          NAME        : PKG_INB_INV_LEGAL_VERIFICATION
+          PURPOSE     : This package is used for legal verifications and Tax code assignment
+          REVISIONS   :
+          VER            DATE                   AUTHOR             DESCRIPTION
+          ---------  ----------            ---------------        -----------------------
+          1.0        13/11/2015            Venkata Sudheer        CREATED THIS PACKAGE SPEC
+       -------------------------------------------------------------------------------------------------*/
+
+   /* Fetches Approved invoices and performs legal requirement check and tax code assignment */
+   PROCEDURE pr_inv_final_processing (p_job_id NUMBER);
+
+   /* Function to derive vendorNo based on Vendor Name , Destination CountryID, Service Provider City and Currency ID */
+   FUNCTION fn_derive_vendor_no (p_vendor_name                IN VARCHAR2,
+                                 p_final_dest_ctry_id         IN INTEGER,
+                                 p_Service_provider_city_id   IN INTEGER,
+                                 p_currency_id                IN INTEGER)
+      RETURN VARCHAR2;
+END PKG_INB_INV_LEGAL_VERIFICATION;

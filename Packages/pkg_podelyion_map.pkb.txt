@@ -1,0 +1,451 @@
+create or replace package body pkg_podelyion_map
+IS
+	PROCEDURE sp_podelyion_mapping_main
+	(
+		pi_job_id						IN VARCHAR2,--I-For Insertion,D--Delete,U--Update
+		pi_podely_ion_map_id			IN t_podely_ion_map.podely_ion_map_id%TYPE,
+		pi_notify_party_name			IN t_podely_ion_map.notify_party_name%TYPE,
+		pi_podely_country_code			IN t_podely_ion_map.podely_country_code%TYPE,
+		pi_podely_city			        IN t_podely_ion_map.podely_city%TYPE,
+		pi_podely_unlocode			    IN t_podely_ion_map.podely_unlocode%TYPE,
+        pi_default_ion			        IN t_podely_ion_map.default_ion%TYPE,
+		pi_mot_id					    IN t_podely_ion_map.mot_id%TYPE,
+        pi_sail_type_id					IN t_podely_ion_map.sail_type_id%TYPE,
+		pi_user							IN t_podely_ion_map.modified_by%TYPE,
+        pi_legal_entity                 IN t_podely_ion_map.legal_entity%TYPE,
+		po_response						OUT VARCHAR2
+	)
+	IS
+		lv_status						t_podely_ion_map.podely_ion_map_id%TYPE;
+		lr_podely_ion_map				t_podely_ion_map%ROWTYPE;
+		le_exception					EXCEPTION;
+		lv_error_message				VARCHAR2(1000);
+        lv_count						NUMBER;
+	BEGIN
+      BEGIN
+
+			pkg_common_util.pr_error_log
+			(
+				p_event_id        => NULL,
+				p_error_type      => pkg_common_util.v_technical_error,
+				p_error_process   => pkg_common_util.v_inb_err_process_inld,
+				p_log_level       => pkg_common_util.v_error_5,
+				p_log_message     => pi_job_id||' '||pi_notify_party_name||'-'||pi_podely_country_code||'-'||pi_default_ion||'-'||pi_podely_city||'-'||pi_podely_unlocode||'-'||pi_mot_id||'-'||pi_sail_type_id||'-'||pi_podely_ion_map_id,
+				p_created_by      => 'Podely_Ion_Map'
+			);
+
+            --Job Flag Check
+			IF NVL(pi_job_id,'-') NOT IN ('I','D','U') THEN
+				po_response:='In-Valid Job Flag';
+				RAISE le_exception;
+			END IF;
+
+			IF pi_default_ion IS NULL THEN
+				po_response:='Default ION should be mandatory for Delete and Update';
+				RAISE le_exception;
+			END IF;
+
+            IF pi_mot_id<>1 AND pi_sail_type_id IS NULL THEN
+				po_response:='Sail type is Mandatory For Non Ocean Mode';
+				RAISE le_exception;
+			END IF;
+
+			IF pi_mot_id=1 AND NVL(pi_sail_type_id,0)<>0 THEN
+				po_response:='Sail type is Not Applicable For Ocean Mode';
+				RAISE le_exception;
+			END IF;
+
+			IF 	pi_mot_id<>1 AND pi_sail_type_id IS NOT NULL THEN
+				SELECT COUNT(1) INTO lv_count FROM t_sailtype WHERE sail_type_id=pi_sail_type_id AND active_status='Y';
+				IF lv_count=0 THEN
+					po_response:='Please Provide Valid Sail Type';
+					RAISE le_exception;
+				END IF;
+			END IF;
+
+            IF pi_podely_ion_map_id IS NULL AND pi_job_id IN ('D','U') THEN
+				po_response:='Podely ION Mapping Id should be mandatory for Delete and Update';
+				RAISE le_exception;
+			END IF;
+            --Podely ION Map id Checking
+			IF pi_job_id IN ('U','D') THEN
+				lv_status:=fn_check_podely_map_id_exists(pi_podely_ion_map_id);
+
+				IF lv_status<>gv_return_success THEN
+					po_response:='Please provide valid Podely ION Map id for Edit and Delete';
+					RAISE le_exception;
+				END IF;
+			END IF;
+
+			--Already Combination exists in T_PODELY_ION_MAP
+			IF pi_job_id IN ('I','U') THEN
+				lv_status:=fn_chk_podely_map_combination
+					(
+						pi_job_id					=> pi_job_id,
+						pi_podely_ion_map_id		=> pi_podely_ion_map_id,
+						pi_notify_party_name		=> CASE WHEN pi_notify_party_name='invalid' THEN '-1' ELSE pi_notify_party_name END,
+						pi_podely_country_code		=> CASE WHEN pi_podely_country_code='invalid' THEN '-1' ELSE pi_podely_country_code END,
+						pi_podely_unlocode		    => CASE WHEN pi_podely_unlocode='invalid' THEN '-1' ELSE pi_podely_unlocode END,
+						pi_mot_id		            => pi_mot_id,
+                        pi_sail_type_id		        => CASE WHEN pi_mot_id=1 THEN -1 ELSE pi_sail_type_id END,
+                        pi_legal_entity             => pi_legal_entity,
+						po_error_message			=> lv_error_message
+					);
+                DBMS_OUTPUT.PUT_LINE('lv_status = ' || lv_status);
+				IF lv_status <>gv_return_success THEN
+					po_response:='Same combination already presents in Podely ION Map';
+					RAISE le_exception;
+				END IF;
+
+				lr_podely_ion_map.notify_party_name		:= CASE WHEN pi_notify_party_name='invalid' THEN NULL ELSE pi_notify_party_name END;
+				lr_podely_ion_map.podely_country_code	:= CASE WHEN pi_podely_country_code= 'invalid' THEN NULL ELSE pi_podely_country_code END;
+				lr_podely_ion_map.podely_unlocode	    := CASE WHEN pi_podely_unlocode='invalid' THEN NULL ELSE pi_podely_unlocode END;
+				lr_podely_ion_map.podely_city	        := CASE WHEN pi_podely_city='invalid' THEN NULL ELSE pi_podely_city END;
+				lr_podely_ion_map.mot_id				:= pi_mot_id;
+                lr_podely_ion_map.sail_type_id			:= CASE WHEN pi_mot_id=1 THEN NULL ELSE pi_sail_type_id END;
+				lr_podely_ion_map.active_status			:= 'Y';
+				lr_podely_ion_map.podely_ion_map_id		:= CASE WHEN pi_job_id='I' THEN seq_podely_ion_map_id.NEXTVAL ELSE pi_podely_ion_map_id END;
+                lr_podely_ion_map.default_ion           := pi_default_ion;
+				lr_podely_ion_map.created_date			:= SYSDATE;
+				lr_podely_ion_map.modified_date			:= SYSDATE;
+				lr_podely_ion_map.created_by			:= pi_user;
+				lr_podely_ion_map.modified_by			:= pi_user;
+                lr_podely_ion_map.legal_entity          := pi_legal_entity;
+
+				IF pi_job_id='I' THEN
+					lv_status:=fn_insert_podely_map(lr_podely_ion_map,lv_error_message);
+					IF lv_status<>gv_return_success THEN
+						po_response:='Unable to Insert the combination';
+						RAISE le_exception;
+					END IF;
+				ELSE
+					lv_status:=fn_update_podely_ion_map(pi_podely_ion_map_id,lr_podely_ion_map,lv_error_message);
+					IF lv_status<>gv_return_success THEN
+						po_response:='Unable to Update the combination';
+						RAISE le_exception;
+					END IF;
+				END IF;
+
+				--Insert/Update the
+			ELSIF pi_job_id='D' THEN
+				lv_status:=fn_delete_podely_ion_map(pi_podely_ion_map_id,pi_user,lv_error_message);
+				IF lv_status<>gv_return_success THEN
+					po_response:='Unable to Delete the combination';
+					RAISE le_exception;
+				END IF;
+			END IF;
+		EXCEPTION
+			WHEN le_exception THEN
+				ROLLBACK;
+				pkg_common_util.pr_error_log
+				(
+					p_event_id        => NULL,
+					p_error_type      => pkg_common_util.v_technical_error,
+					p_error_process   => pkg_common_util.v_inb_err_process_inld,
+					p_log_level       => pkg_common_util.v_error_5,
+					p_log_message     => po_response||'-----'||lv_error_message,
+					p_created_by      => gv_package_name
+				);
+				RETURN;
+			WHEN OTHERS THEN
+				ROLLBACK;
+				pkg_common_util.pr_error_log
+				(
+					p_event_id        => NULL,
+					p_error_type      => pkg_common_util.v_technical_error,
+					p_error_process   => pkg_common_util.v_inb_err_process_inld,
+					p_log_level       => pkg_common_util.v_error_5,
+					p_log_message     => po_response||'-----'||lv_error_message||'////'||pi_notify_party_name||'-'||pi_podely_country_code||'-'||pi_default_ion||'-'||pi_podely_city||'-'||pi_podely_unlocode||'-'||pi_mot_id||'-'||pi_sail_type_id||'-'||pi_podely_ion_map_id,
+					p_created_by      => gv_package_name
+				);
+				po_response:='Unable to Process your request currently...';
+				RETURN;
+		END;
+
+		po_response:='Success';
+		COMMIT;
+
+		IF pi_job_id IN ('I','U') THEN
+			sp_podely_affected_invoices(lr_podely_ion_map.podely_ion_map_id,pi_default_ion);
+		END IF;
+
+
+	EXCEPTION
+		WHEN OTHERS THEN
+			NULL;
+	END sp_podelyion_mapping_main;
+
+	FUNCTION fn_check_podely_map_id_exists
+	(
+		pi_podely_ion_map_id				IN t_podely_ion_map.podely_ion_map_id%TYPE
+	) RETURN NUMBER
+	IS
+		lv_podely_ion_map_id					t_podely_ion_map.podely_ion_map_id%TYPE;
+	BEGIN
+		SELECT  podely_ion_map_id INTO lv_podely_ion_map_id
+		FROM 	t_podely_ion_map
+		WHERE   active_status='Y'
+				AND podely_ion_map_id = pi_podely_ion_map_id;
+
+		RETURN gv_return_success;
+
+	EXCEPTION
+		WHEN NO_DATA_FOUND THEN
+			RETURN gv_return_no_data_found;
+		WHEN OTHERS THEN
+			RETURN gv_return_exception;
+	END fn_check_podely_map_id_exists;
+
+	FUNCTION fn_chk_podely_map_combination
+	(
+		pi_job_id						IN VARCHAR2,
+		pi_podely_ion_map_id			IN t_podely_ion_map.podely_ion_map_id%TYPE,
+		pi_notify_party_name			IN t_podely_ion_map.notify_party_name%TYPE,
+		pi_podely_country_code			IN t_podely_ion_map.podely_country_code%TYPE,
+		pi_podely_unlocode			    IN t_podely_ion_map.podely_unlocode%TYPE,
+        pi_mot_id					    IN t_podely_ion_map.mot_id%TYPE,
+        pi_sail_type_id					IN t_podely_ion_map.sail_type_id%TYPE,
+        pi_legal_entity                 IN t_podely_ion_map.legal_entity%TYPE,
+		po_error_message				OUT VARCHAR2
+	) RETURN NUMBER
+	IS
+		lv_count						NUMBER;
+	BEGIN
+			pkg_common_util.pr_error_log
+			(
+				p_event_id        => NULL,
+				p_error_type      => pkg_common_util.v_technical_error,
+				p_error_process   => pkg_common_util.v_inb_err_process_inld,
+				p_log_level       => pkg_common_util.v_error_5,
+				p_log_message     => 'Inside:'||pi_notify_party_name||'-'||pi_podely_country_code||'-'||pi_podely_unlocode||'-'||pi_mot_id||'-'||pi_sail_type_id||'-'||pi_podely_ion_map_id||'-'||pi_legal_entity,
+				p_created_by      => 'Podely_Ion_Map'
+			);
+
+
+        if pi_legal_entity is not null
+        then
+
+		EXECUTE IMMEDIATE 'SELECT COUNT(1) FROM t_podely_ion_map
+		WHERE  UPPER(TRIM(NVL(notify_party_name,''-1'')))=:1
+        AND NVL(podely_country_code,''-1'')=:2 AND NVL(podely_unlocode,''-1'')=:3 AND mot_id=:4
+        AND NVL(sail_type_id,-1)=:5 AND active_status=''Y'' AND podely_ion_map_id<>:6 and legal_entity=:7'
+		INTO lv_count USING UPPER(TRIM(pi_notify_party_name)),pi_podely_country_code,pi_podely_unlocode,pi_mot_id,pi_sail_type_id,CASE WHEN pi_job_id='I' THEN -1 ELSE pi_podely_ion_map_id END,pi_legal_entity;
+--        insert into t_podely_ion_map_new (notify_party_name,  podely_country_code) values('jaya_podley', lv_count);
+--        commit;
+        else
+        EXECUTE IMMEDIATE 'SELECT COUNT(1) FROM t_podely_ion_map
+		WHERE  UPPER(TRIM(NVL(notify_party_name,''-1'')))=:1
+        AND NVL(podely_country_code,''-1'')=:2 AND NVL(podely_unlocode,''-1'')=:3 AND mot_id=:4
+        AND NVL(sail_type_id,-1)=:5 AND active_status=''Y'' AND podely_ion_map_id<>:6'
+		INTO lv_count USING UPPER(TRIM(pi_notify_party_name)),pi_podely_country_code,pi_podely_unlocode,pi_mot_id,pi_sail_type_id,CASE WHEN pi_job_id='I' THEN -1 ELSE pi_podely_ion_map_id END;
+
+        END if;
+		--Update case
+		IF lv_count<>0 THEN
+			RETURN gv_return_failed;
+		END IF;
+
+		--Insert Case
+		RETURN gv_return_success;
+
+	EXCEPTION
+		WHEN OTHERS THEN
+			po_error_message:='Podely ION Combination Checking:'||SUBSTR(SQLERRM,1,500);
+			RETURN gv_return_exception;
+	END fn_chk_podely_map_combination;
+
+	FUNCTION fn_insert_podely_map
+	(
+		pi_podely_ion_map_rec				IN t_podely_ion_map%ROWTYPE,
+		po_error_message				    OUT VARCHAR2
+	) RETURN NUMBER
+	IS
+	BEGIN
+		INSERT INTO t_podely_ion_map VALUES pi_podely_ion_map_rec;
+		RETURN gv_return_success;
+	EXCEPTION
+		WHEN OTHERS THEN
+			po_error_message:='Podely ION Mapping Data Insertion:'||SUBSTR(SQLERRM,1,500);
+			RETURN gv_return_exception;
+	END fn_insert_podely_map;
+
+	FUNCTION fn_update_podely_ion_map
+	(
+		pi_podely_ion_map_id				IN t_podely_ion_map.podely_ion_map_id%TYPE,
+		pi_podely_ion_map_rec				IN t_podely_ion_map%ROWTYPE,
+		po_error_message				OUT VARCHAR2
+	) RETURN NUMBER
+	IS
+	BEGIN
+		UPDATE t_podely_ion_map
+		SET    notify_party_name	 = 	pi_podely_ion_map_rec.notify_party_name,
+			   podely_country_code	 =	pi_podely_ion_map_rec.podely_country_code,
+			   podely_unlocode       =	pi_podely_ion_map_rec.podely_unlocode,
+               podely_city           =	pi_podely_ion_map_rec.podely_city,
+			   mot_id                =	pi_podely_ion_map_rec.mot_id,
+               default_ion           =  pi_podely_ion_map_rec.default_ion,
+			   sail_type_id     	 =	pi_podely_ion_map_rec.sail_type_id,
+			   modified_date         =	pi_podely_ion_map_rec.modified_date,
+			   modified_by      	 = 	pi_podely_ion_map_rec.modified_by,
+               legal_entity          =  pi_podely_ion_map_rec.legal_entity
+		WHERE  podely_ion_map_id     =  pi_podely_ion_map_id;
+
+		RETURN gv_return_success;
+
+	EXCEPTION
+		WHEN OTHERS THEN
+			po_error_message:='Podely ION Mapping Data Insertion:'||SUBSTR(SQLERRM,1,500);
+			RETURN gv_return_exception;
+	END fn_update_podely_ion_map;
+
+	FUNCTION fn_delete_podely_ion_map
+	(
+		pi_podely_ion_map_id				IN t_podely_ion_map.podely_ion_map_id%TYPE,
+		pi_user							    IN t_podely_ion_map.modified_by%TYPE,
+		po_error_message				OUT VARCHAR2
+	) RETURN NUMBER
+	IS
+
+	BEGIN
+		UPDATE t_podely_ion_map SET active_status='N',modified_date=SYSDATE,modified_by=pi_user WHERE podely_ion_map_id=pi_podely_ion_map_id;
+		RETURN gv_return_success;
+
+	EXCEPTION
+		WHEN OTHERS THEN
+			po_error_message:='Podely ION Map Deletion:'||SUBSTR(SQLERRM,1,500);
+			RETURN gv_return_exception;
+	END fn_delete_podely_ion_map;
+
+	PROCEDURE sp_podely_affected_invoices
+	(
+		pi_podely_ion_map_id				IN t_podely_ion_map.podely_ion_map_id%TYPE,
+		pi_default_ion			        IN t_podely_ion_map.default_ion%TYPE
+	)
+	IS
+		lv_count							NUMBER;
+	BEGIN
+
+		--Check with Notify party only
+		UPDATE t_inb_inv_po po
+		SET ion=pi_default_ion
+		WHERE  po.po_no LIKE 'PODEF%' AND ion='99999999'
+			   AND EXISTS (SELECT 1 FROM t_inb_invoice inv,t_podely_ion_map ion
+						   WHERE inv.inv_id = po.inv_id
+								  AND inv.status =246
+								  AND inv.inv_version = pkg_common_util.v_inb_inv_version_def
+								  AND ion.podely_ion_map_id=pi_podely_ion_map_id
+								  AND ion.active_status='Y'
+								  AND inv.active_status='Y'
+								  AND inv.ship_mode_id=ion.mot_id
+								  AND ion.notify_party_name IS NOT NULL
+								  AND UPPER(TRIM(inv.notify_party_name))=UPPER(TRIM(ion.notify_party_name))
+								  AND ion.podely_country_code IS NULL
+								  AND ion.podely_unlocode IS NULL
+								  AND NVL(inv.sail_type_id,-1)=NVL(ion.sail_type_id,-1)
+							);
+		lv_count:=SQL%ROWCOUNT;
+		COMMIT;
+
+		IF lv_count>0 THEN
+			pkg_load_inb_inv_verification.pr_revalidate_invoice('-1','PKG_PODELYION_MAP');
+			RETURN;
+		END IF;
+
+		--Checking only Final dest city
+		UPDATE t_inb_inv_po po
+		SET ion=pi_default_ion
+		WHERE  po.po_no LIKE 'PODEF%' AND ion='99999999'
+			   AND EXISTS (SELECT 1 FROM t_inb_invoice inv,t_podely_ion_map ion
+						   WHERE inv.inv_id = po.inv_id
+								  AND inv.status =246
+								  AND inv.inv_version = pkg_common_util.v_inb_inv_version_def
+								  AND ion.podely_ion_map_id=pi_podely_ion_map_id
+								  AND ion.active_status='Y'
+								  AND inv.active_status='Y'
+								  AND inv.ship_mode_id=ion.mot_id
+								  AND ion.notify_party_name IS NULL
+								  AND ion.podely_country_code IN (SELECT location_code FROM t_location_code WHERE location_id=inv.final_dest_city_id)
+								  AND ion.podely_unlocode IS NULL
+								  AND NVL(inv.sail_type_id,-1)=NVL(ion.sail_type_id,-1)
+							);
+							lv_count:=SQL%ROWCOUNT;
+
+		COMMIT;
+		IF lv_count>0 THEN
+			pkg_load_inb_inv_verification.pr_revalidate_invoice('-1','PKG_PODELYION_MAP');
+			RETURN;
+		END IF;
+
+		--Only country based
+		UPDATE t_inb_inv_po po
+		SET ion=pi_default_ion
+		WHERE  po.po_no LIKE 'PODEF%' AND ion='99999999'
+			   AND EXISTS (SELECT 1 FROM t_inb_invoice inv,t_podely_ion_map ion
+						   WHERE inv.inv_id = po.inv_id
+								  AND inv.status =246
+								  AND inv.inv_version = pkg_common_util.v_inb_inv_version_def
+								  AND ion.podely_ion_map_id=pi_podely_ion_map_id
+								  AND ion.active_status='Y'
+								  AND inv.active_status='Y'
+								  AND inv.ship_mode_id=ion.mot_id
+								  AND ion.notify_party_name IS NULL
+								  AND ion.podely_country_code IS NULL
+								  AND ion.podely_unlocode IN (SELECT country_code FROM t_country WHERE country_id=inv.final_dest_ctry_id)
+								  AND NVL(inv.sail_type_id,-1)=NVL(ion.sail_type_id,-1)
+							);
+							lv_count:=SQL%ROWCOUNT;
+		COMMIT;
+		IF lv_count>0 THEN
+			pkg_load_inb_inv_verification.pr_revalidate_invoice('-1','PKG_PODELYION_MAP');
+			RETURN;
+		END IF;
+
+		UPDATE t_inb_inv_po po
+		SET ion=pi_default_ion
+		WHERE  po.po_no LIKE 'PODEF%' AND ion='99999999'
+			   AND EXISTS (SELECT 1 FROM t_inb_invoice inv,t_podely_ion_map ion
+						   WHERE inv.inv_id = po.inv_id
+								  AND inv.status =246
+								  AND inv.inv_version = pkg_common_util.v_inb_inv_version_def
+								  AND ion.podely_ion_map_id=pi_podely_ion_map_id
+								  AND ion.active_status='Y'
+								  AND inv.active_status='Y'
+								  AND inv.ship_mode_id=ion.mot_id
+								  AND UPPER(TRIM(inv.notify_party_name))=UPPER(TRIM(ion.notify_party_name))
+								  AND ion.podely_country_code IN (SELECT location_code FROM t_location_code WHERE location_id=inv.final_dest_city_id)
+								  AND ion.podely_unlocode IN (SELECT country_code FROM t_country WHERE country_id=inv.final_dest_ctry_id)
+								  AND NVL(inv.sail_type_id,-1)=NVL(ion.sail_type_id,-1)
+							);
+lv_count:=SQL%ROWCOUNT;
+		COMMIT;
+		--All notify party,final dest country and city
+		IF lv_count>0 THEN
+			pkg_load_inb_inv_verification.pr_revalidate_invoice('-1','PKG_PODELYION_MAP');
+			RETURN;
+		END IF;
+
+				pkg_common_util.pr_error_log
+				(
+					p_event_id        => NULL,
+					p_error_type      => pkg_common_util.v_technical_error,
+					p_error_process   => pkg_common_util.v_inb_err_process_inld,
+					p_log_level       => pkg_common_util.v_error_5,
+					p_log_message     => 'pi_podely_ion_map_id'||'-----'||pi_podely_ion_map_id,
+					p_created_by      => gv_package_name
+				);
+
+
+	EXCEPTION
+		WHEN OTHERS THEN
+				pkg_common_util.pr_error_log
+				(
+					p_event_id        => NULL,
+					p_error_type      => pkg_common_util.v_technical_error,
+					p_error_process   => pkg_common_util.v_inb_err_process_inld,
+					p_log_level       => pkg_common_util.v_error_5,
+					p_log_message     => 'pi_podely_ion_map_id'||'-----'||pi_podely_ion_map_id||'---'||sqlerrm,
+					p_created_by      => gv_package_name
+				);
+	END sp_podely_affected_invoices;
+
+end  pkg_podelyion_map;

@@ -1,0 +1,250 @@
+create or replace PACKAGE BODY pkg_escalation_mails_log
+IS
+
+	TYPE nt_groups_list IS TABLE OF NUMBER INDEX BY PLS_INTEGER;
+	nt_groups_list_value		nt_groups_list;
+
+PROCEDURE sp_escalation_mails
+IS
+	lr_fia_conf_rec			t_fia_config%ROWTYPE;
+	lv_interval_days		NUMBER;
+	lv_resending_count		NUMBER;
+	lv_status				NUMBER;
+	lv_remainder_duration	NUMBER;
+BEGIN
+	--Assign the groups having escalation groups
+	FOR groups IN (SELECT * FROM t_groups)
+	LOOP
+		BEGIN
+			nt_groups_list_value(groups.role_id):=groups.escalation_group_id;
+		EXCEPTION
+			WHEN OTHERS THEN
+				NULL;
+		END;
+	END LOOP;
+
+	--Interval no of days between first mail to escalation mail
+	lv_status:=pkg_common_util.fn_get_fia_config_det
+				(
+					pi_key_category		=> 'PO_MISSING_NOTIFICATION',
+					pi_key_name			=> 'INTERVAL',
+					po_config_rec		=> lr_fia_conf_rec
+				);
+
+	lv_interval_days:= lr_fia_conf_rec.key_value;
+
+	--Configured no of times escalation mails send
+	lv_status:=pkg_common_util.fn_get_fia_config_det
+				(
+					pi_key_category		=> 'PO_MISSING_NOTIFICATION_RESEND',
+					pi_key_name			=> 'INTERVAL',
+					po_config_rec		=> lr_fia_conf_rec
+				);
+	lv_resending_count :=NVL(lr_fia_conf_rec.key_value,1);
+
+	--PO Missing Invoices...
+	sp_escalation_mails_category
+	(
+		pi_type							=>'STATUS', --INVOICE_STATUS,STATUS
+		pi_type_value					=> 247, -- Assigned 5, CN Request 8, PO Missing 247 etc...
+		pi_notification_categroy		=> pkg_common_util.v_inv_po_miss_escalation_cat,
+		pi_notification_message			=> pkg_common_util.v_inv_po_missing_escalation,
+		pi_configured_interval_days		=> lv_interval_days,   --No of days after notification send
+		pi_config_times_notification 	=> lv_resending_count    --How many times escalation mail need to send
+	);
+
+	lv_resending_count:=NULL;
+	lv_interval_days  :=NULL;
+	lv_remainder_duration:=NULL;
+
+	--CN Remainder days
+	lv_status:=pkg_common_util.fn_get_fia_config_det
+				(
+					pi_key_category		=> 'CN_REQ_REMINDER_THRESHOLD',
+					pi_key_name			=> 'CN_REQ_REMINDER_THRESHOLD',
+					po_config_rec		=> lr_fia_conf_rec
+				);
+
+	lv_interval_days:= lr_fia_conf_rec.key_value;
+
+	--CN Remainder Mail counts
+	lv_status:=pkg_common_util.fn_get_fia_config_det
+				(
+					pi_key_category		=> 'CN_REQ_REMINDER_COUNT',
+					pi_key_name			=> 'CN_REQ_REMINDER_COUNT',
+					po_config_rec		=> lr_fia_conf_rec
+				);
+	lv_resending_count :=NVL(lr_fia_conf_rec.key_value,1);
+
+	--Remaing duration between one remainder to other remainder
+	lv_status:=pkg_common_util.fn_get_fia_config_det
+				(
+					pi_key_category		=> 'CN_REQ_REMINDER_RESEND_INTERVAL',
+					pi_key_name			=> 'CN_REQ_REMINDER_RESEND_INTERVAL',
+					po_config_rec		=> lr_fia_conf_rec
+				);
+	lv_remainder_duration :=NVL(lr_fia_conf_rec.key_value,1);
+
+	sp_escalation_mails_category
+	(
+		pi_type							=>'INVOICE_STATUS', --INVOICE_STATUS,STATUS
+		pi_type_value					=> 8, -- Assigned 5, CN Request 8, PO Missing 247 etc...
+		pi_notification_categroy		=> 'CN Requested Reminder' ,-- pkg_common_util.v_inv_po_miss_escalation_cat,
+		pi_notification_message			=> 'Credit Note not received for this invoice. Please send. Ignore if already sent.', --pkg_common_util.v_inv_po_missing_escalation,
+		pi_configured_interval_days		=> NVL(lv_interval_days,7),   --No of days after notification send
+		pi_config_times_notification 	=> NVL(lv_resending_count,1),    --How many times escalation mail need to send
+		pi_duration_between_remainder	=> NVL(lv_remainder_duration,1)
+	);
+
+	/*
+	--Future implementation logic.
+	--For Assigned Case
+	sp_escalation_mails_category
+	(
+		pi_type							=>'INVOICE_STATUS', --INVOICE_STATUS,STATUS
+		pi_type_value					=> 5, -- Assigned 5, CN Request 8, PO Missing 247 etc...
+		pi_notification_categroy		=> 'Assigned Invoice Escalation', --pkg_common_util.v_inv_po_miss_escalation_cat,
+		pi_notification_message			=> 'Assigned Invoice Escalation', --pkg_common_util.v_inv_po_missing_escalation,
+		pi_configured_interval_days		=> NVL(lv_interval_days,7),   --No of days after notification send
+		pi_config_times_notification 	=> NVL(lv_resending_count,1)    --How many times escalation mail need to send
+	);
+	--For CN Request Case
+	sp_escalation_mails_category
+	(
+		pi_type							=>'INVOICE_STATUS', --INVOICE_STATUS,STATUS
+		pi_type_value					=> 8, -- Assigned 5, CN Request 8, PO Missing 247 etc...
+		pi_notification_categroy		=> 'CN Request Escalation' ,-- pkg_common_util.v_inv_po_miss_escalation_cat,
+		pi_notification_message			=> 'CN Request Escalation', --pkg_common_util.v_inv_po_missing_escalation,
+		pi_configured_interval_days		=> NVL(lv_interval_days,7),   --No of days after notification send
+		pi_config_times_notification 	=> NVL(lv_resending_count,1)    --How many times escalation mail need to send
+	);
+	*/
+
+
+EXCEPTION
+	WHEN OTHERS THEN
+		NULL;
+END;
+
+PROCEDURE sp_escalation_mails_category
+(
+	pi_type							IN VARCHAR2, --INVOICE_STATUS,STATUS
+	pi_type_value					IN NUMBER, -- Assigned 5, CN Request 8, PO Missing 247 etc...
+	pi_notification_categroy		IN VARCHAR2,
+	pi_notification_message			IN VARCHAR2,
+	pi_configured_interval_days		IN NUMBER,   --No of days after notification send
+	pi_config_times_notification 	IN NUMBER,    --How many times escalation mail need to send
+	pi_duration_between_remainder	IN NUMBER DEFAULT NULL
+)
+IS
+	lv_date							DATE:=SYSDATE;
+	CURSOR cur_status_wise_records
+	IS
+	SELECT inv_id,carrier_id,invoice_no,market_user_grp_id,escalation_mail_grp_id,notify_retry_cnt,cn_notify_cnt,escalation_carrier_grp_id,
+	CASE WHEN final_dest_ctry_id in('35','167') THEN final_dest_ctry_id ELSE NULL END final_dest_ctry_id
+	FROM
+	(
+		SELECT t.inv_id,t.carrier_id,t.invoice_no,t.market_user_grp_id,fn_get_escaltion_mail_group(t.market_user_grp_id) escalation_mail_grp_id,
+			   notify_retry_cnt,cn_notify_cnt,fn_get_escaltion_mail_group(PKG_LOAD_INBOUND_INVOICES.fn_get_carrier_assigned_roleid(t.carrier_id)) escalation_carrier_grp_id,final_dest_ctry_id,
+			   (
+				select MIN(created_date) first_posted_date FROM t_inb_audit_mst_data s
+				WHERE s.TBL_NAME='T_INB_INVOICE' AND s.inv_id = t.inv_id
+					  AND s.column_name = CASE WHEN pi_type='INVOICE_STATUS' THEN 'INVOICE_STATUS' ELSE 'STATUS' END
+					  AND s.new_val IS NOT NULL
+					  AND s.new_val   =   CASE WHEN pi_type='STATUS' THEN
+												  CASE WHEN pi_type_value IN (220) THEN 'PDF Received'
+																	 WHEN pi_type_value IN (222) THEN 'PDF not received'
+																	 WHEN pi_type_value IN (210) THEN 'Received, Awaiting PDF'
+																	 WHEN pi_type_value IN (240,320,248,300,330,310) THEN 'In Process'
+																	 WHEN pi_type_value IN (241,311,313,341) THEN 'In Process (Error)'
+																	 WHEN pi_type_value IN (500,510,600) THEN 'Publish in Process'
+																	 WHEN pi_type_value IN (501,601) THEN 'Publish in Process (Error)'
+																	 WHEN pi_type_value = 610 THEN 'Sent to SAP' ELSE
+																fn_get_column_descriptions('T_INB_INVOICE','STATUS',pi_type_value) END
+												 ELSE
+													  fn_get_column_descriptions('T_INB_INVOICE','INVOICE_STATUS',pi_type_value)
+												 END
+
+			   ) first_posted_date
+		FROM  t_inb_invoice t
+		WHERE CASE WHEN pi_type='INVOICE_STATUS' THEN invoice_status ELSE status END = pi_type_value
+	)
+	WHERE first_posted_date IS NOT NULL
+		  AND ((pi_type_value=8 AND escalation_carrier_grp_id IS NOT NULL) OR (pi_type_value<>8 AND escalation_mail_grp_id IS NOT NULL))
+		  --First CN remainder send then no need to check this condition
+		  AND CASE WHEN pi_type_value=8 AND cn_notify_cnt>0 THEN (SYSDATE+1) ELSE first_posted_date + pi_configured_interval_days END > lv_date
+		  AND CASE WHEN pi_type_value=8 THEN NVL(cn_notify_cnt,0) ELSE NVL(notify_retry_cnt,0) END < pi_config_times_notification
+		  --Next CN remainder check will be applicable here
+		  AND CASE WHEN pi_type_value=8 AND cn_notify_cnt>0
+		  THEN first_posted_date + pi_configured_interval_days + (pi_duration_between_remainder*(cn_notify_cnt-1)) ELSE (SYSDATE+1) END > lv_date
+		  ;
+
+	TYPE nt_type_status_rec IS TABLE OF cur_status_wise_records%ROWTYPE;
+
+	nt_type_status_rec_val				nt_type_status_rec;
+	lv_notification_category			VARCHAR2(200);
+	lv_notification_message				VARCHAR2(200);
+
+BEGIN
+
+	OPEN cur_status_wise_records;
+	LOOP
+		FETCH cur_status_wise_records BULK COLLECT INTO nt_type_status_rec_val LIMIT 1000;
+		EXIT WHEN nt_type_status_rec_val.COUNT = 0 ;
+
+		FOR notify IN nt_type_status_rec_val.FIRST..nt_type_status_rec_val.COUNT
+		LOOP
+			BEGIN
+               	IF pi_type_value=8 THEN
+					lv_notification_category:=pi_notification_categroy;
+					lv_notification_message:=pi_notification_message;
+				ELSE
+					lv_notification_category:=pi_notification_categroy;
+					lv_notification_message:=pi_notification_message;
+				END IF;
+
+
+				pkg_load_inbound_invoices.sp_notification_rec_insertion
+				(
+					pi_invoice_no				=> nt_type_status_rec_val(notify).invoice_no,
+					pi_carrier_id				=> nt_type_status_rec_val(notify).carrier_id,
+					pi_notification_category	=> pi_notification_categroy,
+					pi_notification_reason		=> pi_notification_message,
+					pi_market_user_id			=> CASE WHEN pi_type_value=8 THEN pkg_load_inbound_invoices.fn_get_carrier_assigned_roleid(nt_type_status_rec_val(notify).carrier_id) ELSE nt_type_status_rec_val(notify).escalation_mail_grp_id END,
+					pi_escalation_grp_id        => CASE WHEN pi_type_value=8 THEN nt_type_status_rec_val(notify).escalation_carrier_grp_id END,
+					pi_reminder_count           => nvl(nt_type_status_rec_val(notify).cn_notify_cnt,0)+1,
+					pi_final_dest_ctry       => pkg_load_inbound_invoices.fn_get_country_name_code(nt_type_status_rec_val(notify).final_dest_ctry_id)
+				);
+              	--Update the mail resending counter
+        UPDATE t_inb_invoice
+				SET    invoice_status = CASE WHEN pi_type_value=8 AND NVL(cn_notify_cnt,0)+1=pi_config_times_notification THEN 15 ELSE invoice_status END,
+				       cn_notify_cnt =    CASE WHEN pi_type_value=8 THEN NVL(cn_notify_cnt,0)+1 ELSE cn_notify_cnt END,
+					   notify_retry_cnt = CASE WHEN pi_type_value=8 THEN notify_retry_cnt ELSE NVL(notify_retry_cnt,0) + 1 END
+				WHERE  inv_id = nt_type_status_rec_val(notify).inv_id;
+				COMMIT;
+
+			EXCEPTION
+				WHEN OTHERS THEN
+					NULL;
+			END;
+		END LOOP;
+	END LOOP;
+	CLOSE cur_status_wise_records;
+EXCEPTION
+	WHEN OTHERS THEN
+		NULL;
+END sp_escalation_mails_category;
+
+FUNCTION fn_get_escaltion_mail_group
+(
+	pi_market_group_id				IN NUMBER
+) RETURN NUMBER
+IS
+BEGIN
+	RETURN nt_groups_list_value(pi_market_group_id);
+EXCEPTION
+	WHEN OTHERS THEN
+		RETURN NULL;
+END fn_get_escaltion_mail_group;
+
+END pkg_escalation_mails_log;

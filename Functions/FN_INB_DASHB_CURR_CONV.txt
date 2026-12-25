@@ -1,0 +1,53 @@
+create or replace FUNCTION FN_INB_DASHB_CURR_CONV(
+pi_inv_cost        IN NUMBER,
+pi_inv_curr_id     IN NUMBER,
+pi_req_curr_id     IN NUMBER
+)RETURN NUMBER
+IS
+lv_inv_cost_conv NUMBER(10,3);
+ex_curr_conv  	EXCEPTION;
+BEGIN
+
+IF pi_inv_cost IS NULL THEN
+	RETURN NULL;
+ELSE
+    --Invoice currency and required currencies are same, no need of conversion
+    IF pi_inv_curr_id = pi_req_curr_id THEN
+        lv_inv_cost_conv := pi_inv_cost;
+
+    --Invoice amount is not USD. Convert to USD
+    ELSIF pi_req_curr_id = 2 THEN
+        SELECT (pi_inv_cost/(select CONVERSION_RATE from t_currency_conversion where currency_id = pi_inv_curr_id
+                and sysdate between from_date and to_date and active_status = 'Y' and rownum = 1)) CONV_CURR
+        INTO lv_inv_cost_conv
+		FROM DUAL;
+
+     --Invoice amount is in USD. Convert to required currency
+    ELSIF pi_inv_curr_id = 2 THEN
+        SELECT (pi_inv_cost*(select CONVERSION_RATE from t_currency_conversion where currency_id = pi_inv_curr_id
+                and sysdate between from_date and to_date and active_status = 'Y' and rownum = 1)) CONV_CURR
+        INTO lv_inv_cost_conv
+		FROM DUAL;
+
+    --Invoice amount is not USD. Convert to USD first and then convert to required currency
+    ELSE
+        SELECT ((pi_inv_cost/(select CONVERSION_RATE from t_currency_conversion where currency_id = pi_inv_curr_id
+                    and sysdate between from_date and to_date and active_status = 'Y' and rownum = 1))
+                *
+                (select CONVERSION_RATE from t_currency_conversion where currency_id = pi_req_curr_id
+                and sysdate between from_date and to_date and active_status = 'Y' and rownum = 1)) CONV_CURR
+        INTO lv_inv_cost_conv
+        FROM DUAL;
+    END IF;
+
+    IF lv_inv_cost_conv IS NULL THEN
+        RAISE ex_curr_conv;
+    END IF;
+END IF;
+    RETURN lv_inv_cost_conv;
+
+
+
+EXCEPTION WHEN OTHERS THEN
+    RAISE ex_curr_conv;
+END FN_INB_DASHB_CURR_CONV;

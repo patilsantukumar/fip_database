@@ -1,0 +1,407 @@
+create or replace PACKAGE BODY     pkg_fia_wms_load_stg_archive
+IS
+   /**************************************************************************************************
+           NAME:       PKG_FIA_WMS_LOAD_STG_ARCHIVE
+         PURPOSE:   This package is used to archive WMS loading stage tables and deleting data from archive tables based on criteria
+         REVISIONS:
+         VER            DATE                           AUTHOR                      DESCRIPTION
+         ---------  ----------                     ---------------                  -----------------------
+         1.0        16/04/2015                 Suneeja Ankana           CREATED THIS PACKAGE
+   ***************************************************************************************************/
+
+   v_interface_name     VARCHAR2 (100) := 'PKG_FIA_WMS_LOAD_STG_ARCHIVE';
+   v_err_msg            VARCHAR2 (4000);
+   v_event_id           NUMBER;
+   v_process_id         NUMBER;
+   v_no_of_rec_proces   NUMBER;
+
+   PROCEDURE pr_t_wms_pkt_instr_stg_arc
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       PR_T_WMS_PKT_INSTR_STG_ARC
+         PURPOSE:    This procedure is used to archive T_WMS_PKT_INSTR_STG table into fipob_arch.t_wms_pkt_instr_stg_arc and
+         perform deletion on original table once archival process is done. This is based on status criteria
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        16/04/2015                Suneeja         Created this Procedure.
+      ****************************************************************************************************************************************************/
+   BEGIN
+      pkg_common_util.v_procedure_name := 'PR_T_WMS_PKT_INSTR_STG_ARC';
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => pkg_common_util.v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      INSERT INTO fipob_arch.t_wms_pkt_instr_stg_arc
+         (SELECT pkt.*
+            FROM t_wms_pkt_instr_stg pkt
+           WHERE EXISTS
+                    (SELECT 1
+                       FROM t_wms_order_stg ord
+                      WHERE     ord.load_status =
+                                   pkg_common_util.v_order_load_completed
+                            AND pkt.pkt_ctrl_nbr = ord.delivery_note_no));
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      -- DELETE DATA from t_wms_pkt_instr_stg TABLE AFTER ARCHIVING
+      DELETE FROM t_wms_pkt_instr_stg pkt
+            WHERE EXISTS
+                     (SELECT 1
+                        FROM t_wms_order_stg ord
+                       WHERE     ord.load_status =
+                                    pkg_common_util.v_order_load_completed
+                             AND ord.delivery_note_no = pkt.pkt_ctrl_nbr);
+
+      COMMIT;
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => pkg_common_util.v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_err_process_inld,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END pr_t_wms_pkt_instr_stg_arc;
+
+   PROCEDURE pr_t_wms_order_stg_arc
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       PR_T_WMS_ORDER_STG_ARC
+         PURPOSE:    This procedure is used to archive T_WMS_ORDER_STG table into fipob_arch.t_wms_order_stg_arc and
+         perform deletion on original table once
+         archival process is done. This is based on status criteria
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        16/04/2015                Suneeja         Created this Procedure.
+      ****************************************************************************************************************************************************/
+   BEGIN
+      pkg_common_util.v_procedure_name := 'PR_T_WMS_ORDER_STG_ARC';
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => pkg_common_util.v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      INSERT INTO fipob_arch.t_wms_order_stg_arc
+         (SELECT ord.*
+            FROM t_wms_order_stg ord
+           WHERE ord.load_status in( pkg_common_util.v_order_load_completed,pkg_common_util.v_orders_load_complete_romi));
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      -- DELETE DATA from T_WMS_ORDER_STG TABLE AFTER ARCHIVING
+      DELETE FROM t_wms_order_stg ord
+            WHERE ord.load_status in( pkg_common_util.v_order_load_completed,pkg_common_util.v_orders_load_complete_romi);
+
+      COMMIT;
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => pkg_common_util.v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_err_process_inld,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END pr_t_wms_order_stg_arc;
+
+   PROCEDURE pr_t_wms_carton_dtl_stg_arc
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       PR_T_WMS_CARTON_DTL_STG_ARC
+         PURPOSE:    This procedure is used to archive T_WMS_CARTON_DTL_STG table into fipob_arch.t_wms_carton_dtl_stg_arc and
+         perform deletion on original table once
+         archival process is done. This is based on status criteria
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        16/04/2015                Suneeja         Created this Procedure.
+      ****************************************************************************************************************************************************/
+   BEGIN
+      pkg_common_util.v_procedure_name := 'PR_T_WMS_CARTON_DTL_STG_ARC';
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => pkg_common_util.v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      INSERT INTO fipob_arch.t_wms_carton_dtl_stg_arc
+         (SELECT cartondtl.*
+            FROM t_wms_carton_dtl_stg cartondtl
+           WHERE EXISTS
+                    (SELECT 1
+                       FROM t_wms_carton_stg carton
+                      WHERE     carton.load_status =
+                                   pkg_common_util.v_carton_load_completed
+                            AND carton.carton_no = cartondtl.carton_no));
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      -- DELETE DATA from T_WMS_CARTON_DTL_STG TABLE AFTER ARCHIVING
+      DELETE FROM t_wms_carton_dtl_stg dtl
+            WHERE EXISTS
+                     (SELECT 1
+                        FROM t_wms_carton_stg carton
+                       WHERE     carton.load_status =
+                                    pkg_common_util.v_carton_load_completed
+                             AND carton.carton_no = dtl.carton_no);
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => pkg_common_util.v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_err_process_inld,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END pr_t_wms_carton_dtl_stg_arc;
+
+   PROCEDURE pr_t_wms_carton_stg_arc
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       PR_T_WMS_CARTON_STG_ARC
+         PURPOSE:    This procedure is used to archive T_WMS_CARTON_STG table into fipob_arch.t_wms_carton_stg_arc and
+         perform deletion on original table once
+         archival process is done. This is based on status criteria
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        16/04/2015                Suneeja         Created this Procedure.
+      ****************************************************************************************************************************************************/
+   BEGIN
+      pkg_common_util.v_procedure_name := 'PR_T_WMS_CARTON_STG_ARC';
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => pkg_common_util.v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      INSERT INTO fipob_arch.t_wms_carton_stg_arc
+         (SELECT carton.*
+            FROM t_wms_carton_stg carton
+           WHERE carton.load_status in( pkg_common_util.v_carton_load_completed,pkg_common_util.v_cartons_load_complete_romi));
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      -- DELETE DATA from t_wms_carton_stg TABLE AFTER ARCHIVING
+      DELETE FROM t_wms_carton_stg carton
+            WHERE load_status in( pkg_common_util.v_carton_load_completed,pkg_common_util.v_cartons_load_complete_romi);
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => pkg_common_util.v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_err_process_inld,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END pr_t_wms_carton_stg_arc;
+
+   PROCEDURE pr_t_wms_shipment_stg_arc
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       PR_T_WMS_SHIPMENT_STG_ARC
+         PURPOSE:    This procedure is used to archive T_WMS_SHIPMENT_STG table into fipob_arch.t_wms_shipment_stg_arc and
+         perform deletion on original table once
+         archival process is done. This is based on status criteria
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        16/04/2015                Suneeja         Created this Procedure.
+      ****************************************************************************************************************************************************/
+   BEGIN
+      pkg_common_util.v_procedure_name := 'PR_T_WMS_SHIPMENT_STG_ARC';
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => pkg_common_util.v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      INSERT INTO fipob_arch.t_wms_shipment_stg_arc
+         (SELECT *
+            FROM t_wms_shipment_stg
+           WHERE load_status = pkg_common_util.v_shipments_load_completed);
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+
+      -- DELETE DATA from t_wms_shipment_stg TABLE AFTER ARCHIVING
+      DELETE FROM t_wms_shipment_stg
+            WHERE load_status = pkg_common_util.v_shipments_load_completed;
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => pkg_common_util.v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_err_process_inld,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END pr_t_wms_shipment_stg_arc;
+
+   PROCEDURE pr_shipment_load_archive
+   IS
+      v_fia_procedure_name   VARCHAR2 (30);
+      v_fia_event_id         NUMBER;
+   /***************************************************************************************************************************************************
+         NAME:       PR_SHIPMENT_LOAD_ARCHIVE
+         PURPOSE:    This procedure organise all procedures in order to archive shipment staging tables
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        16/04/2015                Suneeja         Created this Procedure.
+      ****************************************************************************************************************************************************/
+   BEGIN
+      v_fia_procedure_name := 'PR_SHIPMENT_LOAD_ARCHIVE';
+      v_fia_event_id := sq_event_id.NEXTVAL;
+      v_process_id := sq_job_id.NEXTVAL;
+
+      -- log event into t_fia_event_log table with Started status
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_fia_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => v_fia_procedure_name,
+         p_no_of_rec_proce   => 0,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      -- archive order dtl
+      pr_t_wms_pkt_instr_stg_arc;
+
+      -- archive order hdr
+      pr_t_wms_order_stg_arc;
+
+      -- archive carton dtl
+      pr_t_wms_carton_dtl_stg_arc;
+
+      -- archive carton hdr
+      pr_t_wms_carton_stg_arc;
+
+      -- archive shipment
+      pr_t_wms_shipment_stg_arc;
+
+      -- log event into t_fia_event_log table with Completed status
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_fia_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => v_fia_procedure_name,
+         p_no_of_rec_proce   => 0,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   END pr_shipment_load_archive;
+END pkg_fia_wms_load_stg_archive;

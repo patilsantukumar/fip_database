@@ -1,0 +1,4 @@
+ UPDATE t_inb_keelvar_fip_map_config 
+ SET field_label='20'' GP On-Carriage Rate_disabled',comments='In-activeted because of in-correct mapping',
+     Last_modified_by='SUBARAJ',Modification_date=SYSDATE
+ WHERE ID = 343;

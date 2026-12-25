@@ -1,0 +1,13 @@
+create or replace PACKAGE pkg_check_no_cc
+IS
+FUNCTION PR_OCEAN (p_inv_id NUMBER, P_shiptype NUMBER) RETURN VARCHAR2;
+FUNCTION PR_AIR_TRUCK (p_inv_id NUMBER , p_shiptype NUMBER) RETURN VARCHAR2;
+
+FUNCTION FN_DERIVE_UNITTYPE (p_cost_type_id       INTEGER,
+                             p_shiptype_id        INTEGER,
+                             p_rates_id           VARCHAR2,
+							 p_shipment_date	  DATE
+                            )
+    RETURN VARCHAR2;
+
+END    pkg_check_no_cc;

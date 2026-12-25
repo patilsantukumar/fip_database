@@ -1,0 +1,51 @@
+create or replace PACKAGE pkg_articles_upload
+IS
+	gv_process_id			NUMBER;
+	gv_job_id				NUMBER:=36;
+	gv_loading_status		NUMBER:=100; --Initial status
+	gv_loading_inprocess	NUMBER:=110; --Inprogress state
+	gv_loading_error		NUMBER:=120; --Loading error
+	gv_loading_exceptions	NUMBER:=130; --Loading technical errors
+	gv_loading_success		NUMBER:=200; --Success
+	gv_modified_by			VARCHAR2(50):='ARTICLE_UPLOAD';
+	gv_interface_name		VARCHAR2(30):='PKG_ARTICLES_UPLOAD';
+	gv_count				NUMBER;
+
+	gv_success				NUMBER:=0;
+	gv_failed				NUMBER:=1;
+
+	TYPE gv_nt_article IS TABLE OF t_spm_article_stg%ROWTYPE;
+	gv_nt_article_rec 				gv_nt_article;
+
+PROCEDURE sp_article_upload_controller;
+
+PROCEDURE sp_article_upload_main;
+
+PROCEDURE sp_article_opertaions
+(
+	pi_batch_id				VARCHAR2
+);
+
+FUNCTION fn_article_updation
+(
+	pi_article_rec				IN gv_nt_article,
+	pi_user						IN t_spm_article_stg.created_by%TYPE,
+	po_error_message			OUT t_spm_article_stg.error_message%TYPE
+) RETURN NUMBER;
+
+PROCEDURE sp_article_opertaions_ui
+(
+	pi_article_no						IN  t_spm_article_stg.article_no%TYPE,
+	pi_division							IN 	t_spm_article_stg.division%TYPE,
+	pi_qty								IN  t_spm_article_stg.quantity%TYPE,
+	pi_article_status					IN  t_spm_article_stg.article_status%TYPE,
+	pi_user								IN  t_spm_article_stg.created_by%TYPE,
+	po_error_message					OUT t_spm_article_stg.error_message%TYPE
+);
+
+PROCEDURE sp_mail_sending
+(
+	pi_batch_id					IN 			VARCHAR2
+);
+
+END pkg_articles_upload;

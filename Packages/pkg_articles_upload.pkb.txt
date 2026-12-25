@@ -1,0 +1,451 @@
+create or replace PACKAGE BODY pkg_articles_upload
+IS
+PROCEDURE sp_article_upload_controller
+IS
+	lv_batch_proc_name			VARCHAR2(30);
+	lv_batch_event_id			NUMBER;
+	lv_status_flag				VARCHAR2(2);
+	lv_enable_flag				VARCHAR2(2);
+	lv_count					NUMBER;
+BEGIN
+	lv_batch_proc_name := 'SP_ARTICLE_UPLOAD_CONTROLLER';
+	lv_batch_event_id  := sq_event_id.NEXTVAL;
+	gv_process_id      := sq_job_id.NEXTVAL;
+	gv_count:=NULL;
+	-- Get the status
+	lv_status_flag := pkg_common_util.fn_check_job (gv_job_id);
+
+	-- Get the enable flag
+	lv_enable_flag := pkg_common_util.fn_enable_flag (gv_job_id);
+
+	IF lv_enable_flag = pkg_common_util.v_y_status THEN
+		IF lv_status_flag = pkg_common_util.v_n_status THEN
+			--This will mark the job status to Y before start
+			pkg_common_util.pr_update_start_t_job(gv_job_id,pkg_common_util.v_y_status);
+
+			SELECT COUNT(1) INTO lv_count
+			FROM  t_spm_article_stg
+			WHERE status = gv_loading_status;
+
+			IF lv_count = 0 THEN
+				-- if no invoice available to process, log the event in t_fia_event_log table
+				pkg_common_util.pr_event_log
+				(
+					p_event_id          => lv_batch_event_id,
+					p_process_id        => gv_process_id,
+					p_proc_name         => lv_batch_proc_name,
+					p_no_of_rec_proce   => 0,
+					p_status            => pkg_common_util.v_no_records_to_process,
+					p_process_name      => gv_interface_name
+				);
+			ELSE
+				-- log event into t_fia_event_log table with Started status
+				gv_count:=	lv_count;
+				pkg_common_util.pr_event_log
+				(
+					p_event_id          => lv_batch_event_id,
+					p_process_id        => gv_process_id,
+					p_proc_name         => lv_batch_proc_name,
+					p_no_of_rec_proce   => lv_count,
+					p_status            => pkg_common_util.v_status_start,
+					p_error_message		=> NULL,
+					p_process_name      => gv_interface_name
+				);
+
+			-- calling to micro strategy procedure
+			sp_article_upload_main;
+			END IF;
+
+			--This will mark the job status to N, once the loading is completed
+			pkg_common_util.pr_update_t_job(gv_job_id,pkg_common_util.v_n_status);
+		ELSE
+		--This will log in the event log that the job is already running
+			pkg_common_util.pr_event_log
+			(
+				p_event_id          => lv_batch_event_id,
+				p_process_id        => gv_process_id,
+				p_proc_name         => lv_batch_proc_name,
+				p_no_of_rec_proce   => 0,
+				p_status            => pkg_common_util.v_status_running,
+				p_process_name      => gv_interface_name
+			);
+		END IF;
+	ELSE
+		-- if job enable flag is N this will log in the t_fia_event_log table that the job is disabled
+		pkg_common_util.pr_event_log
+		(
+			p_event_id          => lv_batch_event_id,
+			p_process_id        => gv_process_id,
+			p_proc_name         => lv_batch_proc_name,
+			p_no_of_rec_proce   => 0,
+			p_status            => pkg_common_util.v_status_job_disabled,
+			p_process_name      => gv_interface_name
+		);
+	END IF;
+
+	--Mail notification is required or not
+
+	-- log event into t_fia_event_log table with Completed status
+	pkg_common_util.pr_event_log
+	(
+		p_event_id          => lv_batch_event_id,
+		p_process_id        => gv_process_id,
+		p_proc_name         => lv_batch_proc_name,
+		p_no_of_rec_proce   => lv_count,
+		p_status            => pkg_common_util.v_status_end,
+		p_error_message		=> NULL,
+		p_process_name      => gv_interface_name
+	);
+
+
+
+EXCEPTION
+	WHEN OTHERS THEN
+	-- log record into t_fia_error_log table for the failure records
+	pkg_common_util.pr_error_log
+	(
+		p_event_id        => lv_batch_event_id,
+		p_error_type      => pkg_common_util.v_technical_error,
+		p_error_process   => pkg_common_util.v_inb_err_process_inld,
+		p_log_level       => pkg_common_util.v_error_5,
+		p_log_message     => DBMS_UTILITY.FORMAT_ERROR_BACKTRACE||'-'||SUBSTR(SQLERRM,1,200),--v_err_msg,
+		p_created_by      => gv_interface_name
+	);
+	-- update current status back to N, when there is an exception during the loading
+	pkg_common_util.pr_update_t_job(gv_job_id,pkg_common_util.v_n_status);
+END sp_article_upload_controller;
+
+PROCEDURE sp_article_upload_main
+IS
+	lv_batch_event_id  		NUMBER:= sq_event_id.NEXTVAL;
+	lv_batch_proc_name		VARCHAR2(30):='SP_TE_RATES_UPLOAD_MAIN';
+	lv_batch_id				VARCHAR2(40):=TO_CHAR(SYSTIMESTAMP,'YYYYMMDDHH24MISSFF6');
+	lv_prod_division_id		VARCHAR2(200);
+BEGIN
+	pkg_common_util.pr_event_log
+	(
+		p_event_id          => lv_batch_event_id,
+		p_process_id        => gv_process_id,
+		p_proc_name         => lv_batch_proc_name,
+		p_no_of_rec_proce   => gv_count,
+		p_status            => pkg_common_util.v_status_start,
+		p_process_name      => 'SP_TE_RATES_UPLOAD_MAIN'
+	);
+	--List of All Product Division values
+	BEGIN
+		SELECT LISTAGG(division_id,',') WITHIN GROUP(ORDER BY NULL) INTO lv_prod_division_id
+		FROM   t_prod_division;
+	EXCEPTION
+		WHEN OTHERS THEN
+			lv_prod_division_id:='1,2,3';
+	END;
+
+	--Upload all eligible records to with batch id;
+	UPDATE t_spm_article_stg
+	SET    status = gv_loading_inprocess,
+		   article_no =UPPER(TRIM(article_no)),
+		   modification_date=SYSDATE,
+		   modified_by = gv_modified_by,
+		   batch_id    = lv_batch_id,
+		   error_message=NULL
+	WHERE  status = gv_loading_status;
+	COMMIT;
+
+	--Remove duplicate articles and accepts latest article only
+	UPDATE t_spm_article_stg
+	SET    status = gv_loading_error,
+		   error_message = 'Duplicate articles received',
+		   modification_date =SYSDATE,
+		   modified_by = gv_modified_by
+	WHERE rowid IN (
+		SELECT rowids FROM (
+		SELECT rowid rowids,article_no,ROW_NUMBER() over (PARTITION BY article_no ORDER BY creation_date desc) rr
+		FROM  t_spm_article_stg
+		WHERE batch_id = lv_batch_id
+	  AND status = gv_loading_inprocess
+	  ) WHERE rr<>1
+	) AND batch_id = lv_batch_id
+	  AND status = gv_loading_inprocess;
+	COMMIT;
+
+	--60 is inactive and Apart from anything is Active...
+	UPDATE t_spm_article_stg
+	SET  status = gv_loading_error,
+		 error_message = RTRIM(LTRIM(CASE WHEN article_no IS NULL THEN 'Article No is empty' END||'|'||
+						 CASE WHEN quantity IS NULL THEN 'Quantity is empty' END||'|'||
+						 CASE WHEN article_status IS NULL THEN 'Active status is empty' END||'|'||
+						 CASE WHEN INSTR(','||lv_prod_division_id||',',','||TRIM(division)||',')=0 THEN 'Provide Valid Division' END, '|'),'|'),
+		 modification_date =SYSDATE,
+		 modified_by = gv_modified_by
+	WHERE batch_id = lv_batch_id
+	  AND status = gv_loading_inprocess
+	  AND (article_no IS NULL OR quantity IS NULL OR article_status IS NULL OR INSTR(','||lv_prod_division_id||',',','||TRIM(division)||',')=0);
+	COMMIT;
+
+	--Invoke this procedure to update/insert/delete the records
+	sp_article_opertaions(lv_batch_id);
+
+	UPDATE t_spm_article_stg
+	SET error_message ='Succes',
+		modification_date=SYSDATE,
+		status =gv_loading_success
+	WHERE batch_id=lv_batch_id
+		  AND status=gv_loading_inprocess;
+	COMMIT;
+
+	pkg_common_util.pr_event_log
+	(
+		p_event_id          => lv_batch_event_id,
+		p_process_id        => gv_process_id,
+		p_proc_name         => lv_batch_proc_name,
+		p_no_of_rec_proce   => gv_count,
+		p_status            => pkg_common_util.v_status_end,
+		p_error_message		=> NULL,
+		p_process_name      => gv_interface_name
+	);
+
+EXCEPTION
+	WHEN OTHERS THEN
+		pkg_common_util.pr_event_log
+		(
+			p_event_id          => lv_batch_event_id,
+			p_process_id        => gv_process_id,
+			p_proc_name         => lv_batch_proc_name,
+			p_no_of_rec_proce   => gv_count,
+			p_status            => 'Error',
+			p_error_message		=> DBMS_UTILITY.FORMAT_ERROR_BACKTRACE||'-'||SUBSTR(SQLERRM,1,200),
+			p_process_name      => gv_interface_name
+		);
+END sp_article_upload_main;
+
+
+PROCEDURE sp_article_opertaions
+(
+	pi_batch_id				VARCHAR2
+)
+IS
+	CURSOR cur_article
+	IS
+	SELECT r.* FROM t_spm_article_stg r
+	WHERE batch_id = pi_batch_id
+		  AND status = gv_loading_inprocess;
+
+	--TYPE nt_article IS TABLE OF cur_article%ROWTYPE;
+	nt_article_val 				gv_nt_article;
+
+	lv_status 					NUMBER;
+	lv_error_message			t_spm_article_stg.error_message%TYPE;
+BEGIN
+
+	OPEN cur_article;
+	LOOP
+		FETCH cur_article BULK COLLECT INTO nt_article_val LIMIT 100;
+		EXIT WHEN nt_article_val.COUNT =0;
+
+		BEGIN
+			lv_status:=fn_article_updation(nt_article_val,gv_modified_by,lv_error_message);
+
+		EXCEPTION
+			WHEN OTHERS THEN
+				NULL;
+		END;
+
+		-- FORALL i IN nt_article_val.FIRST..nt_article_val.COUNT SAVE EXCEPTIONS
+		-- UPDATE t_spm_article_stg
+		-- SET    status = gv_loading_success
+		-- WHERE  rowid = nt_article_val(i).rowids
+			   -- AND status = gv_loading_inprocess;
+		-- COMMIT;
+	END LOOP;
+	CLOSE cur_article;
+
+EXCEPTION
+	WHEN OTHERS THEN
+		NULL;
+END sp_article_opertaions;
+
+FUNCTION fn_article_updation
+(
+	pi_article_rec				IN gv_nt_article,
+	pi_user						IN t_spm_article_stg.created_by%TYPE,
+	po_error_message			OUT t_spm_article_stg.error_message%TYPE
+) RETURN NUMBER
+IS
+	lv_error_count 				NUMBER;
+	lv_error_idx				NUMBER;
+	lv_err_msg 					t_spm_article_stg.error_message%TYPE;
+BEGIN
+	FORALL i IN pi_article_rec.FIRST ..pi_article_rec.COUNT SAVE EXCEPTIONS
+	MERGE INTO t_spm_article USING DUAL ON (article_no = pi_article_rec(i).article_no)
+		  WHEN MATCHED THEN
+		  UPDATE SET
+				division		 	=pi_article_rec(i).division,
+				quantity 		 	=pi_article_rec(i).quantity,
+				article_status	 	=pi_article_rec(i).article_status,
+				modified_by			=pi_user,
+				modification_date	=SYSDATE
+		  WHEN NOT MATCHED THEN
+			INSERT (
+				article_no,		division,	quantity,		article_status,
+				created_by,		creation_date,		modified_by,	modification_date
+			)
+			VALUES
+			(
+				pi_article_rec(i).article_no,		pi_article_rec(i).division,	pi_article_rec(i).quantity,		pi_article_rec(i).article_status,
+				pi_article_rec(i).created_by,		SYSDATE ,		pi_user ,	SYSDATE
+			);
+	COMMIT;
+	po_error_message:='Success';
+	RETURN gv_success;
+EXCEPTION
+	WHEN OTHERS THEN
+		lv_error_count := SQL%BULK_EXCEPTIONS.count;
+		 FOR i IN 1..lv_error_count
+		 LOOP
+				lv_error_idx:=SQL%BULK_EXCEPTIONS(i).error_index;
+				lv_err_msg := SUBSTR(SQLERRM,1,150);
+				lv_err_msg := lv_err_msg|| SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+
+				UPDATE t_spm_article_stg
+				SET  error_message 		=lv_err_msg,
+					 modified_by		=pi_user,
+					 modification_date	=SYSDATE
+				WHERE batch_id = pi_article_rec(lv_error_idx).batch_id
+					  AND status = gv_loading_inprocess
+					  AND article_no = pi_article_rec(lv_error_idx).article_no;
+				COMMIT;
+
+		 END LOOP;
+		po_error_message:='Technical Error:'||lv_err_msg;
+		RETURN gv_failed;
+END fn_article_updation;
+
+PROCEDURE sp_article_opertaions_ui
+(
+	pi_article_no						IN  t_spm_article_stg.article_no%TYPE,
+	pi_division							IN 	t_spm_article_stg.division%TYPE,
+	pi_qty								IN  t_spm_article_stg.quantity%TYPE,
+	pi_article_status					IN  t_spm_article_stg.article_status%TYPE,
+	pi_user								IN  t_spm_article_stg.created_by%TYPE,
+	po_error_message					OUT t_spm_article_stg.error_message%TYPE
+)
+IS
+	lv_article_rec						gv_nt_article:=gv_nt_article();--t_spm_article_stg%ROWTYPE;
+	lv_status							NUMBER;
+BEGIN
+	lv_article_rec.extend;
+	lv_article_rec(1).article_no := pi_article_no;
+	lv_article_rec(1).division   := pi_division;
+	lv_article_rec(1).quantity   := pi_qty;
+	lv_article_rec(1).article_status :=pi_article_status;
+	lv_article_rec(1).created_by     :=pi_user;
+
+	lv_status := fn_article_updation(lv_article_rec,pi_user,po_error_message);
+
+EXCEPTION
+	WHEN OTHERS THEN
+		NULL;
+END sp_article_opertaions_ui;
+
+PROCEDURE sp_mail_sending
+(
+	pi_batch_id					IN 			VARCHAR2
+)
+IS
+
+	lv_mail_from          varchar2(100) := 'fip_it_support@adidas-group.com';
+	lv_mail_server        varchar2(30);
+	lv_mail_footer        constant varchar2(1000) := '</font></body></html>';
+	lv_recip				VARCHAR2(200);
+
+	v_connection             UTL_SMTP.connection;
+	-- mime blocks (the sections of the email body that can become attachments)
+	-- must be delimited by a string, this particular string is just an example
+	c_mime_boundary CONSTANT VARCHAR2(256) := '-----AABCDEFBBCCC0123456789DE';
+
+BEGIN
+	--Mailing Server
+	SELECT key_value
+	INTO   lv_mail_server
+	FROM   t_fia_config
+	WHERE  key_category = 'EMAIL' AND key_name = 'HOST_NAME';
+
+	SELECT key_value
+	INTO   lv_recip
+	FROM   t_fia_config
+	WHERE  key_category = 'ARTICLES_NOTIFICATIONS' AND key_name = 'RECIEVERS';
+
+    v_connection := UTL_SMTP.open_connection(lv_mail_server);
+    UTL_SMTP.helo(v_connection, lv_mail_server);
+    UTL_SMTP.mail(v_connection, lv_mail_from);
+
+	For i IN (SELECT ''||(column_value)||'' rec FROM  xmltable(('"'|| REPLACE(lv_recip, ',', '","')|| '"')))
+	LOOP
+		UTL_SMTP.rcpt(v_connection, i.rec);
+	END LOOP;
+    UTL_SMTP.open_data(v_connection);
+
+    UTL_SMTP.write_data(v_connection, 'From: ' || lv_mail_from || UTL_TCP.crlf);
+    UTL_SMTP.write_data(v_connection, 'To: ' || lv_recip || UTL_TCP.crlf);
+    UTL_SMTP.write_data(v_connection, 'Subject: '||'Article Upload Summary '||TO_CHAR(SYSTIMESTAMP,'YYYY-MON-DD HH24:MI:SS.FF6') || UTL_TCP.crlf);
+    UTL_SMTP.write_data(v_connection, 'MIME-Version: 1.0' || UTL_TCP.crlf);
+    UTL_SMTP.write_data(v_connection, 'Content-Type: multipart/mixed; boundary="' || c_mime_boundary || '"' || UTL_TCP.crlf);
+
+
+    UTL_SMTP.write_data(v_connection,'This is a multi-part message in MIME format.' || UTL_TCP.crlf);
+    UTL_SMTP.write_data(v_connection, '--' || c_mime_boundary || UTL_TCP.crlf);
+
+    UTL_SMTP.write_data(v_connection, 'Content-Type: text/html "' || UTL_TCP.crlf||  UTL_TCP.crlf);
+	UTL_SMTP.write_data(v_connection, 'Hi Team,</BR>');
+	UTL_SMTP.write_data(v_connection, UTL_TCP.crlf||UTL_TCP.crlf);
+	utl_smtp.write_data(v_connection,'<table cellspacing="0" cellpadding="0" border = 2>');
+
+			utl_smtp.write_data(v_connection,
+			  '<H3><tr>'||
+			  '<td width="220"><font face="Calibri">'||'Batch id'||
+			  '<td width="180"><font face="Calibri">'||'Total No of Records'||
+			  '<td width="800"><font face="Calibri">'||'Failed Cnt'||
+			  '<td width="1000"><font face="Calibri">'||'Success Cnt'||
+			  '</tr></H3>'||UTL_TCP.crlf
+			  )	;
+
+		FOR i IN (SELECT batch_id,COUNT(1) total_no_records,COUNT(CASE WHEN status<>gv_loading_success THEN 1 END) failed_cnt,
+				         COUNT(CASE WHEN status=gv_loading_success THEN 1 END) success_cnt
+		          FROM t_spm_article_stg WHERE batch_id=pi_batch_id
+				  GROUP BY batch_id
+				  )
+		LOOP
+			utl_smtp.write_data(v_connection,
+			  '<tr>'||
+			  '<td width="220"><font face="Calibri">'||i.batch_id||
+			  '<td width="180"><font face="Calibri">'||i.total_no_records||
+			  '<td width="800"><font face="Calibri">'||i.failed_cnt||
+			  '<td width="1000"><font face="Calibri">'||i.success_cnt||
+			  '</tr>'||UTL_TCP.crlf
+			  );
+		END LOOP;
+
+		utl_smtp.write_data(v_connection,'</table>');
+		utl_smtp.write_data(v_connection,'</BR></BR>Note:Batch id is dynamically changed');
+		UTL_SMTP.write_data(v_connection, 'Thanks &'||' Regards,');
+		utl_smtp.write_data(v_connection,'</BR>FIP Team');
+		UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);
+		UTL_SMTP.write_data(v_connection, '--' || c_mime_boundary || '--' || UTL_TCP.crlf);
+
+		utl_smtp.close_data(v_connection);
+		utl_smtp.quit(v_connection);
+
+EXCEPTION
+	WHEN OTHERS THEN
+	pkg_common_util.pr_error_log
+	(
+		p_event_id        => NULL,
+		p_error_type      => pkg_common_util.v_technical_error,
+		p_error_process   => pkg_common_util.v_inb_err_process_inld,
+		p_log_level       => pkg_common_util.v_error_5,
+		p_log_message     => DBMS_UTILITY.FORMAT_ERROR_BACKTRACE||'-Error:'||SUBSTR(SQLERRM,1,500),--v_err_msg,
+		p_created_by      => 'SP_MAIL_SENDING'
+	);
+END sp_mail_sending;
+
+END pkg_articles_upload;

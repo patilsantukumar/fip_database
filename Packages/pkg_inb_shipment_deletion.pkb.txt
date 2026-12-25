@@ -1,0 +1,490 @@
+create or replace PACKAGE BODY PKG_INB_SHIPMENT_DELETION
+IS
+   /*------------------------------------------------------------------------------------------
+      NAME:       PKG_INB_SHIPMENT_DELETION
+      PURPOSE:
+      1. All linked Containers, POs and Milestones will be inactivated accordingly.
+      2. The consolContainer ,consolBL entities will be updated to remove the weight,
+		 volume, quantity from this deleted shipment
+      REVISIONS:
+      Ver        Date        Author           Description
+      ---------  ----------  ---------------  ------------------------------------
+      1.0        11/19/2015      suneeja_ankana       1. Created this package.
+   ------------------------------------------------------------------------------------------*/
+   v_interface_name     VARCHAR2 (30) := 'PKG_INB_SHIPMENT_DELETION';
+   v_modified_by        VARCHAR2 (100) := 'SHIPMENT_DELETION';
+   v_process_id         NUMBER;
+   v_event_id           NUMBER;
+   v_no_of_rec_proces   NUMBER;
+   v_err_msg            VARCHAR2 (4000);
+   v_idx                NUMBER;
+   v_errno              NUMBER;
+
+   PROCEDURE pr_delete_shipments
+   IS
+      /*------------------------------------------------------------------------------------------
+          NAME:       PR_DELETE_SHIPMENTS
+          PURPOSE:   This procedure is used to load the data from staging tables into FIP main tables.
+          REVISIONS:
+          VER            DATE                   AUTHOR             DESCRIPTION
+          ---------  ----------            ---------------     ------------------------------------
+          1.0        11/30/2015                 Suneeja         Created this Procedure.
+       ------------------------------------------------------------------------------------------*/
+      -- fetch container data
+      CURSOR fetchconsolidatecont IS
+         SELECT shipment.shipment_id,
+                consol.container_no,
+                consol.cont_shp_date,
+                cont.volume,
+                cont.actual_weight
+           FROM t_inb_container cont,
+                t_inb_consol_container consol,
+                t_inb_shipment shipment
+          WHERE     cont.container_no = consol.container_no
+                AND cont.active_status = consol.active_status
+                AND shipment.shipped_date = consol.cont_shp_date
+                AND shipment.shipment_id = cont.shipment_id
+                AND shipment.active_status = cont.active_status
+                AND EXISTS
+                       (SELECT 1
+                          FROM t_inb_shp_del_stg
+                         WHERE     status =
+                                      pkg_common_util.v_shpmt_del_stg_load_comp
+                               AND shipment_id = shipment.shipment_id
+                               AND shipment.active_status =
+                                      pkg_common_util.v_y_status);
+
+      TYPE fetchconsolidatecont_tab IS TABLE OF fetchconsolidatecont%ROWTYPE
+         INDEX BY PLS_INTEGER;
+
+      v_fetchconsolidatecont_tab   fetchconsolidatecont_tab;
+
+      -- fetch bl data
+      CURSOR fetchconsolidatebl
+      IS
+         SELECT po.shipment_id,
+                consol.bl_no,
+                po.volume,
+                po.weight,
+                po.qty
+           FROM t_inb_po po, t_inb_consol_bl consol
+          WHERE     po.bl_no = consol.bl_no
+                AND po.active_status = consol.active_status
+                AND EXISTS
+                       (SELECT 1
+                          FROM t_inb_shp_del_stg
+                         WHERE     status =
+                                      pkg_common_util.v_shpmt_del_stg_load_comp
+                               AND shipment_id = po.shipment_id
+                               AND po.active_status =
+                                      pkg_common_util.v_y_status);
+
+      TYPE fetchconsolidatebl_tab IS TABLE OF fetchconsolidatebl%ROWTYPE
+         INDEX BY PLS_INTEGER;
+
+      v_fetchconsolidatebl_tab     fetchconsolidatebl_tab;
+
+      -- fetch shipments which are to be deleted
+      CURSOR fetchshipmentId
+      IS
+         SELECT shipment_id
+           FROM T_INB_SHP_DEL_STG
+          WHERE status = pkg_common_util.v_shpmt_del_stg_load_comp;
+
+      TYPE fetchshipmentId_tab IS TABLE OF fetchshipmentId%ROWTYPE
+         INDEX BY PLS_INTEGER;
+
+      v_fetchshipmentId_tab        fetchshipmentId_tab;
+   BEGIN
+      /* ------------------------------ Event Logging ------------------------------------- */
+      pkg_common_util.v_procedure_name := 'PR_DELETE_SHIPMENTS';
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      -- log event into t_fia_event_log table with Started status
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => pkg_common_util.v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      /*------------------Consolidation Container Update --------------------------*/
+
+      BEGIN
+
+		--Updating Duplicate Records First
+	    UPDATE t_inb_shp_del_stg ss
+		SET ss.status = pkg_common_util.v_inb_stg_preprocess_duplicate,
+			ss.modification_date = SYSDATE,
+			ss.last_modified_by  = pkg_common_util.v_procedure_name
+		WHERE ss.rowid NOT IN
+	    (
+			SELECT MAX(ROWID)
+			FROM  t_inb_shp_del_stg
+			WHERE 	status = pkg_common_util.v_shpmt_del_stg_load_comp
+			GROUP BY shipment_id
+		) AND status = pkg_common_util.v_shpmt_del_stg_load_comp;
+		COMMIT;
+
+         OPEN fetchconsolidatecont;
+
+         LOOP
+            FETCH fetchconsolidatecont
+               BULK COLLECT INTO v_fetchconsolidatecont_tab
+               LIMIT pkg_common_util.v_batch_size;
+
+            EXIT WHEN v_fetchconsolidatecont_tab.COUNT = 0;
+
+            BEGIN
+               FORALL idx IN 1 .. v_fetchconsolidatecont_tab.COUNT
+                 SAVE EXCEPTIONS
+                  -- update consolidated container table
+                  UPDATE t_inb_consol_container consol
+                     SET volume =
+                              consol.volume
+                            - v_fetchconsolidatecont_tab (idx).volume,
+                         actual_weight =
+                              consol.actual_weight
+                            - v_fetchconsolidatecont_tab (idx).actual_weight,
+                         modification_date = SYSDATE,
+                         last_modified_by = pkg_common_util.v_procedure_name
+                   WHERE     cont_shp_date =
+                                v_fetchconsolidatecont_tab (idx).cont_shp_date
+                         AND container_no =
+                                v_fetchconsolidatecont_tab (idx).container_no;
+
+               FORALL idx IN 1 .. v_fetchconsolidatecont_tab.COUNT
+                 SAVE EXCEPTIONS
+                  -- update consolidated container table with active status as N when volume and weight are zero
+                  UPDATE t_inb_consol_container consol
+                     SET active_status = pkg_common_util.v_n_status, -- Mark old container as inactive,
+                         last_modified_by = v_modified_by,
+                         modification_date = SYSDATE
+                   WHERE     cont_shp_date =
+                                v_fetchconsolidatecont_tab (idx).cont_shp_date
+                         AND container_no =
+                                v_fetchconsolidatecont_tab (idx).container_no
+                         AND (volume = 0 AND actual_weight = 0);
+
+               FORALL idx IN 1 .. v_fetchconsolidatecont_tab.COUNT
+                 SAVE EXCEPTIONS
+                  -- update container table with active status as N
+                  UPDATE t_inb_container cont
+                     SET active_status = pkg_common_util.v_n_status, -- Mark old container as inactive,
+                         last_modified_by = v_modified_by,
+                         modification_date = SYSDATE
+                   WHERE     cont.shipment_id =
+                                v_fetchconsolidatecont_tab (idx).shipment_id
+                         AND cont.container_no =
+                                v_fetchconsolidatecont_tab (idx).container_no;
+
+               FOR i IN 1 .. v_fetchconsolidatecont_tab.COUNT
+               LOOP
+                  v_no_of_rec_proces :=
+                     v_no_of_rec_proces + SQL%BULK_ROWCOUNT (i);
+               END LOOP;
+            EXCEPTION
+               WHEN OTHERS
+               THEN
+                  /* Handles the exception */
+                  FOR ind IN 1 .. SQL%BULK_EXCEPTIONS.COUNT
+                  LOOP
+                     v_idx := SQL%BULK_EXCEPTIONS (ind).ERROR_INDEX;
+                     v_errno := SQL%BULK_EXCEPTIONS (ind).ERROR_CODE;
+                     v_err_msg := SQLERRM (-v_errno);
+
+                     -- UPDATE status in staging table to deletion error
+                     UPDATE t_inb_shp_del_stg
+                        SET status = pkg_common_util.v_shpmt_del_err,
+                            modification_date = SYSDATE,
+                            last_modified_by =
+                               pkg_common_util.v_procedure_name
+                      WHERE shipment_id =
+                               v_fetchconsolidatecont_tab (ind).shipment_id;
+
+                     --log record into t_fia_error_log table for the failure records
+                     pkg_common_util.pr_error_log (
+                        p_event_id        => v_event_id,
+                        p_error_type      => pkg_common_util.v_technical_error,
+                        p_shipment_no     => v_fetchconsolidatecont_tab (ind).shipment_id,
+                        p_error_process   => pkg_common_util.v_err_process_shipdel,
+                        p_log_level       => pkg_common_util.v_error_5,
+                        p_log_message     => v_err_msg,
+                        p_created_by      => v_interface_name);
+                  END LOOP;
+            END;
+         END LOOP;
+
+         CLOSE fetchconsolidatecont;
+      END;
+
+      COMMIT;
+
+      /*------------------Consolidation BL Update --------------------------*/
+
+      BEGIN
+         OPEN fetchconsolidatebl;
+
+         LOOP
+            FETCH fetchconsolidatebl
+               BULK COLLECT INTO v_fetchconsolidatebl_tab
+               LIMIT pkg_common_util.v_batch_size;
+
+            EXIT WHEN v_fetchconsolidatebl_tab.COUNT = 0;
+
+            BEGIN
+               FORALL idx IN 1 .. v_fetchconsolidatebl_tab.COUNT
+                 SAVE EXCEPTIONS
+                  -- update consolidated bl table
+                  UPDATE t_inb_consol_bl bl
+                     SET volume =
+                            bl.volume - v_fetchconsolidatebl_tab (idx).volume,
+                         weight =
+                            bl.weight - v_fetchconsolidatebl_tab (idx).weight,
+                         qty = bl.qty - v_fetchconsolidatebl_tab (idx).qty,
+                         modification_date = SYSDATE,
+                         last_modified_by = pkg_common_util.v_procedure_name
+                   WHERE bl_no = v_fetchconsolidatebl_tab (idx).bl_no;
+
+               FORALL idx IN 1 .. v_fetchconsolidatebl_tab.COUNT
+                 SAVE EXCEPTIONS
+                  -- update consolidated bl table with active status as N
+                  UPDATE t_inb_consol_bl bl
+                     SET active_status = pkg_common_util.v_n_status, -- Mark old bl as inactive,
+                         last_modified_by = v_modified_by,
+                         modification_date = SYSDATE
+                   WHERE     bl_no = v_fetchconsolidatebl_tab (idx).bl_no
+                         AND (volume = 0 AND weight = 0 AND qty = 0);
+
+               FORALL idx IN 1 .. v_fetchconsolidatebl_tab.COUNT
+                 SAVE EXCEPTIONS
+                  -- update po table with active status as N
+                  UPDATE t_inb_po po
+                     SET active_status = pkg_common_util.v_n_status, -- Mark old bl as inactive,
+                         last_modified_by = v_modified_by,
+                         modification_date = SYSDATE
+                   WHERE     po.shipment_id =
+                                v_fetchconsolidatebl_tab (idx).shipment_id
+                         AND po.bl_no = v_fetchconsolidatebl_tab (idx).bl_no;
+
+               FORALL idx IN 1 .. v_fetchconsolidatebl_tab.COUNT
+                  -- update shipment table
+                  UPDATE t_inb_shipment shipment
+                     SET active_status = pkg_common_util.v_n_status, -- Mark old shipment as inactive,
+                         last_modified_by = v_modified_by,
+                         modification_date = SYSDATE
+                   WHERE shipment.shipment_id =
+                            v_fetchconsolidatebl_tab (idx).shipment_id;
+
+               FOR i IN 1 .. v_fetchconsolidatebl_tab.COUNT
+               LOOP
+                  v_no_of_rec_proces :=
+                     v_no_of_rec_proces + SQL%BULK_ROWCOUNT (i);
+               END LOOP;
+            EXCEPTION
+               WHEN OTHERS
+               THEN
+                  FOR ind IN 1 .. SQL%BULK_EXCEPTIONS.COUNT
+                  LOOP
+                     v_idx := SQL%BULK_EXCEPTIONS (ind).ERROR_INDEX;
+                     v_errno := SQL%BULK_EXCEPTIONS (ind).ERROR_CODE;
+                     v_err_msg := SQLERRM (-v_errno);
+
+                     -- UPDATE status in staging table to deletion error
+                     UPDATE t_inb_shp_del_stg
+                        SET status = pkg_common_util.v_shpmt_del_err,
+                            modification_date = SYSDATE,
+                            last_modified_by =
+                               pkg_common_util.v_procedure_name
+                      WHERE shipment_id =
+                               v_fetchconsolidatebl_tab (ind).shipment_id;
+
+                     --log record into t_fia_error_log table for the failure records
+                     pkg_common_util.pr_error_log (
+                        p_event_id        => v_event_id,
+                        p_error_type      => pkg_common_util.v_technical_error,
+                        p_shipment_no     => v_fetchconsolidatebl_tab (ind).shipment_id,
+                        p_error_process   => pkg_common_util.v_err_process_shipdel,
+                        p_log_level       => pkg_common_util.v_error_5,
+                        p_log_message     => v_err_msg,
+                        p_created_by      => v_interface_name);
+                  END LOOP;
+            END;
+         END LOOP;
+
+         CLOSE fetchconsolidatebl;
+      END;
+
+      COMMIT;
+
+      /* --------------------------- Status update for successful load into main tables  -----------------------*/
+      UPDATE T_INB_SHP_DEL_STG
+         SET status = pkg_common_util.v_shpmt_del_comp,
+             modification_date = SYSDATE,
+             last_modified_by = pkg_common_util.v_procedure_name
+       WHERE status = pkg_common_util.v_shpmt_del_stg_load_comp;
+
+      COMMIT;
+
+      -- log event into t_fia_event_log table with Completed status
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => pkg_common_util.v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         --log record into t_fia_error_log table for the failure records
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_err_process_shipdel,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => pkg_common_util.v_procedure_name);
+   END;
+
+   PROCEDURE pr_controller
+   IS
+      v_count             NUMBER;
+      v_batch_proc_name   VARCHAR2 (30);
+      v_batch_event_id    NUMBER;
+      v_enable_flag       VARCHAR2 (2);
+      v_status_flag       VARCHAR2 (2);
+   /*------------------------------------------------------------------------------------------
+    NAME:       PR_CONTROLLER
+    PURPOSE:    This procedure is used to trigger sub-procs to delete shipment data from the main tables
+                      This is the main procedure to be invoked first in this package.
+   REVISIONS:
+   Ver        Date        Author           Description
+   ---------  ----------  ---------------  ------------------------------------
+   1.0        12/02/2015      suneeja_ankana       1. Created this package.
+------------------------------------------------------------------------------------------*/
+   BEGIN
+      v_batch_proc_name := 'PR_CONTROLLER';
+      v_batch_event_id := sq_event_id.NEXTVAL;
+      v_process_id := sq_job_id.NEXTVAL;
+
+      -- Get the status
+      v_status_flag :=
+         pkg_common_util.fn_check_job (pkg_common_util.v_shpmt_del_job_id);
+
+      -- Get the enable flag
+      v_enable_flag :=
+         pkg_common_util.fn_enable_flag (pkg_common_util.v_shpmt_del_job_id);
+
+      IF v_enable_flag = pkg_common_util.v_y_status
+      THEN
+         IF v_status_flag = pkg_common_util.v_n_status
+         THEN
+            --This will mark the job status to Y before start
+            pkg_common_util.pr_update_start_t_job (
+               pkg_common_util.v_shpmt_del_job_id,
+               pkg_common_util.v_y_status);
+
+            -- Get the count from stg table for which deletion is completed in main tables
+            SELECT COUNT (*)
+              INTO v_count
+              FROM T_INB_SHP_DEL_STG
+             WHERE status = pkg_common_util.v_shpmt_del_stg_load_comp;
+
+            -- If count is 0, no records exists to load from stg to main tables
+            IF v_count = 0
+            THEN
+               -- if no invoice available to process, log the event in t_fia_event_log table
+               pkg_common_util.pr_event_log (
+                  p_event_id          => v_batch_event_id,
+                  p_process_id        => v_process_id,
+                  p_proc_name         => v_batch_proc_name,
+                  p_no_of_rec_proce   => 0,
+                  p_status            => pkg_common_util.v_no_records_to_process,
+                  p_process_name      => v_interface_name);
+            ELSE
+               -- log event into t_fia_event_log table with Started status
+               pkg_common_util.pr_event_log (
+                  p_event_id          => v_batch_event_id,
+                  p_process_id        => v_process_id,
+                  p_proc_name         => v_batch_proc_name,
+                  p_no_of_rec_proce   => 0,
+                  p_status            => pkg_common_util.v_status_start,
+                  p_process_name      => v_interface_name);
+
+               -- delete shipments from main tables
+               pr_delete_shipments;
+            END IF;
+
+            --This will mark the job status to N, once the loading is completed
+            pkg_common_util.pr_update_t_job (
+               pkg_common_util.v_shpmt_del_job_id,
+               pkg_common_util.v_n_status);
+         ELSE
+            --This will log in the event log that the job is already running
+            pkg_common_util.pr_event_log (
+               p_event_id          => v_batch_event_id,
+               p_process_id        => v_process_id,
+               p_proc_name         => v_batch_proc_name,
+               p_no_of_rec_proce   => 0,
+               p_status            => pkg_common_util.v_status_running,
+               p_process_name      => v_interface_name);
+         END IF;
+      ELSE
+         -- if job enable flag is N this will log in the t_fia_event_log table that the job is disabled
+         pkg_common_util.pr_event_log (
+            p_event_id          => v_batch_event_id,
+            p_process_id        => v_process_id,
+            p_proc_name         => v_batch_proc_name,
+            p_no_of_rec_proce   => 0,
+            p_status            => pkg_common_util.v_status_job_disabled,
+            p_process_name      => v_interface_name);
+      END IF;
+
+      IF v_count > 0
+      THEN
+         --Check if any errors are there in the error log table and send email notification for both success and failure
+         pkg_common_util.pr_email_message (
+            p_jobname          => pkg_common_util.v_inb_mail_job_name_cust,
+            p_error_process    => pkg_common_util.v_err_process_customer,
+            p_process_id       => v_process_id,
+            p_interface_name   => v_interface_name);
+
+         --Check if any errors are there in the error log table and create clear ticket for failure
+          pkg_common_util.pr_email_message_cl_tk (
+            p_jobname          => pkg_common_util.v_inb_mail_job_name_cust,
+            p_error_process    => pkg_common_util.v_err_process_customer,
+            p_process_id       => v_process_id,
+            p_interface_name   => v_interface_name);
+
+      END IF;
+
+      -- log event into t_fia_event_log table with Completed status
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_batch_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => v_batch_proc_name,
+         p_no_of_rec_proce   => 0,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         -- log record into t_fia_error_log table for the failure records
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_batch_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_err_process_customer,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+
+         -- update current status back to N, when there is an exception during the loading
+         pkg_common_util.pr_update_t_job (
+            pkg_common_util.v_customer_load_job_id,
+            pkg_common_util.v_n_status);
+   END PR_CONTROLLER;
+END PKG_INB_SHIPMENT_DELETION;

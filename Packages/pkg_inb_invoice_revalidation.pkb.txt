@@ -1,0 +1,256 @@
+create or replace PACKAGE BODY PKG_INB_INVOICE_REVALIDATION
+AS
+	v_interface_name          	VARCHAR2 (100) := 'PKG_INB_INVOICE_REVALIDATION';
+	v_modified_by             	VARCHAR2 (100) := 'INVOICE MANUAL REVALIDATION';
+	v_err_msg                 	VARCHAR2 (4000);
+
+PROCEDURE PR_EXPORT_INVOICE_BEFORE_REVALIDATION
+IS
+
+BEGIN
+	EXECUTE IMMEDIATE 'TRUNCATE TABLE T_INB_INV_REVALIDATION';
+
+	INSERT INTO T_INB_INV_REVALIDATION (B_INV_ID, B_INVOICE_NO, B_INVOICE_STATUS, B_STATUS,
+		B_ERROR_MESSAGE, B_VALIDATION_NOTES, B_NOTES, B_CREATION_DATE, B_MODIFICATION_DATE,
+        A_INVOICE_STATUS, A_STATUS, A_ERROR_MESSAGE, A_VALIDATION_NOTES, A_NOTES, A_MODIFICATION_DATE)
+	SELECT s.inv_id, s.invoice_no, s.invoice_status, s.status, s.error_message, s.VALIDATION_NOTES, s.notes, s.creation_date, s.modification_date,
+        null,null,null,null,null,null
+        FROM t_inb_invoice s
+		WHERE s.invoice_status IN (pkg_common_util.v_assigned_status,pkg_common_util.v_cn_auto_requested_status,pkg_common_util.v_disputed_internal)
+		AND s.status = pkg_common_util.v_inb_inv_matching_completed
+		AND s.INV_VERSION = pkg_common_util.v_inb_inv_version_def
+		AND s.ACTIVE_STATUS = pkg_common_util.v_y_status;
+	commit;
+
+EXCEPTION
+WHEN OTHERS THEN
+	null;
+END;
+
+PROCEDURE PR_INVOICE_REVALIDATION
+IS
+	v_str VARCHAR2(2000);
+	v_count number :=0;
+	lv_count number;
+begin
+	for k in (SELECT inv_id,count(1) over (order by null) rr from t_inb_invoice where inv_version = 1
+				and invoice_status in (5,12,14) and active_status = 'Y'
+				and status = 320 and trunc(creation_date) >=  trunc(sysdate)-6
+	)
+	loop
+		Begin
+			select count(1) into lv_count from t_inb_invoice where inv_version = 1 and invoice_status in (5,12,14) and active_status = 'Y'
+			and inv_id=k.inv_id;
+		EXCEPTION
+			when others then
+				pkg_common_util.pr_error_log
+				(
+					p_event_id        => null,
+					p_error_type      => pkg_common_util.v_technical_error,
+					p_error_process   => pkg_common_util.v_inb_err_process_inld,
+					p_invoice_no      => null,
+					p_misc1           => null,
+					p_log_level       => pkg_common_util.v_error_5,
+					p_log_message     => 'PROCESS NO OF RECORDS '||lv_count,
+					p_created_by      => v_interface_name
+				);
+		END;
+		if lv_count >0 then
+			v_str := v_str||k.inv_id||',';
+			v_count := v_count+1;
+		end if;
+		if v_count = 100 then
+			--dbms_output.put_line (''''||TRIM(BOTH ',' FROM v_str)||'''');
+			pkg_common_util.pr_error_log
+			(
+				p_event_id        => null,
+				p_error_type      => pkg_common_util.v_technical_error,
+				p_error_process   => pkg_common_util.v_inb_err_process_inld,
+				p_invoice_no      => null,
+				p_misc1           => null,
+				p_log_level       => pkg_common_util.v_error_5,
+				p_log_message     => 'PROCESS NO OF RECORDS '||v_count,
+				p_created_by      => v_modified_by
+			);
+			pkg_load_inb_inv_verification.pr_revalidate_invoice(TRIM(BOTH ',' FROM v_str),v_modified_by);
+			v_str := null;
+			v_count := 0;
+			--dbms_output.put_line ('cleared'||v_str);
+		end if;
+	end loop;
+	if v_str is not null then
+		--dbms_output.put_line ('extra invoices '||''''||TRIM(BOTH ',' FROM v_str)||'''');
+		pkg_load_inb_inv_verification.pr_revalidate_invoice(TRIM(BOTH ',' FROM v_str),v_modified_by);
+	end if;
+	pkg_common_util.pr_error_log
+	(
+		 p_event_id        => null,
+		 p_error_type      => pkg_common_util.v_technical_error,
+		 p_error_process   => pkg_common_util.v_inb_err_process_inld,
+		 p_invoice_no      => null,
+		 p_misc1           => null,
+		 p_log_level       => pkg_common_util.v_error_5,
+		 p_log_message     => 'PROCESS NO OF RECORDS '||v_count,
+		 p_created_by      => v_modified_by
+	);
+Exception
+	when others then
+		pkg_common_util.pr_error_log
+		(
+			 p_event_id        => null,
+			 p_error_type      => pkg_common_util.v_technical_error,
+			 p_error_process   => pkg_common_util.v_inb_err_process_inld,
+			 p_invoice_no      => null,
+			 p_misc1           => null,
+			 p_log_level       => pkg_common_util.v_error_5,
+			 p_log_message     => SQLERRM,
+			 p_created_by      => v_modified_by
+		);
+END;
+
+PROCEDURE PR_EXPORT_INVOICE_AFTER_REVALIDATION
+IS
+	l_INVOICE_STATUS		NUMBER(38);
+	l_STATUS				NUMBER;
+	l_ERROR_MESSAGE			VARCHAR2(4000 CHAR);
+	l_VALIDATION_NOTES		VARCHAR2(4000);
+	l_NOTES					VARCHAR2(4000);
+	l_MODIFICATION_DATE		DATE;
+
+BEGIN
+	FOR inv in (select b_inv_id from T_INB_INV_REVALIDATION)
+	LOOP
+		BEGIN
+			SELECT s.invoice_status, s.status, s.error_message, s.validation_notes, s.notes, s.modification_date
+			INTO l_INVOICE_STATUS, l_STATUS, l_ERROR_MESSAGE, l_VALIDATION_NOTES, l_NOTES, l_MODIFICATION_DATE
+			FROM T_INB_INVOICE s
+			WHERE s.inv_id = inv.b_inv_id;
+
+			update T_INB_INV_REVALIDATION iir
+			set iir.A_INVOICE_STATUS		= l_INVOICE_STATUS,
+				iir.A_STATUS				= l_STATUS,
+				iir.A_ERROR_MESSAGE			= l_ERROR_MESSAGE,
+				iir.A_VALIDATION_NOTES		= l_VALIDATION_NOTES,
+				iir.A_NOTES					= l_NOTES,
+				iir.A_MODIFICATION_DATE		= l_MODIFICATION_DATE
+		   where iir.b_inv_id = inv.b_inv_id;
+		EXCEPTION WHEN OTHERS THEN
+			null;
+		END;
+	END LOOP;
+	COMMIT;
+
+EXCEPTION
+WHEN OTHERS THEN
+	null;
+END;
+
+PROCEDURE PR_DO_REVALIDATION
+IS
+	v_count             NUMBER;
+	v_batch_proc_name   VARCHAR2 (30);
+	v_batch_event_id    NUMBER;
+	v_enable_flag       VARCHAR2 (2);
+	v_status_flag       VARCHAR2 (2);
+    v_process_id        NUMBER;
+
+BEGIN
+    v_batch_proc_name := 'PKG_INB_INVOICE_REVALIDATION';
+	v_batch_event_id := sq_event_id.NEXTVAL;
+	v_process_id := sq_job_id.NEXTVAL;
+
+    --dbms_output.put_line ('PR_DO_REVALIDATION ::: '||v_process_id);
+	-- Get the status
+	v_status_flag := pkg_common_util.fn_check_job (39);
+	--v_status_flag := pkg_common_util.fn_check_job (pkg_common_util.v_inb_inv_revalidation_job_id);
+
+    dbms_output.put_line ('PR_DO_REVALIDATION ::: v_status_flag ::: '||v_status_flag);
+	-- Get the enable flag
+	--v_enable_flag := pkg_common_util.fn_enable_flag (pkg_common_util.v_inb_inv_revalidation_job_id);
+	v_enable_flag := pkg_common_util.fn_enable_flag (39);
+
+    dbms_output.put_line ('PR_DO_REVALIDATION ::: v_enable_flag ::: '||v_enable_flag);
+
+	IF v_enable_flag = pkg_common_util.v_y_status THEN
+		IF v_status_flag = pkg_common_util.v_n_status THEN
+			--This will mark the job status to Y before start
+			pkg_common_util.pr_update_start_t_job
+			(
+				--pkg_common_util.v_inb_inv_revalidation_job_id,
+				39,
+				pkg_common_util.v_y_status
+			);
+
+			--export Invoices before revalidation for comparision purpose
+			PR_EXPORT_INVOICE_BEFORE_REVALIDATION;
+
+			--revalidate Invoices
+			PR_INVOICE_REVALIDATION;
+
+			----export Invoices after revalidation for comparision purpose
+			PR_EXPORT_INVOICE_AFTER_REVALIDATION;
+
+			--This will mark the job status to N, once the revalidation is completed
+			pkg_common_util.pr_update_t_job
+			(
+				--pkg_common_util.v_inb_inv_revalidation_job_id,
+				39,
+				pkg_common_util.v_n_status
+			);
+		ELSE
+		--This will log in the event log that the job is already running
+			pkg_common_util.pr_event_log
+			(
+				p_event_id          => v_batch_event_id,
+				p_process_id        => v_process_id,
+				p_proc_name         => v_batch_proc_name,
+				p_no_of_rec_proce   => 0,
+				p_status            => pkg_common_util.v_status_running,
+				p_process_name      => v_interface_name
+			);
+
+		END IF;
+		--email sending...
+		pkg_common_util.pr_email_message
+		(
+			p_jobname          => v_interface_name,
+			p_error_process    => 'InbInvoiceRevalidation',
+			p_process_id       => v_process_id,
+			p_interface_name   => v_interface_name
+		);
+	ELSE
+	-- if job enable flag is N this will log in the t_fia_event_log table that the job is disabled
+		pkg_common_util.pr_event_log
+		(
+			p_event_id          => v_batch_event_id,
+			p_process_id        => v_process_id,
+			p_proc_name         => v_batch_proc_name,
+			p_no_of_rec_proce   => 0,
+			p_status            => pkg_common_util.v_status_job_disabled,
+			p_process_name      => v_interface_name
+		);
+	END IF;
+EXCEPTION
+WHEN OTHERS THEN
+	v_err_msg := SQLERRM;
+	-- log record into t_fia_error_log table for the failure records
+	pkg_common_util.pr_error_log
+	(
+		p_event_id        => v_batch_event_id,
+		p_error_type      => pkg_common_util.v_technical_error,
+		p_error_process   => pkg_common_util.v_inb_err_process_inld,
+		p_log_level       => pkg_common_util.v_error_5,
+		p_log_message     => DBMS_UTILITY.FORMAT_ERROR_BACKTRACE||'-'||v_err_msg,
+		p_created_by      => v_interface_name
+	);
+
+	-- update current status back to N, when there is an exception during Invoice revalidation
+	pkg_common_util.pr_update_t_job
+	(
+		--pkg_common_util.v_inb_inv_revalidation_job_id,
+		39,
+		pkg_common_util.v_n_status
+	);
+END;
+
+END PKG_INB_INVOICE_REVALIDATION;

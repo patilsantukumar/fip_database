@@ -1,0 +1,358 @@
+create or replace PACKAGE BODY     PKG_EXECUTION_LOG
+IS
+
+g_status_completed VARCHAR2(50):='COMPLETED';
+
+g_process_number NUMBER :=0;
+
+g_rec_count number :=0;
+
+g_seq_number NUMBER :=0;
+
+g_table_name VARCHAR2(100);
+
+
+g_err_msg VARCHAR2(2000);
+
+g_cust_msg VARCHAR2(2000);
+
+g_status_failed VARCHAR2(100) := 'FAILED';
+
+FUNCTION fn_get_max_seq_number
+RETURN NUMBER
+IS
+
+BEGIN
+ SELECT NVL (MAX (seq_number), 0) + 1
+        INTO g_process_number
+        FROM tb_wms_loading_exec_log;
+
+RETURN  g_process_number;
+
+END fn_get_max_seq_number;
+
+
+FUNCTION fn_get_seq_number(p_table_name VARCHAR2)
+RETURN NUMBER
+IS
+
+
+BEGIN
+ SELECT NVL (MAX (seq_number), 0)
+        INTO g_process_number
+        FROM tb_wms_loading_exec_log
+        WHERE table_name=p_table_name;
+
+RETURN  g_process_number;
+
+END fn_get_seq_number;
+
+PROCEDURE PR_SPOOL_LOG
+IS
+
+BEGIN
+
+ SELECT NVL (MAX (seq_number), 0) + 1
+        INTO g_seq_number
+        FROM tb_wms_loading_exec_log;
+
+
+--  INSERT INTO tb_wms_loading_exec_log (seq_number,table_name, spool_status, spool_endtime)
+--            VALUES ( g_seq_number,'WMS_ADDRESS', g_status_completed,SYSDATE);
+
+  INSERT INTO tb_wms_loading_exec_log (seq_number,table_name, spool_status, spool_endtime)
+            VALUES ( g_seq_number,'WMS_C_RETURNS_TRACKING', g_status_completed,SYSDATE);
+
+  INSERT INTO tb_wms_loading_exec_log (seq_number,table_name, spool_status, spool_endtime)
+            VALUES ( g_seq_number,'WMS_CARTON_HDR', g_status_completed,SYSDATE);
+
+  INSERT INTO tb_wms_loading_exec_log (seq_number,table_name, spool_status, spool_endtime)
+            VALUES ( g_seq_number,'WMS_ECOM_SHIP_HDR', g_status_completed,SYSDATE);
+
+  INSERT INTO tb_wms_loading_exec_log (seq_number,table_name, spool_status, spool_endtime)
+            VALUES ( g_seq_number,'WMS_MANIF_PARCL_HDR', g_status_completed,SYSDATE);
+
+  INSERT INTO tb_wms_loading_exec_log (seq_number,table_name, spool_status, spool_endtime)
+            VALUES ( g_seq_number,'WMS_OUTBD_LOAD', g_status_completed,SYSDATE);
+
+  INSERT INTO tb_wms_loading_exec_log (seq_number,table_name, spool_status, spool_endtime)
+            VALUES ( g_seq_number,'WMS_OUTBD_SHPMT', g_status_completed,SYSDATE);
+
+  INSERT INTO tb_wms_loading_exec_log (seq_number,table_name, spool_status, spool_endtime)
+            VALUES ( g_seq_number,'WMS_PARCL_SERV', g_status_completed,SYSDATE);
+
+  INSERT INTO tb_wms_loading_exec_log (seq_number,table_name, spool_status, spool_endtime)
+            VALUES ( g_seq_number,'WMS_PARCL_SHPMT', g_status_completed,SYSDATE);
+
+  INSERT INTO tb_wms_loading_exec_log (seq_number,table_name, spool_status, spool_endtime)
+            VALUES ( g_seq_number,'WMS_PIX_TRAN', g_status_completed,SYSDATE);
+
+  INSERT INTO tb_wms_loading_exec_log (seq_number,table_name, spool_status, spool_endtime)
+            VALUES ( g_seq_number,'WMS_PKT_HDR', g_status_completed,SYSDATE);
+
+  INSERT INTO tb_wms_loading_exec_log (seq_number,table_name, spool_status, spool_endtime)
+            VALUES ( g_seq_number,'WMS_PKT_HDR_INTRNL', g_status_completed,SYSDATE);
+
+  INSERT INTO tb_wms_loading_exec_log (seq_number,table_name, spool_status, spool_endtime)
+            VALUES ( g_seq_number,'WMS_PKT_INSTR', g_status_completed,SYSDATE);
+
+  INSERT INTO tb_wms_loading_exec_log (seq_number,table_name, spool_status, spool_endtime)
+            VALUES ( g_seq_number,'WMS_SHIP_VIA', g_status_completed,SYSDATE);
+
+--  INSERT INTO tb_wms_loading_exec_log (seq_number,table_name, spool_status, spool_endtime)
+--            VALUES ( g_seq_number,'WMS_SYS_CODE', g_status_completed,SYSDATE);
+
+--  INSERT INTO tb_wms_loading_exec_log (seq_number,table_name, spool_status, spool_endtime)
+--            VALUES ( g_seq_number,'WMS_C_UADG_FORWARDER_MATRIX', g_status_completed,SYSDATE);
+
+
+--Start Add: Karamjot: FIA RDB CR 2.5: 04-Nov-2014: Addition of piece level details
+    INSERT INTO tb_wms_loading_exec_log (seq_number,table_name, spool_status, spool_endtime)
+            VALUES ( g_seq_number,'WMS_ITEM_MASTER', g_status_completed,SYSDATE);
+
+    INSERT INTO tb_wms_loading_exec_log (seq_number,table_name, spool_status, spool_endtime)
+            VALUES ( g_seq_number,'WMS_CARTON_DTL', g_status_completed,SYSDATE);
+--End Add: Karamjot: FIA RDB CR 2.5: 04-Nov-2014: Addition of piece level details
+    INSERT INTO tb_wms_loading_exec_log (seq_number,table_name, spool_status, spool_endtime)
+            VALUES ( g_seq_number,'WMS_OUTPT_CARTON_DTL', g_status_completed,SYSDATE);
+
+ COMMIT;
+
+EXCEPTION
+WHEN OTHERS THEN
+RAISE;
+
+END PR_SPOOL_LOG;
+
+
+FUNCTION fn_get_table_rec_count(p_table_name varchar2)
+RETURN NUMBER
+is
+begin
+
+IF p_table_name='WMS_ADDRESS' THEN
+
+SELECT COUNT (*) INTO g_rec_count FROM STG_WMS_ADDRESS;
+
+ELSIF  p_table_name='WMS_C_RETURNS_TRACKING' THEN
+
+
+SELECT COUNT (*) INTO g_rec_count FROM WMS_C_RETURNS_TRACKING;
+
+
+ELSIF  p_table_name='WMS_CARTON_HDR' THEN
+
+SELECT COUNT (*) INTO g_rec_count FROM STG_WMS_CARTON_HDR;
+
+
+ELSIF  p_table_name='WMS_ECOM_SHIP_HDR' THEN
+
+SELECT COUNT (*) INTO g_rec_count FROM STG_WMS_ECOM_SHIP_HDR;
+
+
+ELSIF  p_table_name='WMS_MANIF_PARCL_HDR' THEN
+
+SELECT COUNT (*) INTO g_rec_count FROM STG_WMS_MANIF_PARCL_HDR;
+
+
+ELSIF  p_table_name='WMS_OUTBD_LOAD' THEN
+
+SELECT COUNT (*) INTO g_rec_count FROM STG_WMS_OUTBD_LOAD;
+
+
+ELSIF  p_table_name='WMS_OUTBD_SHPMT' THEN
+
+SELECT COUNT (*) INTO g_rec_count FROM STG_WMS_OUTBD_SHPMT;
+
+
+ELSIF  p_table_name='WMS_PARCL_SERV' THEN
+
+SELECT COUNT (*) INTO g_rec_count FROM STG_WMS_PARCL_SERV;
+
+
+ELSIF  p_table_name='WMS_PARCL_SHPMT' THEN
+
+SELECT COUNT (*) INTO g_rec_count FROM STG_WMS_PARCL_SHPMT;
+
+
+ELSIF  p_table_name='WMS_PIX_TRAN' THEN
+
+SELECT COUNT (*) INTO g_rec_count FROM STG_WMS_PIX_TRAN;
+
+
+ELSIF  p_table_name='WMS_PKT_HDR' THEN
+
+SELECT COUNT (*) INTO g_rec_count FROM STG_WMS_PKT_HDR;
+
+ELSIF  p_table_name='STG_WMS_PKT_HDR_INTRNL' THEN
+
+SELECT COUNT (*) INTO g_rec_count FROM STG_WMS_PKT_HDR_INTRNL;
+
+
+ELSIF  p_table_name='WMS_PKT_INSTR' THEN
+
+SELECT COUNT (*) INTO g_rec_count FROM STG_WMS_PKT_INSTR;
+
+
+ELSIF  p_table_name='WMS_SHIP_VIA' THEN
+
+SELECT COUNT (*) INTO g_rec_count FROM STG_WMS_SHIP_VIA;
+
+--ELSIF  p_table_name='WMS_SYS_CODE' THEN
+
+--SELECT COUNT (*) INTO g_rec_count FROM STG_WMS_SYS_CODE;
+
+--ELSIF  p_table_name='WMS_C_UADG_FORWARDER_MATRIX' THEN
+
+--SELECT COUNT (*) INTO g_rec_count FROM WMS_C_UADG_FORWARDER_MATRIX;
+
+--Start Add: Karamjot: FIA RDB CR 2.5: 04-Nov-2014: Addition of piece level details
+ELSIF  p_table_name='WMS_ITEM_MASTER' THEN
+
+SELECT COUNT (*) INTO g_rec_count FROM WMS_ITEM_MASTER;
+
+ELSIF  p_table_name='WMS_CARTON_DTL' THEN
+
+SELECT COUNT (*) INTO g_rec_count FROM WMS_CARTON_DTL;
+--End Add: Karamjot: FIA RDB CR 2.5: 04-Nov-2014: Addition of piece level details
+
+ELSIF  p_table_name='WMS_OUTPT_CARTON_DTL' THEN
+
+SELECT COUNT (*) INTO g_rec_count FROM WMS_OUTPT_CARTON_DTL;
+
+END IF;
+
+RETURN g_rec_count;
+
+END fn_get_table_rec_count;
+
+
+PROCEDURE PR_SQL_LOADER_LOG(p_table_name VARCHAR2)
+IS
+
+
+BEGIN
+
+ g_seq_number := fn_get_seq_number(p_table_name);
+
+ g_rec_count := fn_get_table_rec_count(p_table_name);
+
+   UPDATE tb_wms_loading_exec_log
+    SET  sql_loader_status = g_status_completed,
+         sql_loader_endtime = SYSDATE,
+         sql_loader_recordcount = g_rec_count
+   WHERE seq_number   = g_seq_number
+     AND table_name   = p_table_name;
+
+ COMMIT;
+
+EXCEPTION
+WHEN OTHERS THEN
+RAISE;
+
+END PR_SQL_LOADER_LOG;
+
+
+PROCEDURE PR_SQL_LOADER_LOG_CALL
+IS
+
+CURSOR C1 IS
+SELECT 'WMS_ADDRESS' AS table_name FROM DUAL
+UNION ALL
+SELECT 'WMS_C_RETURNS_TRACKING' AS table_name FROM DUAL
+UNION ALL
+SELECT 'WMS_CARTON_HDR' AS table_name FROM DUAL
+UNION ALL
+SELECT 'WMS_ECOM_SHIP_HDR' AS table_name FROM DUAL
+UNION ALL
+SELECT 'WMS_MANIF_PARCL_HDR' AS table_name FROM DUAL
+UNION ALL
+SELECT 'WMS_OUTBD_LOAD' AS table_name FROM DUAL
+UNION ALL
+SELECT 'WMS_OUTBD_SHPMT' AS table_name FROM DUAL
+UNION ALL
+SELECT 'WMS_PARCL_SERV' AS table_name FROM DUAL
+UNION ALL
+SELECT 'WMS_PARCL_SHPMT' AS table_name FROM DUAL
+UNION ALL
+SELECT 'WMS_PIX_TRAN' AS table_name FROM DUAL
+UNION ALL
+SELECT 'WMS_PKT_HDR' AS table_name FROM DUAL
+UNION ALL
+SELECT 'WMS_PKT_HDR_INTRNL' AS table_name FROM DUAL
+UNION ALL
+SELECT 'WMS_PKT_INSTR' AS table_name FROM DUAL
+UNION ALL
+SELECT 'WMS_SHIP_VIA' AS table_name FROM DUAL
+UNION ALL
+SELECT 'WMS_SYS_CODE' AS table_name FROM DUAL
+UNION ALL
+SELECT 'WMS_C_UADG_FORWARDER_MATRIX' AS table_name FROM DUAL
+
+--Start Add: Karamjot: FIA RDB CR 2.5: 04-Nov-2014: Addition of piece level details
+UNION ALL
+SELECT 'WMS_ITEM_MASTER' AS table_name FROM DUAL
+UNION ALL
+SELECT 'WMS_CARTON_DTL' AS table_name FROM DUAL
+--End Add: Karamjot: FIA RDB CR 2.5: 04-Nov-2014: Addition of piece level details
+
+UNION ALL
+SELECT 'WMS_OUTPT_CARTON_DTL' AS table_name FROM DUAL;
+
+BEGIN
+
+FOR I IN C1
+LOOP
+
+PR_SQL_LOADER_LOG(I.table_name);
+
+END LOOP;
+
+EXCEPTION
+WHEN OTHERS THEN
+RAISE;
+
+END PR_SQL_LOADER_LOG_CALL;
+
+
+
+PROCEDURE PR_MERGE_LOG(p_table_name VARCHAR2,g_status VARCHAR2,p_exec_time NUMBER,p_rec_count NUMBER,p_error_msg VARCHAR2 DEFAULT NULL)
+IS
+
+BEGIN
+
+ g_seq_number := fn_get_seq_number(p_table_name);
+
+
+   UPDATE tb_wms_loading_exec_log
+    SET  merge_status = g_status,
+         merge_endtime = SYSDATE,
+         merge_exec_time =p_exec_time,
+         merge_recordcount = p_rec_count,
+         merge_errormessage = p_error_msg
+   WHERE seq_number   = g_seq_number
+   AND   table_name =  p_table_name;
+
+ COMMIT;
+
+EXCEPTION
+WHEN OTHERS THEN
+RAISE;
+
+END PR_MERGE_LOG;
+
+
+FUNCTION fn_get_exec_time(p_start_time number)
+RETURN NUMBER
+IS
+v_exec_time NUMBER;
+BEGIN
+
+v_exec_time := ROUND((DBMS_UTILITY.GET_TIME-p_start_time)/100,5);
+
+RETURN v_exec_time;
+
+END fn_get_exec_time;
+
+
+END PKG_EXECUTION_LOG;

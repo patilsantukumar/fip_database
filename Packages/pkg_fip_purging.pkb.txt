@@ -1,0 +1,356 @@
+create or replace PACKAGE BODY pkg_fip_purging
+IS
+
+--------------------------
+PROCEDURE sp_purging_main
+IS
+	lr_fia_config_rec			t_fia_config%ROWTYPE;
+	lv_status					NUMBER;
+	le_exception				EXCEPTION;
+	PRAGMA exception_init(le_exception, -20001);
+	lv_no_of_months				NUMBER;
+
+	lv_proc_name				VARCHAR2(100):='SP_PURGING_MAIN';
+	lv_no_of_rec_proces     	NUMBER:= 0;
+	lv_event_id             	NUMBER:= sq_event_id.NEXTVAL;
+	lv_last_modified_by 		VARCHAR2(100):= pkg_common_util.v_inb_modified_by;
+	lv_process_id 				NUMBER:= sq_job_id.NEXTVAL;
+
+	TYPE lntt_table_name IS TABLE OF VARCHAR2(40);
+	lntt_main_table_name 		lntt_table_name:=lntt_table_name('T_INB_CONTAINER_ARC' ,
+																 'T_INB_PO_ARC' , 'T_INB_MILESTONE_ARC' , 'T_INB_INVOICE_ARC' ,
+																 'T_INB_INV_CONTAINER_ARC' , 'T_INB_INV_BL_ARC' ,
+																 'T_INB_INV_PO_ARC' , 'T_INB_INV_CONT_LINE_ITEM_ARC' ,
+																 'T_INB_INV_BL_LINE_ITEM_ARC' , 'T_INB_INV_PO_LINE_ITEM_ARC',
+																 'T_INB_AUDIT_MST_DATA_ARC','T_INB_CONSOL_BL_ARC','T_INB_CONSOL_CONTAINER_ARC'
+																 , 'T_INB_SHIPMENT_ARC');
+
+	lntt_stage_table_name 		lntt_table_name:=lntt_table_name('T_INB_SHP_STG_ARC' , 'T_INB_CONTAINER_STG_ARC' ,
+																 'T_INB_PO_STG_ARC' , 'T_INB_MILESTONE_STG_ARC' , 'T_INB_INV_STG_ARC' ,
+																 'T_INB_INV_CONTAINER_STG_ARC' , 'T_INB_INV_BL_STG_ARC','T_INB_INV_SO_STG_ARC' ,
+																 'T_INB_INV_LINE_ITEM_STG_ARC'  );
+
+    lntt_rate_table				lntt_table_name:=lntt_table_name('T_INB_RATES_DETAILS_ARC','T_INB_RATES_ARC');
+
+	lntt_publish_table			lntt_table_name:=lntt_table_name('T_INB_PUBLISH_SAP_LINE_ITM_ARC','T_INB_PUBLISH_SAP_HDR_ARC','T_INB_PUBLISH_ILTI_ARC');
+
+	lntt_interface_table		lntt_table_name:=lntt_table_name('T_TBC_P_INB_PUBLISH_ILTI_ARC','T_TBC_P_INB_PUBLSH_SAP_HDR_ARC');
+
+	lntt_te_rate_table			lntt_table_name:=lntt_table_name('T_INB_TE_RATE_STG_ARC','T_INB_KEELVAR_RATE_STG_ARC');
+
+	lntt_article_table			lntt_table_name:=lntt_table_name('T_SPM_ARTICLE_ARC','T_SPM_ARTICLE_STG_ARC');
+
+	lntt_sspt_table				lntt_table_name:=lntt_table_name('T_SSPT_OPTIMAL_MODE_ARC','T_SSPT_OPTIMAL_MODE_DET_ARC');
+
+BEGIN
+
+	---Archive Process For Transaction Tables
+	gv_event_id:=lv_event_id;
+	gv_job_id:=lv_process_id;
+
+	--Event Logging
+	pkg_common_util.pr_event_log
+	(
+		p_event_id           => lv_event_id,
+		p_process_id         => lv_process_id,
+		p_proc_name          => lv_proc_name,
+		p_no_of_rec_proce    => lv_no_of_rec_proces,
+		p_status             => pkg_common_util.v_status_start,
+		p_process_name       => gv_proc_name,
+		p_last_modified_by   => lv_last_modified_by
+	);
+
+	BEGIN
+		lv_status:= pkg_common_util.fn_get_fia_config_det(gv_fip_main_purge_key,gv_fip_main_purge_name,lr_fia_config_rec);
+
+		lv_no_of_months:=lr_fia_config_rec.key_value;
+
+		--If we unable to find the key and name pair in fia_config table
+		--and if we find and record having null value in key_value column
+		IF lv_status!=0 OR lv_no_of_months IS NULL THEN
+			RAISE le_exception;
+		END IF;
+
+		FOR i IN 1..lntt_main_table_name.COUNT
+		LOOP
+			sp_purging_main_stg_tables
+			(
+					pi_no_months		=> lv_no_of_months,
+					pi_table_name		=> lntt_main_table_name(i)
+			);
+
+		END LOOP;
+
+
+		--Stagging Tables Purging
+		lv_status:= pkg_common_util.fn_get_fia_config_det(gv_fip_stg_purge_key,gv_fip_stg_purge_name,lr_fia_config_rec);
+
+		lv_no_of_months:=lr_fia_config_rec.key_value;
+
+		--If we unable to find the key and name pair in fia_config table
+		--and if we find and record having null value in key_value column
+		IF lv_status!=0 OR lv_no_of_months IS NULL THEN
+			RAISE le_exception;
+		END IF;
+
+		FOR i IN 1..lntt_stage_table_name.COUNT
+		LOOP
+			sp_purging_main_stg_tables
+			(
+					pi_no_months		=> lv_no_of_months,
+					pi_table_name		=> lntt_stage_table_name(i)
+			);
+
+		END LOOP;
+
+		--Rating Tables Purging
+		lv_status:= pkg_common_util.fn_get_fia_config_det(gv_fip_rate_purge_key,gv_fip_rate_purge_name,lr_fia_config_rec);
+
+		lv_no_of_months:=lr_fia_config_rec.key_value;
+
+		--If we unable to find the key and name pair in fia_config table
+		--and if we find and record having null value in key_value column
+		IF lv_status!=0 OR lv_no_of_months IS NULL THEN
+			RAISE le_exception;
+		END IF;
+
+		FOR i IN 1..lntt_rate_table.COUNT
+		LOOP
+			sp_purging_main_stg_tables
+			(
+					pi_no_months		=> lv_no_of_months,
+					pi_table_name		=> lntt_rate_table(i)
+			);
+		END LOOP;
+
+		--Purging Publish Tables
+		lv_status:= pkg_common_util.fn_get_fia_config_det(gv_fip_main_purge_key,gv_fip_main_purge_name,lr_fia_config_rec);
+
+		lv_no_of_months:=lr_fia_config_rec.key_value;
+
+		--If we unable to find the key and name pair in fia_config table
+		--and if we find and record having null value in key_value column
+		IF lv_status!=0 OR lv_no_of_months IS NULL THEN
+			RAISE le_exception;
+		END IF;
+
+		FOR i IN 1..lntt_publish_table.COUNT
+		LOOP
+			sp_purging_main_stg_tables
+			(
+					pi_no_months		=> lv_no_of_months,
+					pi_table_name		=> lntt_publish_table(i)
+			);
+		END LOOP;
+
+		--Interface Tables Purging Process
+		--Purging Publish Tables
+		lv_status:= pkg_common_util.fn_get_fia_config_det(gv_fip_interface_purge_key,gv_fip_interface_purge_name,lr_fia_config_rec);
+
+		lv_no_of_months:=lr_fia_config_rec.key_value;
+
+		--If we unable to find the key and name pair in fia_config table
+		--and if we find and record having null value in key_value column
+		IF lv_status!=0 OR lv_no_of_months IS NULL THEN
+			RAISE le_exception;
+		END IF;
+
+		FOR i IN 1..lntt_interface_table.COUNT
+		LOOP
+			sp_purging_main_stg_tables
+			(
+					pi_no_months		=> lv_no_of_months,
+					pi_table_name		=> lntt_interface_table(i)
+			);
+		END LOOP;
+
+		--Interface Tender Easy Purging Process
+		--Purging Tender Easy Tables
+		lv_status:= pkg_common_util.fn_get_fia_config_det(gv_fip_te_rate_purge_key,gv_fip_te_rate_purge_name,lr_fia_config_rec);
+
+		lv_no_of_months:=lr_fia_config_rec.key_value;
+		--If we unable to find the key and name pair in fia_config table
+		--and if we find and record having null value in key_value column
+		IF lv_status!=0 OR lv_no_of_months IS NULL THEN
+			RAISE le_exception;
+		END IF;
+
+		FOR i IN 1..lntt_te_rate_table.COUNT
+		LOOP
+			sp_purging_main_stg_tables
+			(
+					pi_no_months		=> lv_no_of_months,
+					pi_table_name		=> lntt_te_rate_table(i)
+			);
+		END LOOP;
+
+		--Articles
+		lv_status:= pkg_common_util.fn_get_fia_config_det(gv_fip_article_purge_key,gv_fip_article_purge_name,lr_fia_config_rec);
+
+		lv_no_of_months:=lr_fia_config_rec.key_value;
+		--If we unable to find the key and name pair in fia_config table
+		--and if we find and record having null value in key_value column
+		IF lv_status!=0 OR lv_no_of_months IS NULL THEN
+			RAISE le_exception;
+		END IF;
+
+		FOR i IN 1..lntt_article_table.COUNT
+		LOOP
+			sp_purging_main_stg_tables
+			(
+					pi_no_months		=> lv_no_of_months,
+					pi_table_name		=> lntt_article_table(i)
+			);
+		END LOOP;
+
+		--SSPT
+		lv_status:= pkg_common_util.fn_get_fia_config_det(gv_fip_sspt_purge_key,gv_fip_sspt_purge_name,lr_fia_config_rec);
+
+		lv_no_of_months:=lr_fia_config_rec.key_value;
+		--If we unable to find the key and name pair in fia_config table
+		--and if we find and record having null value in key_value column
+		IF lv_status!=0 OR lv_no_of_months IS NULL THEN
+			RAISE le_exception;
+		END IF;
+
+		FOR i IN 1..lntt_sspt_table.COUNT
+		LOOP
+			sp_purging_main_stg_tables
+			(
+					pi_no_months		=> lv_no_of_months,
+					pi_table_name		=> lntt_sspt_table(i)
+			);
+		END LOOP;
+
+	EXCEPTION
+		WHEN le_exception THEN
+			NULL;
+		WHEN OTHERS THEN
+			NULL;
+	END;
+		pkg_common_util.pr_event_log
+		(
+			p_event_id           => lv_event_id,
+			p_process_id         => lv_process_id,
+			p_proc_name          => lv_proc_name,
+			p_no_of_rec_proce    => lv_no_of_rec_proces,
+			p_status             => pkg_common_util.v_status_end,
+			p_process_name       => gv_proc_name,
+			p_last_modified_by   => lv_last_modified_by
+		);
+
+EXCEPTION
+	WHEN OTHERS THEN
+		pkg_common_util.pr_error_log
+		(
+			p_event_id        => lv_event_id,
+			p_error_type      => pkg_common_util.v_technical_error,
+			p_error_process   => pkg_common_util.v_inb_inv_verf_error_process,
+			p_log_level       => pkg_common_util.v_error_5,
+			p_log_message     => 'Problem During Purging Main Error Message:'||substr(sqlerrm,1,1000),
+			p_created_by      => gv_proc_name||'.sp_purging_main'
+		);
+END sp_purging_main;
+
+-------------------------------------------------------------------------------
+--Object Name:sp_purging_main_stg_tables
+--Object Purpose: This procedure is used to purge the main and staging tables dynamically
+-------------------------------------------------------------------------------
+PROCEDURE sp_purging_main_stg_tables
+(
+		pi_no_months					IN	NUMBER,
+		pi_table_name					IN	VARCHAR2
+)
+IS
+	lv_purge_date					NUMBER:=TO_NUMBER(TO_CHAR(ADD_MONTHS(sysdate,-pi_no_months),'YYYYMMDD'));
+	lv_err_msg						VARCHAR2(200);
+	lv_rowcount						NUMBER:=0;
+	lv_sql							VARCHAR2(2000);
+	lv_proc_name					VARCHAR2(200):='SP_PURGING_MAIN_STG_TABLES';
+	lv_rate_count					NUMBER;
+	lv_event_id						NUMBER;
+	TYPE lv_ref_cursor 	IS REF CURSOR;
+	lv_ref_cursor_val				lv_ref_cursor;
+BEGIN
+	lv_event_id:=sq_event_id.NEXTVAL;
+	pkg_common_util.pr_event_log
+	(
+		p_event_id           => lv_event_id,
+		p_process_id         => gv_job_id,
+		p_proc_name          => lv_proc_name,
+		p_no_of_rec_proce    => lv_rowcount,
+		p_status             => pkg_common_util.v_status_start,
+		p_process_name       => gv_proc_name,
+		p_last_modified_by   => pi_table_name
+	);
+
+	lv_err_msg:=NULL;
+	lv_rowcount:=0;
+
+	 BEGIN
+		--lv_sql:='DELETE  FIA_ARCH.'||pi_table_name||' WHERE 	purge_date_yyyymmdd < '||lv_purge_date;
+		OPEN lv_ref_cursor_val FOR 'SELECT rowid rowids FROM FIA_ARCH.'||pi_table_name||' WHERE purge_date_yyyymmdd < '||lv_purge_date;
+		LOOP
+			FETCH lv_ref_cursor_val BULK COLLECT INTO gnt_rec_type_val LIMIT 100;
+			EXIT WHEN gnt_rec_type_val.COUNT = 0;
+			BEGIN
+				FORALL i IN gnt_rec_type_val.FIRST..gnt_rec_type_val.COUNT SAVE EXCEPTIONS
+				EXECUTE IMMEDIATE 'DELETE FIA_ARCH.'||pi_table_name||' WHERE rowid=:1' USING gnt_rec_type_val(i).rowids;
+				COMMIT;
+
+				FOR i IN 1..gnt_rec_type_val.COUNT
+				LOOP
+					BEGIN
+						lv_rowcount:=lv_rowcount+SQL%BULK_ROWCOUNT(i);
+					EXCEPTION
+						WHEN OTHERS THEN
+							NULL;
+					END;
+				END LOOP;
+
+				--lv_rowcount :=SQL%ROWCOUNT;
+
+			EXCEPTION
+				WHEN OTHERS THEN
+					NULL;
+			END;
+			COMMIT;
+		END LOOP;
+
+		CLOSE lv_ref_cursor_val;
+
+	EXCEPTION
+		WHEN OTHERS THEN
+			ROLLBACK;
+			lv_err_msg:='Purging Problem with this Table '||pi_table_name||': Error Message:'||SUBSTR(SQLERRM,1,150);
+	END;
+	/*  IF lv_err_msg IS NULL THEN
+		lv_err_msg:='Purging Process is completed for this table:'||pi_table_name||' and no of records purged:'||lv_rowcount;
+	 END IF; */
+
+	pkg_common_util.pr_event_log
+	(
+		p_event_id           => lv_event_id,
+		p_process_id         => gv_job_id,
+		p_proc_name          => lv_proc_name,
+		p_no_of_rec_proce    => lv_rowcount,
+		p_status             => pkg_common_util.v_status_end,
+		p_process_name       => gv_proc_name,
+		p_last_modified_by   => pi_table_name,
+		p_error_message		 => lv_err_msg
+	);
+EXCEPTION
+	WHEN OTHERS THEN
+		ROLLBACK;
+		 pkg_common_util.pr_error_log
+		(
+			p_event_id        => gv_event_id,
+			p_error_type      => pkg_common_util.v_technical_error,
+			p_error_process   => gv_purge_logging,
+			p_log_level       => pkg_common_util.v_error_5,
+			p_log_message     => 'Problem During Purging Process on this table:'||pi_table_name||' Error Code:'||SUBSTR(SQLERRM,1,150),
+			p_created_by      => gv_proc_name||'.SP_PURGING_MAIN_STG_TABLES'
+		);
+END sp_purging_main_stg_tables;
+
+END pkg_fip_purging;

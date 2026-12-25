@@ -1,0 +1,2518 @@
+create or replace PACKAGE BODY         PKG_LOAD_STORE_SHPT_STG_TO_MAIN
+IS
+   /***************************************************************************************************************************************************
+         NAME:          PKG_LOAD_STORE_SHPT_STG_TO_MAIN
+         PURPOSE:    To load the store shipment data from FIA staging to main tables
+         REVISIONS:
+         VER            DATE                     AUTHOR                       DESCRIPTION
+         ---------  ----------                  ---------------       ------------------------------------
+         1.0        06-MAR-2020                  Sarath	               CREATED THIS PACKAGE BODY
+      ****************************************************************************************************************************************************/
+   v_interface_name         VARCHAR2 (100) := 'PKG_LOAD_STORE_SHPT_STG_TO_MAIN';
+   v_update_stmt_no         NUMBER;
+   v_service_code_340       VARCHAR2 (3) := '340';
+   v_dpd                    VARCHAR (5) := 'DPD';
+   v_nop                    VARCHAR (5) := 'NOP';
+   v_add                    VARCHAR (5) := 'ADD';
+   v_nol                    VARCHAR (5) := 'NOL';
+   v_ewp                    VARCHAR (5) := 'EWP';                       -- New
+   v_ewl                    VARCHAR (5) := 'EWL';                       -- New
+   v_dhl                    VARCHAR (5) := 'DHL';
+   v_def                    VARCHAR (5) := 'DEF';
+   v_dhle                   VARCHAR (5) := 'DHLE';
+   v_dhlg                   VARCHAR (5) := 'DHLG';
+   v_plt_type_code_1001     VARCHAR (5) := '1001';
+   v_default_delivery_no    VARCHAR (15) := '9999999999';
+   v_default_code           VARCHAR (10) := '9999';
+   v_logic_id_1             NUMBER := 1;
+   v_curr_id_1              NUMBER := 1;
+   v_logic_id_0             NUMBER := 0;
+   v_special_inst_code_dt   VARCHAR (5) := 'DT';
+   v_special_inst_code_df   VARCHAR (5) := 'DF';
+   v_prod_type_01           VARCHAR (2) := '01';
+   v_prod_type_02           VARCHAR (2) := '02';
+   v_prod_type_03           VARCHAR (2) := '03';
+   v_ship_type_exp          NUMBER := 1;
+   v_ship_type_plt          NUMBER := 2;
+   v_channel_id_error       NUMBER := -1;
+   v_event_id               NUMBER;
+   v_process_id             NUMBER;
+   v_no_of_rec_proces       NUMBER;
+   v_err_msg                VARCHAR2 (4000);
+   v_idx                    NUMBER;
+   v_errno                  NUMBER;
+
+   PROCEDURE PR_PREPROCESS_RETURNS
+   IS
+   /*****************************************************************************************
+       NAME:       PR_PREPROCESS_RETURNS
+       PURPOSE:    This procedure is used to perform pre-processing on return shipments
+       REVISIONS:
+       VER            DATE                   AUTHOR             DESCRIPTION
+       ---------  ----------            ---------------     ------------------------------------
+       1.0        06-MAR-2020                 Sarath         Created this Procedure.
+    ************************************************************************ ***************/
+   BEGIN
+      pkg_common_util.v_procedure_name := 'PR_PREPROCESS_RETURNS';
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      -- log event into t_fia_event_log table with Started status
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => pkg_common_util.v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      v_update_stmt_no := 24;
+dbms_output.put_line('v_update_stmt_no ' ||v_update_stmt_no);
+      -- populated wms_id,  brand_code, plant_code, channel_code, internal_order_no from order main table based on the delivery note no
+      UPDATE t_wms_order_stg ord
+         SET (wms_id,
+              brand_code,
+              plant_code,
+              channel_code,
+              internal_order_no) =
+                (SELECT wms_id AS wms_id,
+                        brand_code AS brand_code,
+                        plant_code AS plant_code,
+                        channel_code AS channel_code,
+                        internal_order_no AS internal_order_no
+                   FROM t_wms_order
+                  WHERE     delivery_note_no = ord.delivery_note_no
+                        AND flow_id = pkg_common_util.v_flow_id_outbound),
+             modification_date = SYSDATE,
+             last_modified_by = pkg_common_util.v_procedure_name
+       WHERE     ord.load_status = pkg_common_util.v_sfs_order_load_completed
+             AND ord.flow_id = pkg_common_util.v_flow_id_return;
+
+      v_no_of_rec_proces := SQL%ROWCOUNT;
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_shld,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     =>    '24-> No. of rec updated for t_wms_order_stg '
+                              || v_no_of_rec_proces,
+         p_created_by      => v_interface_name);
+
+      v_update_stmt_no := 25;
+dbms_output.put_line('v_update_stmt_no ' ||v_update_stmt_no);
+      -- update below fields into shpmt stg table based on the wms_id derived in above step
+      UPDATE t_wms_shipment_stg shp
+         SET (zip_code,
+              to_city,
+              from_zip,
+              from_city,
+              customer_id,
+              customer_name,
+              internal_order_no,
+              soldto,
+              shipto_addr_1,
+              shipto_addr_2,
+              shipto_addr_3,
+              carrier_id,
+              warehouse_id,
+              pallet_id,
+              to_country_id,
+              from_country_id,
+              service_id,
+              shiptype_id,
+              channel_id,
+              total_cartons,
+              total_pallets,
+              ftw_sku,
+              app_sku,
+              ag_sku,
+              oth_sku,
+              total_skus) =
+                (SELECT shp.zip_code AS zip_code,
+                        shp.to_city AS to_city,
+                        shp.from_zip AS from_zip,
+                        shp.from_city AS from_city,
+                        shp.customer_id AS customer_id,
+                        shp.customer_name AS customer_name,
+                        shp.internal_order_no AS internal_order_no,
+                        shp.soldto AS soldto,
+                        shp.shipto_addr_1 AS shipto_addr_1,
+                        shp.shipto_addr_2 AS shipto_addr_2,
+                        shp.shipto_addr_3 AS shipto_addr_3,
+                        carrier_id AS carrier_id,
+                        warehouse_id AS warehouse_id,
+                        pallet_id AS pallet_id,
+                        to_country_id AS to_country_id,
+                        from_country_id AS from_country_id,
+                        service_id AS service_id,
+                        shiptype_id AS shiptype_id,
+                        channel_id AS channel_id,
+                        total_pack_units AS total_pack_units,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0
+                   FROM t_wms_shipments sh
+                  WHERE sh.wms_id =
+                           (SELECT wms_id
+                              FROM t_wms_order_stg ord
+                             WHERE     ord.shipment_no = shp.shipment_no
+                                   AND ord.delivery_note_no =
+                                          shp.delivery_note_no
+                                   AND ord.flow_id = shp.flow_id)),
+             modification_date = SYSDATE,
+             last_modified_by = pkg_common_util.v_procedure_name
+       WHERE     shp.load_status = pkg_common_util.v_ecomshpmt_load_completed
+             AND shp.flow_id = pkg_common_util.v_flow_id_return;
+
+      v_no_of_rec_proces := SQL%ROWCOUNT;
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_shld,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     =>    '25-> No. of rec updated for t_wms_shipment_stg '
+                              || v_no_of_rec_proces,
+         p_created_by      => v_interface_name);
+
+      v_update_stmt_no := 26;
+dbms_output.put_line('v_update_stmt_no ' ||v_update_stmt_no);
+      -- udpate below fields into shpmt stg table based on the customer_id derived in above step
+      UPDATE t_wms_shipment_stg shp
+         SET (zip_code,
+              to_city,
+              from_zip,
+              from_city,
+              customer_id,
+              customer_name,
+              internal_order_no,
+              soldto,
+              shipto_addr_1,
+              shipto_addr_2,
+              shipto_addr_3,
+              delivery_note_no,
+              carrier_id,
+              warehouse_id,
+              pallet_id,
+              to_country_id,
+              from_country_id,
+              service_id,
+              shiptype_id,
+              channel_id,
+              total_cartons,
+              total_pallets,
+              ftw_sku,
+              app_sku,
+              ag_sku,
+              oth_sku,
+              total_skus) =
+                (SELECT shp.zip_code AS zip_code,
+                        shp.to_city AS to_city,
+                        shp.from_zip AS from_zip,
+                        shp.from_city AS from_city,
+                        shp.customer_id AS customer_id,
+                        shp.customer_name AS customer_name,
+                        shp.internal_order_no AS internal_order_no,
+                        shp.soldto AS soldto,
+                        shp.shipto_addr_1 AS shipto_addr_1,
+                        shp.shipto_addr_2 AS shipto_addr_2,
+                        shp.shipto_addr_3 AS shipto_addr_3,
+                        v_default_delivery_no,
+                        carrier_id AS carrier_id,
+                        warehouse_id AS warehouse_id,
+                        pallet_id AS pallet_id,
+                        to_country_id AS to_country_id,
+                        from_country_id AS from_country_id,
+                        service_id AS service_id,
+                        shiptype_id AS shiptype_id,
+                        channel_id AS channel_id,
+                        total_pack_units AS total_pack_units,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0
+                   FROM t_wms_shipments sh
+                  WHERE sh.customer_id = shp.customer_id AND ROWNUM = 1),
+             modification_date = SYSDATE,
+             last_modified_by = pkg_common_util.v_procedure_name
+       WHERE     shp.load_status = pkg_common_util.v_b2bshpmt_load_completed
+             AND shp.flow_id = pkg_common_util.v_flow_id_return;
+
+      v_no_of_rec_proces := SQL%ROWCOUNT;
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_shld,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     =>    '26-> No. of rec updated for t_wms_shipment_stg '
+                              || v_no_of_rec_proces,
+         p_created_by      => v_interface_name);
+
+      v_update_stmt_no := 27;
+dbms_output.put_line('v_update_stmt_no ' ||v_update_stmt_no);
+      -- update below fields into order stg table based on the values derived in above step
+      UPDATE t_wms_order_stg ord
+         SET (customer_id,
+              customer_name,
+              brand_code,
+              plant_code,
+              channel_code,
+              delivery_note_no,
+              shipment_no,
+              currency_id,
+              logic_id,
+              customer_soldto,
+              customer_addr1,
+              customer_addr2,
+              customer_addr3,
+              carrier_id,
+              warehouse_id,
+              total_cartons,
+              total_pallets,
+              ftw_sku,
+              app_sku,
+              ag_sku,
+              oth_sku,
+              total_skus) =
+                (SELECT customer_id,
+                        customer_name,
+                        v_default_code,
+                        v_default_code,
+                        v_default_code,
+                        shipment_no,
+                        delivery_note_no,
+                        currency_id,
+                        v_logic_id_1,
+                        soldto,
+                        shipto_addr_1,
+                        shipto_addr_2,
+                        shipto_addr_3,
+                        carrier_id,
+                        warehouse_id,
+                        (SELECT COUNT (carton_no)
+                           FROM t_wms_carton_stg
+                          WHERE     delivery_note_no = ord.delivery_note_no
+                                AND shipment_no = ord.shipment_no
+                                AND flow_id = ord.flow_id)
+                           AS total_cartons,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0
+                   FROM t_wms_shipment_stg shp
+                  WHERE     shp.delivery_note_no = ord.delivery_note_no
+                        AND shp.shipment_no = ord.shipment_no
+                        AND shp.flow_id = ord.flow_id
+                        AND load_status IN
+                               (pkg_common_util.v_ecomshpmt_load_completed,
+                                pkg_common_util.v_b2bshpmt_load_completed)),
+             modification_date = SYSDATE,
+             last_modified_by = pkg_common_util.v_procedure_name
+       WHERE flow_id = pkg_common_util.v_flow_id_return;
+
+      v_no_of_rec_proces := SQL%ROWCOUNT;
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_shld,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     =>    '27-> No. of rec updated for t_wms_order_stg '
+                              || v_no_of_rec_proces,
+         p_created_by      => v_interface_name);
+
+      v_update_stmt_no := 28;
+dbms_output.put_line('v_update_stmt_no ' ||v_update_stmt_no);
+      -- update below fields into carton stg table based on the values derived in above step
+      UPDATE t_wms_carton_stg carton
+         SET (shipment_no,
+              tracking_no,
+              delivery_note_no,
+              carrier_id,
+              warehouse_id) =
+                (SELECT shipment_no,
+                        load_no,
+                        delivery_note_no,
+                        carrier_id,
+                        warehouse_id
+                   FROM t_wms_shipment_stg shp
+                  WHERE     shp.shipment_no = carton.shipment_no
+                        AND shp.flow_id = carton.flow_id
+                        AND load_status IN
+                               (pkg_common_util.v_ecomshpmt_load_completed,
+                                pkg_common_util.v_b2bshpmt_load_completed)),
+             modification_date = SYSDATE,
+             last_modified_by = pkg_common_util.v_procedure_name
+       WHERE flow_id = pkg_common_util.v_flow_id_return;
+
+      v_no_of_rec_proces := SQL%ROWCOUNT;
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_shld,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     =>    '28-> No. of rec updated for t_wms_carton_stg '
+                              || v_no_of_rec_proces,
+         p_created_by      => v_interface_name);
+
+      v_update_stmt_no := 29;
+dbms_output.put_line('v_update_stmt_no ' ||v_update_stmt_no);
+      -- update internal order no from ord stg table if the value is null
+      UPDATE t_wms_shipment_stg shp
+         SET shp.internal_order_no =
+                (SELECT ord.internal_order_no
+                   FROM t_wms_order_stg ord
+                  WHERE     shp.delivery_note_no = ord.delivery_note_no
+                        AND shp.shipment_no = ord.shipment_no
+                        AND shp.flow_id = ord.flow_id
+                        AND load_status =
+                               pkg_common_util.v_sfs_order_load_completed),
+             modification_date = SYSDATE,
+             last_modified_by = pkg_common_util.v_procedure_name
+       WHERE     shp.internal_order_no IS NULL
+             AND flow_id = pkg_common_util.v_flow_id_return;
+
+      v_no_of_rec_proces := SQL%ROWCOUNT;
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_shld,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     =>    '29-> No. of rec updated for t_wms_shipment_stg '
+                              || v_no_of_rec_proces,
+         p_created_by      => v_interface_name);
+
+      COMMIT;
+
+      -- log event into t_fia_event_log table with Completed status
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => pkg_common_util.v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_event_id := sq_event_id.NEXTVAL;
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || '. Failed for update stmt no: ' || v_update_stmt_no;
+dbms_output.put_line('ERRv_update_stmt_no ' ||v_update_stmt_no);
+         -- update status to 111 for shipments in shipment stg table on failure
+          UPDATE t_wms_shipment_stg
+            SET load_status = pkg_common_util.v_shp_preprocessing_error,
+                modification_date = SYSDATE
+          WHERE load_status IN
+                    (pkg_common_util.v_sfs_pltshpmt_load_completed,
+                     pkg_common_util.v_sfs_parshpmt_load_completed)
+            AND flow_id = pkg_common_util.v_flow_id_return;                     
+
+         -- update status to 121 for shipments in order stg table on failure
+         UPDATE t_wms_order_stg
+            SET load_status = pkg_common_util.v_ord_preprocessing_error,
+                modification_date = SYSDATE
+          WHERE load_status = pkg_common_util.v_sfs_order_load_completed
+                AND flow_id = pkg_common_util.v_flow_id_return;
+
+         --update status to 131 for shipments in carton stg table on failure
+         UPDATE t_wms_carton_stg
+            SET load_status = pkg_common_util.v_cart_preprocessing_error,
+                modification_date = SYSDATE
+          WHERE load_status = pkg_common_util.v_sfs_carton_load_completed
+                AND flow_id = pkg_common_util.v_flow_id_return;
+
+         COMMIT;
+         -- log record into t_fia_error_log table for the failure records
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_err_process_shld,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END;
+
+   PROCEDURE PR_PREPROCESS_OUTBOUNDS
+   IS
+   /*****************************************************************************************
+       NAME:       PR_PREPROCESS_OUTBOUNDS
+       PURPOSE:    This procedure is used to perform pre-processing on  t_*_stg tables
+       REVISIONS:
+       VER            DATE                   AUTHOR             DESCRIPTION
+       ---------  ----------            ---------------     ------------------------------------
+       1.0        06-MAR-2020                 Sarath         Created this Procedure.
+    ************************************************************************ ***************/
+
+   CURSOR cur_shipment 
+   IS 
+   SELECT sh.rowid rowids, sh.shipment_no,sh.flow_id
+   FROM t_wms_shipment_stg sh
+   WHERE sh.load_status IN
+                (pkg_common_util.v_sfs_pltshpmt_load_completed,
+                 pkg_common_util.v_sfs_parshpmt_load_completed);
+
+
+	TYPE nt_shipment IS TABLE OF cur_shipment%ROWTYPE;
+	nt_shipment_val					nt_shipment;
+
+	CURSOR cur_ord
+	IS
+	SELECT ord.rowid rowids,shp.carrier_code, shp.warehouse, shp.warehouse_id from  t_wms_order_stg ord,
+                (SELECT shipment_no,flow_id,carrier_code, warehouse, warehouse_id
+                   FROM t_wms_shipment_stg
+                  WHERE    load_status IN
+                (pkg_common_util.v_sfs_pltshpmt_load_completed,
+                 pkg_common_util.v_sfs_parshpmt_load_completed)) shp
+       WHERE     ord.load_status = pkg_common_util.v_sfs_order_load_completed and shp.shipment_no=ord.shipment_no and shp.flow_id=ord.flow_id
+             AND ord.flow_id =  pkg_common_util.v_flow_id_outbound;
+	TYPE nt_ord IS TABLE OF cur_ord%ROWTYPE;
+	nt_ord_val					nt_ord;
+
+   BEGIN
+      pkg_common_util.v_procedure_name := 'PR_PREPROCESS_OUTBOUNDS';
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      -- log event into t_fia_event_log table with Started status
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => pkg_common_util.v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+
+      v_update_stmt_no := 1;
+      dbms_output.put_line('v_update_stmt_no ' ||v_update_stmt_no);
+		v_no_of_rec_proces:=0;
+      -- Update below fields from carton stg table
+	  OPEN cur_shipment;
+	  LOOP 
+		FETCH cur_shipment BULK COLLECT INTO nt_shipment_val LIMIT 100;
+		EXIT WHEN nt_shipment_val.COUNT=0;
+		v_no_of_rec_proces:=v_no_of_rec_proces+nt_shipment_val.COUNT;
+
+		BEGIN 
+	  FORALL i in nt_shipment_val.FIRST..nt_shipment_val.COUNT SAVE EXCEPTIONS
+      UPDATE t_wms_shipment_stg sh
+         SET (--pickup_date,
+              load_no,
+              --carrier_code,
+              warehouse,
+              ship_via) =
+                (SELECT --pickup_date,
+                        load_nbr,
+                        --carrier_code,
+                        warehouse,
+                        ship_via
+                   FROM t_wms_carton_stg
+                  WHERE     shipment_no = sh.shipment_no
+                        AND flow_id = sh.flow_id
+                        and load_status=pkg_common_util.v_sfs_carton_load_completed
+                        AND ROWNUM = 1),
+             modification_date = SYSDATE,
+             last_modified_by = pkg_common_util.v_procedure_name
+       WHERE sh.load_status IN
+                (pkg_common_util.v_sfs_pltshpmt_load_completed,
+                 pkg_common_util.v_sfs_parshpmt_load_completed)
+				 AND sh.rowid = nt_shipment_val(i).rowids;
+		COMMIT;		 
+
+		EXCEPTION 
+			WHEN OTHERS THEN 
+				NULL;
+		END;	
+
+		END LOOP;
+		CLOSE cur_shipment;
+      --v_no_of_rec_proces := SQL%ROWCOUNT;
+
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_shld,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     =>    '1-> No. of rec updated for t_wms_shipment_stg '
+                              || v_no_of_rec_proces,
+         p_created_by      => v_interface_name);
+
+
+	 v_update_stmt_no := 2;
+dbms_output.put_line('v_update_stmt_no ' ||v_update_stmt_no);
+      -- Update warehouse fields from t_warehouse table
+      UPDATE t_wms_shipment_stg sh
+         SET (warehouse_id,
+              from_country,
+              from_zip,
+              from_city) =
+                (SELECT warehouse_id,
+                        country,
+                        zip,
+                        city
+                   FROM t_warehouse
+                  WHERE     SUBSTR(warehouse_code, INSTR(warehouse_code,'-', -1) + 1) = sh.warehouse
+                        AND active_status = pkg_common_util.v_y_status),
+             modification_date = SYSDATE,
+             last_modified_by = pkg_common_util.v_procedure_name
+       WHERE sh.load_status IN
+                (pkg_common_util.v_sfs_pltshpmt_load_completed,
+                 pkg_common_util.v_sfs_parshpmt_load_completed);
+
+      v_no_of_rec_proces := SQL%ROWCOUNT;
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_shld,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     =>    '2-> No. of rec updated for t_wms_shipment_stg '
+                              || v_no_of_rec_proces,
+         p_created_by      => v_interface_name);
+
+
+      v_update_stmt_no := 3;
+dbms_output.put_line('v_update_stmt_no ' ||v_update_stmt_no);
+      -- Update warehouse fields from t_warehouse table
+      UPDATE t_wms_carton_stg carton
+         SET warehouse_id =
+                (SELECT warehouse_id
+                   FROM t_warehouse
+                  WHERE     SUBSTR(warehouse_code, INSTR(warehouse_code,'-', -1) + 1) = carton.warehouse
+                        AND active_status = pkg_common_util.v_y_status),
+             modification_date = SYSDATE,
+             last_modified_by = pkg_common_util.v_procedure_name
+       WHERE     carton.load_status = pkg_common_util.v_sfs_carton_load_completed
+             AND carton.flow_id = pkg_common_util.v_flow_id_outbound;
+
+      v_no_of_rec_proces := SQL%ROWCOUNT;
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_shld,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     =>    '3-> No. of rec updated for t_wms_carton_stg '
+                              || v_no_of_rec_proces,
+         p_created_by      => v_interface_name);
+
+
+      v_update_stmt_no := 4;
+      dbms_output.put_line('v_update_stmt_no ' ||v_update_stmt_no);
+	  v_no_of_rec_proces:=0;
+	  OPEN cur_ord;
+	  LOOP 
+		FETCH cur_ord BULK COLLECT INTO nt_ord_val LIMIT 100;
+		EXIT WHEN nt_ord_val.COUNT=0;
+		v_no_of_rec_proces:=v_no_of_rec_proces+nt_ord_val.COUNT;
+
+		BEGIN 
+	  FORALL i in nt_ord_val.FIRST..nt_ord_val.COUNT SAVE EXCEPTIONS
+
+	  -- Update below fields from shipment stg table
+      UPDATE t_wms_order_stg ord
+         SET carrier_code = nt_ord_val(i).carrier_code,
+				warehouse = nt_ord_val(i).warehouse,
+				warehouse_id = nt_ord_val(i).warehouse_id,
+             modification_date = SYSDATE,
+             last_modified_by = pkg_common_util.v_procedure_name
+       WHERE     ord.load_status = pkg_common_util.v_sfs_order_load_completed
+             AND ord.flow_id = pkg_common_util.v_flow_id_outbound
+			 AND ord.rowid = nt_ord_val(i).rowids;
+		COMMIT;		 
+
+		EXCEPTION 
+			WHEN OTHERS THEN 
+				NULL;
+		END;	
+
+		END LOOP;
+		CLOSE cur_ord;
+/*
+      -- Update below fields from shipment stg table
+      UPDATE t_wms_order_stg ord
+         SET (carrier_code, warehouse, warehouse_id) =
+                (SELECT carrier_code, warehouse, warehouse_id
+                   FROM t_wms_shipment_stg
+                  WHERE     shipment_no = ord.shipment_no
+                        AND flow_id = ord.flow_id
+                        and load_status IN
+                (pkg_common_util.v_sfs_pltshpmt_load_completed,
+                 pkg_common_util.v_sfs_parshpmt_load_completed)),
+             modification_date = SYSDATE,
+             last_modified_by = pkg_common_util.v_procedure_name
+       WHERE     ord.load_status = pkg_common_util.v_sfs_order_load_completed
+             AND ord.flow_id = pkg_common_util.v_flow_id_outbound;
+
+      v_no_of_rec_proces := SQL%ROWCOUNT; */
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_shld,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     =>    '4-> No. of rec updated for t_wms_order_stg '
+                              || v_no_of_rec_proces,
+         p_created_by      => v_interface_name);
+
+
+      v_update_stmt_no := 5;
+dbms_output.put_line('v_update_stmt_no ' ||v_update_stmt_no);
+      -- derive below fields from wms_pkt_hdr_intrnl table
+      UPDATE t_wms_order_stg ord
+         SET (transfer_from_sap, wave_date, wave_nbr) =
+                (SELECT create_date_time, pkt_prt_date_time, ship_wave_nbr
+                   FROM wms_pkt_hdr_intrnl
+                  WHERE pkt_ctrl_nbr = ord.delivery_note_no),
+             modification_date = SYSDATE,
+             last_modified_by = pkg_common_util.v_procedure_name
+       WHERE     load_status = pkg_common_util.v_sfs_order_load_completed
+             AND flow_id = pkg_common_util.v_flow_id_outbound;
+
+      v_no_of_rec_proces := SQL%ROWCOUNT;
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_shld,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     =>    '5-> No. of rec updated for t_wms_order_stg '
+                              || v_no_of_rec_proces,
+         p_created_by      => v_interface_name);
+
+
+      v_update_stmt_no := 6;
+dbms_output.put_line('v_update_stmt_no ' ||v_update_stmt_no);
+
+      -- derive below fields from t_wms_pkt_instr_stg table
+      UPDATE t_wms_order_stg ord
+         SET (ord.bookin_start, ord.bookin_end) =
+                (SELECT MAX (
+                           CASE
+                              WHEN pkt.spl_instr_code =
+                                      v_special_inst_code_df
+                              THEN
+                                 pkt.spl_instr_desc
+                           END)
+                           AS bookin_start,
+                        MAX (
+                           CASE
+                              WHEN pkt.spl_instr_code =
+                                      v_special_inst_code_dt
+                              THEN
+                                 pkt.spl_instr_desc
+                           END)
+                           AS bookin_end
+                   FROM t_wms_pkt_instr_stg pkt
+                  WHERE pkt.pkt_ctrl_nbr = ord.delivery_note_no),
+             logic_id = v_logic_id_0,
+             currency_id = v_curr_id_1,
+             modification_date = SYSDATE,
+             last_modified_by = pkg_common_util.v_procedure_name
+       WHERE     load_status = pkg_common_util.v_sfs_order_load_completed
+             AND flow_id = pkg_common_util.v_flow_id_outbound;
+
+      v_no_of_rec_proces := SQL%ROWCOUNT;
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_shld,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     =>    '6-> No. of rec updated for t_wms_order_stg '
+                              || v_no_of_rec_proces,
+         p_created_by      => v_interface_name);
+
+
+      v_update_stmt_no := 7;
+dbms_output.put_line('v_update_stmt_no ' ||v_update_stmt_no);
+      -- derive shiptype based on carrier_code and service_code for PLT shipments
+      UPDATE t_wms_shipment_stg sh
+         SET shiptype =
+                (CASE
+                    WHEN sh.carrier_code = v_nop THEN pkg_common_util.v_par
+                    WHEN sh.carrier_code = v_ewp THEN pkg_common_util.v_par -- New
+                   -- WHEN sh.carrier_code = v_add THEN v_def
+                    ELSE pkg_common_util.v_plt
+                 END),
+             modification_date = SYSDATE,
+             last_modified_by = pkg_common_util.v_procedure_name
+       WHERE sh.load_status = pkg_common_util.v_sfs_pltshpmt_load_completed;
+
+      v_no_of_rec_proces := SQL%ROWCOUNT;
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_shld,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     =>    '7-> No. of rec updated for t_wms_shipment_stg '
+                              || v_no_of_rec_proces,
+         p_created_by      => v_interface_name);
+
+
+      v_update_stmt_no := 8;
+dbms_output.put_line('v_update_stmt_no ' ||v_update_stmt_no);
+      -- derive service code based on carrier_code, ship_via
+      UPDATE t_wms_shipment_stg sh
+         SET service_code =
+                (SELECT service_code
+                   FROM t_shipvia_to_service_mapping
+                  WHERE     carrier_code = sh.carrier_code
+                        AND ship_via = sh.ship_via
+                        AND SUBSTR(warehouse_code, INSTR(warehouse_code,'-', -1) + 1) = sh.warehouse),
+             modification_date = SYSDATE,
+             last_modified_by = pkg_common_util.v_procedure_name
+       WHERE sh.load_status IN
+                (pkg_common_util.v_sfs_pltshpmt_load_completed,
+                 pkg_common_util.v_sfs_parshpmt_load_completed);
+
+      v_no_of_rec_proces := SQL%ROWCOUNT;
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_shld,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     =>    '8-> No. of rec updated for t_wms_shipment_stg '
+                              || v_no_of_rec_proces,
+         p_created_by      => v_interface_name);
+
+      v_update_stmt_no := 9;
+dbms_output.put_line('v_update_stmt_no ' ||v_update_stmt_no);
+      -- derive  shiptype based on carrier_code and service_code for PAR shipments
+      UPDATE t_wms_shipment_stg sh
+         SET shiptype =
+                (CASE
+                    WHEN     sh.carrier_code = v_dpd
+                         AND sh.service_code = v_service_code_340
+                    THEN
+                       pkg_common_util.v_plt
+                    ELSE
+                       pkg_common_util.v_par
+                 END),
+             modification_date = SYSDATE,
+             last_modified_by = pkg_common_util.v_procedure_name
+       WHERE sh.load_status = pkg_common_util.v_sfs_parshpmt_load_completed;
+
+      v_no_of_rec_proces := SQL%ROWCOUNT;
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_shld,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     =>    '9-> No. of rec updated for t_wms_shipment_stg '
+                              || v_no_of_rec_proces,
+         p_created_by      => v_interface_name);
+
+
+      v_update_stmt_no := 10;
+dbms_output.put_line('v_update_stmt_no ' ||v_update_stmt_no);
+      -- update the below fields from t_wms_order_stg
+      UPDATE t_wms_shipment_stg sh
+         SET (bookin_start,
+              bookin_end,
+              internal_order_no,
+              delivery_note_no) =
+                (SELECT bookin_start,
+                        bookin_end,
+                        internal_order_no,
+                        delivery_note_no
+                   FROM t_wms_order_stg
+                  WHERE     shipment_no = sh.shipment_no
+                        AND carrier_code = sh.carrier_code
+                        AND warehouse_id = sh.warehouse_id
+                        AND flow_id = sh.flow_id
+                        AND load_status = pkg_common_util.v_sfs_order_load_completed
+                        AND ROWNUM = 1),
+             modification_date = SYSDATE,
+             last_modified_by = pkg_common_util.v_procedure_name
+       WHERE sh.load_status IN
+                (pkg_common_util.v_sfs_pltshpmt_load_completed,
+                 pkg_common_util.v_sfs_parshpmt_load_completed);
+
+      v_no_of_rec_proces := SQL%ROWCOUNT;
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_shld,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     =>    '10-> No. of rec updated for t_wms_shipment_stg '
+                              || v_no_of_rec_proces,
+         p_created_by      => v_interface_name);
+
+
+      v_update_stmt_no := 11;
+dbms_output.put_line('v_update_stmt_no ' ||v_update_stmt_no);
+      -- This is a work around for manhattan bug
+      --update the below fields from t_wms_order_stg if to_country, to_zip is null
+      UPDATE t_wms_shipment_stg wmsship
+         SET (to_country, zip_code) =
+                (SELECT to_country, to_zip
+                   FROM t_wms_order_stg
+                  WHERE     shipment_no = wmsship.shipment_no
+                        AND carrier_code = wmsship.carrier_code
+                        AND flow_id = wmsship.flow_id
+                        AND warehouse_id = wmsship.warehouse_id
+                        AND load_status = pkg_common_util.v_sfs_order_load_completed
+                        AND ROWNUM = 1),
+             modification_date = SYSDATE,
+             last_modified_by = pkg_common_util.v_procedure_name
+       WHERE     wmsship.to_country IS NULL
+             AND wmsship.zip_code IS NULL
+             AND wmsship.load_status IN
+                    (pkg_common_util.v_sfs_pltshpmt_load_completed,
+                     pkg_common_util.v_sfs_parshpmt_load_completed);
+
+      v_no_of_rec_proces := SQL%ROWCOUNT;
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_shld,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     =>    '11-> No. of rec updated for t_wms_shipment_stg '
+                              || v_no_of_rec_proces,
+         p_created_by      => v_interface_name);
+
+
+      v_update_stmt_no := 12;
+dbms_output.put_line('v_update_stmt_no ' ||v_update_stmt_no);
+      -- derive pallet code based on carrier_code and pallet_type_code and shiptype
+      UPDATE t_wms_shipment_stg sh
+         SET pallet_code =
+                NVL (
+                   (SELECT CASE
+                              WHEN pallet_type_code IS NOT NULL
+                              THEN
+                                 pallet_type_code
+                              ELSE
+                                 v_plt_type_code_1001
+                           END
+                      FROM t_sys_code_flag_mapping
+                     WHERE     carrier_code = sh.carrier_code
+                           AND shipto_cntry = sh.to_country
+                           AND SUBSTR(warehouse_code, INSTR(warehouse_code,'-', -1) + 1) = sh.warehouse),
+                   v_plt_type_code_1001),
+             modification_date = SYSDATE,
+             last_modified_by = pkg_common_util.v_procedure_name
+       WHERE     sh.shiptype = pkg_common_util.v_plt
+             AND sh.load_status IN
+                    (pkg_common_util.v_sfs_pltshpmt_load_completed,
+                     pkg_common_util.v_sfs_parshpmt_load_completed);
+
+      v_no_of_rec_proces := SQL%ROWCOUNT;
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_shld,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     =>    '12-> No. of rec updated for t_wms_shipment_stg '
+                              || v_no_of_rec_proces,
+         p_created_by      => v_interface_name);
+
+
+      v_update_stmt_no := 13;
+dbms_output.put_line('v_update_stmt_no ' ||v_update_stmt_no);
+      --- derive carrier_code
+      UPDATE t_wms_shipment_stg wmsship
+         SET carrier_code =
+                (CASE
+                    WHEN carrier_code = v_nop THEN v_nol
+                    WHEN carrier_code = v_ewp THEN v_ewl                -- New
+                    WHEN carrier_code = v_dhl THEN v_dhle
+                    WHEN carrier_code = v_dhlg THEN v_dhl
+                    ELSE carrier_code
+                 END),
+             modification_date = SYSDATE,
+             last_modified_by = pkg_common_util.v_procedure_name
+       WHERE load_status IN
+                (pkg_common_util.v_sfs_pltshpmt_load_completed,
+                 pkg_common_util.v_sfs_parshpmt_load_completed);
+
+      v_no_of_rec_proces := SQL%ROWCOUNT;
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_shld,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     =>    '13-> No. of rec updated for t_wms_shipment_stg '
+                              || v_no_of_rec_proces,
+         p_created_by      => v_interface_name);
+
+
+      v_update_stmt_no := 14;
+dbms_output.put_line('v_update_stmt_no ' ||v_update_stmt_no);
+      -- derive carrier_code
+      UPDATE t_wms_order_stg ord
+         SET carrier_code =
+                (CASE
+                    WHEN carrier_code = v_nop THEN v_nol
+                    WHEN carrier_code = v_ewp THEN v_ewl                -- New
+                    WHEN carrier_code = v_dhl THEN v_dhle
+                    WHEN carrier_code = v_dhlg THEN v_dhl
+                    ELSE carrier_code
+                 END),
+             modification_date = SYSDATE,
+             last_modified_by = pkg_common_util.v_procedure_name
+       WHERE     load_status = pkg_common_util.v_sfs_order_load_completed
+             AND flow_id = pkg_common_util.v_flow_id_outbound;
+
+      v_no_of_rec_proces := SQL%ROWCOUNT;
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_shld,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     =>    '14-> No. of rec updated for t_wms_order_stg '
+                              || v_no_of_rec_proces,
+         p_created_by      => v_interface_name);
+
+
+      v_update_stmt_no := 15;
+dbms_output.put_line('v_update_stmt_no ' ||v_update_stmt_no);
+      -- derive carrier_code
+      UPDATE t_wms_carton_stg
+         SET carrier_code =
+                (CASE
+                    WHEN carrier_code = v_nop THEN v_nol
+                    WHEN carrier_code = v_ewp THEN v_ewl                -- New
+                    WHEN carrier_code = v_dhl THEN v_dhle
+                    WHEN carrier_code = v_dhlg THEN v_dhl
+                    ELSE carrier_code
+                 END),
+             modification_date = SYSDATE,
+             last_modified_by = pkg_common_util.v_procedure_name
+       WHERE     load_status = pkg_common_util.v_sfs_carton_load_completed
+             AND flow_id = pkg_common_util.v_flow_id_outbound;
+
+      v_no_of_rec_proces := SQL%ROWCOUNT;
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_shld,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     =>    '15-> No. of rec updated for t_wms_carton_stg '
+                              || v_no_of_rec_proces,
+         p_created_by      => v_interface_name);
+
+
+      -- populate id fields across stg tables
+
+      v_update_stmt_no := 16;
+dbms_output.put_line('v_update_stmt_no ' ||v_update_stmt_no);
+      -- derive carrier_id
+      UPDATE t_wms_carton_stg carton
+         SET carrier_id =
+                (SELECT t.carrier_id
+                   FROM t_carrier t
+                  WHERE     t.carrier_code = carton.carrier_code
+                        AND t.inb_outb_id = pkg_common_util.v_flow_id_outbound	
+                        AND t.active_status = pkg_common_util.v_y_status),
+             modification_date = SYSDATE,
+             last_modified_by = pkg_common_util.v_procedure_name
+       WHERE     load_status = pkg_common_util.v_sfs_carton_load_completed
+             AND flow_id = pkg_common_util.v_flow_id_outbound;
+
+      v_no_of_rec_proces := SQL%ROWCOUNT;
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_shld,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     =>    '16-> No. of rec updated for t_wms_carton_stg '
+                              || v_no_of_rec_proces,
+         p_created_by      => v_interface_name);
+
+
+      v_update_stmt_no := 17;
+dbms_output.put_line('v_update_stmt_no ' ||v_update_stmt_no);
+      -- derive carrier_id
+      UPDATE t_wms_order_stg carton
+         SET carrier_id =
+                (SELECT carrier_id
+                   FROM t_carrier
+                  WHERE     carrier_code = carton.carrier_code
+                        AND inb_outb_id = pkg_common_util.v_flow_id_outbound	
+                        AND active_status = pkg_common_util.v_y_status),
+             modification_date = SYSDATE,
+             last_modified_by = pkg_common_util.v_procedure_name
+       WHERE     load_status = pkg_common_util.v_sfs_order_load_completed
+             AND flow_id = pkg_common_util.v_flow_id_outbound;
+
+      v_no_of_rec_proces := SQL%ROWCOUNT;
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_shld,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     =>    '17-> No. of rec updated for t_wms_order_stg '
+                              || v_no_of_rec_proces,
+         p_created_by      => v_interface_name);
+
+
+      v_update_stmt_no := 18;
+dbms_output.put_line('v_update_stmt_no ' ||v_update_stmt_no);
+      -- derive carrier_id
+      UPDATE t_wms_shipment_stg sh
+         SET carrier_id =
+                (SELECT carrier_id
+                   FROM t_carrier
+                  WHERE     carrier_code = sh.carrier_code
+                        AND inb_outb_id = pkg_common_util.v_flow_id_outbound	
+                        AND active_status = pkg_common_util.v_y_status),
+             modification_date = SYSDATE,
+             last_modified_by = pkg_common_util.v_procedure_name
+       WHERE sh.load_status IN
+                (pkg_common_util.v_sfs_pltshpmt_load_completed,
+                 pkg_common_util.v_sfs_parshpmt_load_completed);
+
+      v_no_of_rec_proces := SQL%ROWCOUNT;
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_shld,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     =>    '18-> No. of rec updated for t_wms_shipment_stg '
+                              || v_no_of_rec_proces,
+         p_created_by      => v_interface_name);
+
+
+      v_update_stmt_no := 19;
+dbms_output.put_line('v_update_stmt_no ' ||v_update_stmt_no);
+      -- derive pallet_id, shiptype_id, from_country_id, to_country_id, to_country_id, channel_id
+      UPDATE t_wms_shipment_stg sh
+         SET pallet_id =
+                (SELECT pallet_id
+                   FROM t_pallet
+                  WHERE     pallet_code = sh.pallet_code
+                        AND active_status = pkg_common_util.v_y_status),
+             shiptype_id =
+                (SELECT shiptype_id
+                   FROM t_shiptype
+                  WHERE     shiptype_code = sh.shiptype
+                        AND active_status = pkg_common_util.v_y_status),
+             from_country_id =
+                (SELECT country_id
+                   FROM t_country
+                  WHERE     country_code = sh.from_country
+                        AND active_status = pkg_common_util.v_y_status),
+             to_country_id =
+                (SELECT country_id
+                   FROM t_country
+                  WHERE     country_code = sh.to_country
+                        AND active_status = pkg_common_util.v_y_status),
+             sh.channel_id =
+                NVL (  -- when channel id is not derived, set to 1 (eCom)
+                   (SELECT channel_id
+                      FROM t_sale_grp_to_channel_mapping
+                     WHERE     sale_grp =
+                                  (SELECT channel_code
+                                     FROM t_wms_order_stg
+                                    WHERE     shipment_no = sh.shipment_no
+                                          AND warehouse_id = sh.warehouse_id
+                                          AND carrier_id = sh.carrier_id
+                                          AND flow_id = sh.flow_id
+                                          AND ROWNUM = 1)
+                           AND active_status = pkg_common_util.v_y_status),
+                   3),
+             modification_date = SYSDATE,
+             last_modified_by = pkg_common_util.v_procedure_name
+       WHERE sh.load_status IN
+                (pkg_common_util.v_sfs_pltshpmt_load_completed,
+                 pkg_common_util.v_sfs_parshpmt_load_completed);
+
+      v_no_of_rec_proces := SQL%ROWCOUNT;
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_shld,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     =>    '19-> No. of rec updated for t_wms_shipment_stg '
+                              || v_no_of_rec_proces,
+         p_created_by      => v_interface_name);
+
+
+      v_update_stmt_no := 20;
+dbms_output.put_line('v_update_stmt_no ' ||v_update_stmt_no);
+      -- Set shiptype_id to 1 for Express Shipments
+      UPDATE t_wms_shipment_stg
+         SET shiptype_id = v_ship_type_exp,
+             modification_date = SYSDATE,
+             last_modified_by = pkg_common_util.v_procedure_name
+       WHERE     service_code IN (SELECT key_value
+                                    FROM t_fia_config
+                                   WHERE key_name LIKE 'EXP_SERVICE_CODES%')
+             AND load_status IN
+                    (pkg_common_util.v_sfs_pltshpmt_load_completed,
+                     pkg_common_util.v_sfs_parshpmt_load_completed);
+
+      v_no_of_rec_proces := SQL%ROWCOUNT;
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_shld,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     =>    '20-> No. of rec updated for t_wms_shipment_stg '
+                              || v_no_of_rec_proces,
+         p_created_by      => v_interface_name);
+
+
+      v_update_stmt_no := 21;
+dbms_output.put_line('v_update_stmt_no ' ||v_update_stmt_no);
+      -- derive service_id
+      UPDATE t_wms_shipment_stg sh
+         SET service_id =
+                (SELECT service_id
+                   FROM t_service
+                  WHERE     service_code = sh.service_code
+                        AND carrier_id = sh.carrier_id
+                        AND shiptype_id = sh.shiptype_id
+                        AND warehouse_id = sh.warehouse_id
+                        AND active_status = pkg_common_util.v_y_status),
+             modification_date = SYSDATE,
+             last_modified_by = pkg_common_util.v_procedure_name
+       WHERE sh.load_status IN
+                (pkg_common_util.v_sfs_pltshpmt_load_completed,
+                 pkg_common_util.v_sfs_parshpmt_load_completed);
+
+      v_no_of_rec_proces := SQL%ROWCOUNT;
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_shld,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     =>    '21-> No. of rec updated for t_wms_shipment_stg '
+                              || v_no_of_rec_proces,
+         p_created_by      => v_interface_name);
+
+
+      v_update_stmt_no := 22;
+dbms_output.put_line('v_update_stmt_no ' ||v_update_stmt_no);
+      -- derive channel_id
+      UPDATE t_wms_shipment_stg sh
+         SET sh.channel_id = v_channel_id_error, -- marking it to -1 (Error) when t_wms_order table contains more than 1 channel_code for a shipment no.
+             modification_date = SYSDATE,
+             last_modified_by = pkg_common_util.v_procedure_name
+       WHERE     sh.load_status IN
+                    (pkg_common_util.v_sfs_pltshpmt_load_completed,
+                     pkg_common_util.v_sfs_parshpmt_load_completed)
+             AND (sh.shipment_No, sh.flow_id, sh.warehouse_id, sh.carrier_id) IN
+                    (  SELECT ord1.shipment_No,
+                              ord1.flow_id,
+                              ord1.warehouse_id,
+                              ord1.carrier_id
+                         FROM (SELECT DISTINCT ord.shipment_No,
+                                               map.channel_id,
+                                               ord.flow_id,
+                                               ord.warehouse_id,
+                                               ord.carrier_id
+                                 FROM t_wms_order_stg ord,
+                                      t_sale_grp_to_channel_mapping map
+                                WHERE ord.channel_code = map.sale_grp) ord1
+                     GROUP BY ord1.shipment_No,
+                              ord1.flow_id,
+                              ord1.warehouse_id,
+                              ord1.carrier_id
+                       HAVING COUNT (*) > 1);
+
+      v_no_of_rec_proces := SQL%ROWCOUNT;
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_shld,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     =>    '22-> No. of rec updated for t_wms_shipment_stg '
+                              || v_no_of_rec_proces,
+         p_created_by      => v_interface_name);
+
+
+      /* v_update_stmt_no := 23;
+
+      --update SKUs in t_wms_carton_stg from carton dtl
+      UPDATE t_wms_carton_stg ch
+         SET ftw_sku =
+                NVL (
+                   (SELECT SUM (cdtl.units_pkd)
+                      FROM t_wms_carton_dtl_stg cdtl
+                     WHERE     cdtl.carton_no = ch.carton_no
+                           AND prod_type = v_prod_type_01),
+                   0),
+             app_sku =
+                NVL (
+                   (SELECT SUM (cdtl.units_pkd)
+                      FROM t_wms_carton_dtl_stg cdtl
+                     WHERE     cdtl.carton_no = ch.carton_no
+                           AND prod_type = v_prod_type_02),
+                   0),
+             ag_sku =
+                NVL (
+                   (SELECT SUM (cdtl.units_pkd)
+                      FROM t_wms_carton_dtl_stg cdtl
+                     WHERE     cdtl.carton_no = ch.carton_no
+                           AND prod_type = v_prod_type_03),
+                   0),
+             total_skus =
+                NVL ( (SELECT SUM (cdtl.units_pkd)
+                         FROM t_wms_carton_dtl_stg cdtl
+                        WHERE cdtl.carton_no = ch.carton_no),
+                     0),
+             oth_sku =
+                NVL (
+                   (SELECT SUM (cdtl.units_pkd)
+                      FROM t_wms_carton_dtl_stg cdtl
+                     WHERE     prod_type NOT IN
+                                  (v_prod_type_01,
+                                   v_prod_type_02,
+                                   v_prod_type_03)
+                           AND cdtl.carton_no = ch.carton_no),
+                   0),
+             modification_date = SYSDATE,
+             last_modified_by = pkg_common_util.v_procedure_name
+       WHERE     load_status = pkg_common_util.v_sfs_carton_load_completed
+             AND flow_id = pkg_common_util.v_flow_id_outbound;
+
+      v_no_of_rec_proces := SQL%ROWCOUNT;
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_shld,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     =>    '23-> No. of rec updated for t_wms_carton_stg '
+                              || v_no_of_rec_proces,
+         p_created_by      => v_interface_name);
+
+      COMMIT; */
+
+      -- log event into t_fia_event_log table with Completed status
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => pkg_common_util.v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || '. Failed for update stmt no: ' || v_update_stmt_no;
+dbms_output.put_line('FAILEDv_update_stmt_no ' ||v_update_stmt_no);
+         UPDATE t_wms_shipment_stg
+            SET load_status = pkg_common_util.v_shp_preprocessing_error,
+                modification_date = SYSDATE
+          WHERE load_status IN
+                    (pkg_common_util.v_sfs_pltshpmt_load_completed,
+                     pkg_common_util.v_sfs_parshpmt_load_completed)
+                AND flow_id = pkg_common_util.v_flow_id_outbound;
+
+         UPDATE t_wms_carton_stg
+            SET load_status = pkg_common_util.v_cart_preprocessing_error,
+                modification_date = SYSDATE
+          WHERE     load_status = pkg_common_util.v_sfs_carton_load_completed
+                AND flow_id = pkg_common_util.v_flow_id_outbound;
+
+         UPDATE t_wms_order_stg
+            SET load_status = pkg_common_util.v_ord_preprocessing_error,
+                modification_date = SYSDATE
+          WHERE load_status = pkg_common_util.v_sfs_order_load_completed
+              AND flow_id = pkg_common_util.v_flow_id_outbound;
+
+         COMMIT;
+
+         --log record into t_fia_error_log table for the failure records
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_err_process_shld,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END;
+
+   PROCEDURE PR_LOAD_SHIPMENTS
+   IS
+      /*****************************************************************************************
+          NAME:       PR_LOAD_SHIPMENTS
+          PURPOSE:    This procedure is used to load shipments from  t_wms_shipment_stg to t_wms_shipments table
+          REVISIONS:
+          VER            DATE                   AUTHOR             DESCRIPTION
+          ---------  ----------            ---------------     ------------------------------------
+          1.0        06-MAR-2020                 Sarath         Created this Procedure.
+       ************************************************************************ ***************/
+      --get shipements from shipment stg table
+      CURSOR c1
+      IS
+         SELECT *
+           FROM t_wms_shipment_stg
+          WHERE load_status IN
+                   (pkg_common_util.v_sfs_pltshpmt_load_completed,
+                    pkg_common_util.v_sfs_parshpmt_load_completed);
+
+      TYPE typ_tb IS TABLE OF c1%ROWTYPE
+         INDEX BY PLS_INTEGER;
+
+      vtyp_tb   typ_tb;
+   BEGIN
+      pkg_common_util.v_procedure_name := 'PR_LOAD_SHIPMENTS';
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      -- log event into t_fia_event_log table with Started status
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => pkg_common_util.v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      --Bulk insert and commit data into final table for every 1000 records
+      OPEN c1;
+
+      LOOP
+         FETCH c1
+            BULK COLLECT INTO vtyp_tb
+            LIMIT pkg_common_util.v_batch_size;
+
+         EXIT WHEN vtyp_tb.COUNT = 0;
+
+         BEGIN
+            FORALL i IN 1 .. vtyp_tb.COUNT
+               UPDATE t_wms_shipments sh
+                  SET active_status = pkg_common_util.v_n_status, -- Mark old shipment as inactive and insert shipment as new record,
+                      last_modified_by = pkg_common_util.v_modified_by,
+                      modification_date = SYSDATE
+                WHERE     sh.shipment_no = vtyp_tb (i).shipment_no
+                      AND sh.flow_id = vtyp_tb (i).flow_id
+                      AND sh.carrier_id = vtyp_tb (i).carrier_id
+                      AND sh.warehouse_id = vtyp_tb (i).warehouse_id;
+
+            FORALL i IN 1 .. vtyp_tb.COUNT SAVE EXCEPTIONS
+               INSERT INTO t_wms_shipments (wms_id,
+                                            shipment_no,
+                                            internal_order_no,
+                                            flow_id,
+                                            customer_name,
+                                            zip_code,
+                                            to_city,
+                                            pickup_date,
+                                            delivery_note_no,
+                                            total_pack_units,
+                                            total_weight,
+                                            total_volume,
+                                            load_no,
+                                            from_zip,
+                                            from_city,
+                                            bookin_start,
+                                            bookin_end,
+                                            active_status,
+                                            creation_date,
+                                            modification_date,
+                                            last_modified_by,
+                                            customer_id,
+                                            is_simulated,
+                                            total_skus,
+                                            shipto_addr_1,
+                                            shipto_addr_2,
+                                            shipto_addr_3,
+                                            total_cartons,
+                                            total_pallets,
+                                            oth_sku,
+                                            ag_sku,
+                                            ftw_sku,
+                                            app_sku,
+                                            soldto,
+                                            carrier_id,
+                                            pallet_id,
+                                            shiptype_id,
+                                            service_id,
+                                            channel_id,
+                                            from_country_id,
+                                            to_country_id,
+                                            warehouse_id,
+                                            status,
+                                            error_status,
+                                            source_name)
+                    VALUES (wmsid.NEXTVAL,
+                            vtyp_tb (i).shipment_no,
+                            vtyp_tb (i).internal_order_no,
+                            vtyp_tb (i).flow_id,
+                            vtyp_tb (i).customer_name,
+                            vtyp_tb (i).zip_code,
+                            vtyp_tb (i).to_city,
+                            vtyp_tb (i).pickup_date,
+                            vtyp_tb (i).delivery_note_no,
+                            vtyp_tb (i).total_pack_units,
+                            vtyp_tb (i).total_weight,
+                            vtyp_tb (i).total_volume,
+                            vtyp_tb (i).load_no,
+                            vtyp_tb (i).from_zip,
+                            vtyp_tb (i).from_city,
+                            vtyp_tb (i).bookin_start,
+                            vtyp_tb (i).bookin_end,
+                            pkg_common_util.v_y_status,
+                            SYSDATE,
+                            SYSDATE,
+                            pkg_common_util.v_modified_by,
+                            vtyp_tb (i).customer_id,
+                            pkg_common_util.v_no_value,
+                            vtyp_tb (i).total_skus,
+                            vtyp_tb (i).shipto_addr_1,
+                            vtyp_tb (i).shipto_addr_2,
+                            vtyp_tb (i).shipto_addr_3,
+                            vtyp_tb (i).total_cartons,
+                            vtyp_tb (i).total_pallets,
+                            vtyp_tb (i).oth_sku,
+                            vtyp_tb (i).ag_sku,
+                            vtyp_tb (i).ftw_sku,
+                            vtyp_tb (i).app_sku,
+                            vtyp_tb (i).soldto,
+                            vtyp_tb (i).carrier_id,
+                            vtyp_tb (i).pallet_id,
+                            vtyp_tb (i).shiptype_id,
+                            vtyp_tb (i).service_id,
+                            vtyp_tb (i).channel_id,
+                            vtyp_tb (i).from_country_id,
+                            vtyp_tb (i).to_country_id,
+                            vtyp_tb (i).warehouse_id,
+                            pkg_common_util.v_shipments_load_completed,
+                            pkg_common_util.v_no_value,
+                            'STORE');
+
+            --count no.of records successfully inserted into table
+            FOR i IN 1 .. vtyp_tb.COUNT
+            LOOP
+
+               v_no_of_rec_proces :=
+                  v_no_of_rec_proces + SQL%BULK_ROWCOUNT (i);
+            END LOOP;
+         EXCEPTION
+            WHEN OTHERS
+            THEN
+               FOR ind IN 1 .. SQL%BULK_EXCEPTIONS.COUNT
+               LOOP
+                  v_idx := SQL%BULK_EXCEPTIONS (ind).ERROR_INDEX;
+                  v_errno := SQL%BULK_EXCEPTIONS (ind).ERROR_CODE;
+                  v_err_msg := SQLERRM (-v_errno) || vtyp_tb (v_idx).shipment_no;
+
+                  -- UPDATE status to    151 for shipments in shipmt stg table on failure
+                  UPDATE t_wms_shipment_stg
+                     SET load_status = pkg_common_util.v_shipments_load_error,
+                         modification_date = SYSDATE
+                   WHERE     shipment_no = vtyp_tb (v_idx).shipment_no
+                         AND carrier_id = vtyp_tb (v_idx).carrier_id
+                         AND flow_id = vtyp_tb (v_idx).flow_id
+                         AND warehouse_id = vtyp_tb (v_idx).warehouse_id;
+
+                  --log record into t_fia_error_log table for the failure records
+                  pkg_common_util.pr_error_log (
+                     p_event_id        => v_event_id,
+                     p_error_type      => pkg_common_util.v_technical_error,
+                     p_error_process   => pkg_common_util.v_err_process_shld,
+                     p_log_level       => pkg_common_util.v_error_5,
+                     p_log_message     => v_err_msg,
+                     p_created_by      => v_interface_name);
+               END LOOP;
+         END;
+
+         COMMIT;
+
+         -- update status to 150 once for all successful shipments loaded into main tables.
+         FORALL i IN 1 .. vtyp_tb.COUNT
+            UPDATE t_wms_shipment_stg
+               SET load_status = pkg_common_util.v_shipments_load_completed,
+                   modification_date = SYSDATE
+             WHERE     shipment_no = vtyp_tb (i).shipment_no
+                   AND carrier_id = vtyp_tb (i).carrier_id
+                   AND flow_id = vtyp_tb (i).flow_id
+                   AND warehouse_id = vtyp_tb (i).warehouse_id
+                   AND load_status <> pkg_common_util.v_shipments_load_error;
+
+         COMMIT;
+      END LOOP;
+
+      CLOSE c1;
+
+      -- log event into t_fia_event_log table with Completed status
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => pkg_common_util.v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   END;
+
+   PROCEDURE PR_LOAD_ORDERS
+   IS
+      /*****************************************************************************************
+          NAME:       PR_LOAD_ORDERS
+          PURPOSE:    This procedure is used to load orders from t_wms_order_stg to t_wms_order table
+          REVISIONS:
+          VER            DATE                   AUTHOR             DESCRIPTION
+          ---------  ----------            ---------------     ------------------------------------
+          1.0        06-MAR-2020                 Sarath         Created this Procedure.
+       ************************************************************************ ***************/
+      --get orders from order stg table
+      CURSOR c1
+      IS
+         SELECT ord.shipment_no AS shipment_no,
+                (SELECT shp.wms_id
+                   FROM t_wms_shipments shp
+                  WHERE     ord.shipment_no = shp.shipment_no
+                        AND ord.warehouse_id = shp.warehouse_id
+                        AND ord.carrier_id = shp.carrier_id
+                        AND ord.flow_id = shp.flow_id
+                        AND shp.active_status = pkg_common_util.v_y_status
+                        AND shp.status =
+                               pkg_common_util.v_shipments_load_completed)
+                   AS wms_id,
+                ord.delivery_note_no AS delivery_note_no,
+                ord.brand_code AS brand_code,
+                ord.plant_code AS plant_code,
+                ord.internal_order_no AS internal_order_no,
+                ord.customer_id AS customer_id,
+                ord.channel_code AS channel_code,
+                ord.logic_id AS logic_id,
+                ord.flow_id AS flow_id,
+                ord.currency_id AS currency_id,
+                ord.customer_name AS customer_name,
+                ord.sales_office AS sales_office,
+                ord.prty_code AS prty_code,
+                ord.profile AS profile,
+                ord.transfer_from_sap AS transfer_from_sap,
+                ord.pick_by_date AS pick_by_date,
+                ord.booking_in_date AS booking_in_date,
+                ord.requested_delivery_date AS requested_delivery_date,
+                ord.pgi_date AS pgi_date,
+                ord.wave_date AS wave_date,
+                ord.wave_nbr AS wave_nbr,
+                ord.customer_addr1 AS customer_addr1,
+                ord.customer_addr2 AS customer_addr2,
+                ord.customer_addr3 AS customer_addr3,
+                ord.total_cartons AS total_cartons,
+                ord.total_pallets AS total_pallets,
+                ord.total_skus AS total_skus,
+                ord.app_sku AS app_sku,
+                ord.ftw_sku AS ftw_sku,
+                ord.ag_sku AS ag_sku,
+                ord.customer_shipto AS customer_shipto,
+                ord.customer_soldto AS customer_soldto,
+                ord.to_city AS to_city,
+                ord.to_zip AS to_zip,
+                ord.to_country AS to_country,
+                ord.oth_sku AS oth_sku,
+                ord.bookin_start AS bookin_start,
+                ord.bookin_end AS bookin_end,
+                ord.warehouse_id AS warehouse_id,
+                ord.carrier_id AS carrier_id
+           FROM t_wms_order_stg ord
+          WHERE ord.load_status = pkg_common_util.v_sfs_order_load_completed;
+
+      TYPE typ_tb IS TABLE OF c1%ROWTYPE
+         INDEX BY PLS_INTEGER;
+
+      vtyp_tb   typ_tb;
+   BEGIN
+      pkg_common_util.v_procedure_name := 'PR_LOAD_ORDERS';
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      -- log event into t_fia_event_log table with Started status
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => pkg_common_util.v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      --Bulk insert and commit data into final table for every 1000 records
+      OPEN c1;
+
+      LOOP
+         FETCH c1
+            BULK COLLECT INTO vtyp_tb
+            LIMIT pkg_common_util.v_batch_size;
+
+         EXIT WHEN vtyp_tb.COUNT = 0;
+
+         BEGIN
+            FORALL i IN 1 .. vtyp_tb.COUNT
+               UPDATE t_wms_order
+                  SET active_status = pkg_common_util.v_n_status, -- Mark old orders as inactive and insert orders as new records
+                      last_modified_by = pkg_common_util.v_modified_by,
+                      modification_date = SYSDATE
+                WHERE     shipment_no = vtyp_tb (i).shipment_no
+                      AND delivery_note_no = vtyp_tb (i).delivery_note_no
+                      AND flow_id = vtyp_tb (i).flow_id
+                      AND carrier_id = vtyp_tb (i).carrier_id
+                      AND warehouse_id = vtyp_tb (i).warehouse_id;
+
+
+            FORALL i IN 1 .. vtyp_tb.COUNT SAVE EXCEPTIONS
+               INSERT INTO t_wms_order (wms_ord_id,
+                                        shipment_no,
+                                        wms_id,
+                                        delivery_note_no,
+                                        brand_code,
+                                        plant_code,
+                                        internal_order_no,
+                                        customer_id,
+                                        channel_code,
+                                        logic_id,
+                                        flow_id,
+                                        currency_id,
+                                        active_status,
+                                        creation_date,
+                                        modification_date,
+                                        last_modified_by,
+                                        customer_name,
+                                        sales_office,
+                                        prty_code,
+                                        profile,
+                                        transfer_from_sap,
+                                        pick_by_date,
+                                        booking_in_date,
+                                        requested_delivery_date,
+                                        pgi_date,
+                                        wave_date,
+                                        wave_nbr,
+                                        customer_addr1,
+                                        customer_addr2,
+                                        customer_addr3,
+                                        total_cartons,
+                                        total_pallets,
+                                        total_skus,
+                                        app_sku,
+                                        ftw_sku,
+                                        ag_sku,
+                                        customer_shipto,
+                                        customer_soldto,
+                                        to_city,
+                                        to_zip,
+                                        to_country,
+                                        oth_sku,
+                                        warehouse_id,
+                                        carrier_id,
+                                        status)
+                    VALUES (wmsordid.NEXTVAL,
+                            vtyp_tb (i).shipment_no,
+                            vtyp_tb (i).wms_id,
+                            vtyp_tb (i).delivery_note_no,
+                            vtyp_tb (i).brand_code,
+                            vtyp_tb (i).plant_code,
+                            vtyp_tb (i).internal_order_no,
+                            vtyp_tb (i).customer_id,
+                            vtyp_tb (i).channel_code,
+                            vtyp_tb (i).logic_id,
+                            vtyp_tb (i).flow_id,
+                            vtyp_tb (i).currency_id,
+                            pkg_common_util.v_y_status,
+                            SYSDATE,
+                            SYSDATE,
+                            pkg_common_util.v_modified_by,
+                            vtyp_tb (i).customer_name,
+                            vtyp_tb (i).sales_office,
+                            vtyp_tb (i).prty_code,
+                            vtyp_tb (i).profile,
+                            vtyp_tb (i).transfer_from_sap,
+                            vtyp_tb (i).pick_by_date,
+                            vtyp_tb (i).booking_in_date,
+                            vtyp_tb (i).requested_delivery_date,
+                            vtyp_tb (i).pgi_date,
+                            vtyp_tb (i).wave_date,
+                            vtyp_tb (i).wave_nbr,
+                            vtyp_tb (i).customer_addr1,
+                            vtyp_tb (i).customer_addr2,
+                            vtyp_tb (i).customer_addr3,
+                            vtyp_tb (i).total_cartons,
+                            vtyp_tb (i).total_pallets,
+                            vtyp_tb (i).total_skus,
+                            vtyp_tb (i).app_sku,
+                            vtyp_tb (i).ftw_sku,
+                            vtyp_tb (i).ag_sku,
+                            vtyp_tb (i).customer_shipto,
+                            vtyp_tb (i).customer_soldto,
+                            vtyp_tb (i).to_city,
+                            vtyp_tb (i).to_zip,
+                            vtyp_tb (i).to_country,
+                            vtyp_tb (i).oth_sku,
+                            vtyp_tb (i).warehouse_id,
+                            vtyp_tb (i).carrier_id,
+                            pkg_common_util.v_orders_load_completed);
+
+            --count no.of records successfully inserted into table
+            FOR i IN 1 .. vtyp_tb.COUNT
+            LOOP
+               v_no_of_rec_proces :=
+                  v_no_of_rec_proces + SQL%BULK_ROWCOUNT (i);
+            END LOOP;
+         EXCEPTION
+            WHEN OTHERS
+            THEN
+               FOR ind IN 1 .. SQL%BULK_EXCEPTIONS.COUNT
+               LOOP
+                  v_idx := SQL%BULK_EXCEPTIONS (ind).ERROR_INDEX;
+                  v_errno := SQL%BULK_EXCEPTIONS (ind).ERROR_CODE;
+                  v_err_msg := SQLERRM (-v_errno) || ' - ' || vtyp_tb (v_idx).shipment_no || ' - '|| vtyp_tb (v_idx).delivery_note_no ;
+
+                  --update status to 161 for shipments in shipment stg table on failure
+                  UPDATE t_wms_shipments
+                     SET status = pkg_common_util.v_order_load_error,
+                         modification_date = SYSDATE
+                   WHERE wms_id = vtyp_tb (v_idx).wms_id;
+
+                  --log record into t_fia_error_log table for the failure records
+                  pkg_common_util.pr_error_log (
+                     p_event_id        => v_event_id,
+                     p_error_type      => pkg_common_util.v_technical_error,
+                     p_error_process   => pkg_common_util.v_err_process_shld,
+                     p_log_level       => pkg_common_util.v_error_5,
+                     p_log_message     => v_err_msg,
+                     p_created_by      => v_interface_name);
+               END LOOP;
+         END;
+
+         COMMIT;
+      END LOOP;
+
+      CLOSE c1;
+
+      -- Update wms_id for the order which are partically loaded in the previous load for the same shipment no
+      UPDATE t_wms_order wmsord
+         SET wms_id =
+                (SELECT wms_id
+                   FROM t_wms_shipments wmsship
+                  WHERE     wmsship.shipment_no = wmsord.shipment_no
+                        AND wmsship.carrier_id = wmsord.carrier_id
+                        AND wmsship.flow_id = wmsord.flow_id
+                        AND wmsship.warehouse_id = wmsord.warehouse_id
+                        AND wmsship.active_status = wmsord.active_status)
+       WHERE     NOT EXISTS
+                        (SELECT 1
+                           FROM t_wms_shipments wmsship
+                          WHERE     wmsship.wms_id = wmsord.wms_id
+                                AND wmsship.active_status =
+                                       wmsord.active_status)
+             AND wmsord.active_status = pkg_common_util.v_y_status
+             AND wmsord.wms_id IN (SELECT wms_id from t_wms_shipments 
+             WHERE TRUNC(modification_date)=TRUNC(SYSDATE) and active_status='N');
+    COMMIT;
+
+      -- log event into t_fia_event_log table with Completed status
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => pkg_common_util.v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   END;
+
+
+   PROCEDURE PR_LOAD_CARTONS
+   IS
+      /*****************************************************************************************
+          NAME:       PR_LOAD_CARTONS
+          PURPOSE:    This procedure is used to load carton from t_wms_carton_stg to t_wms_carton table
+          REVISIONS:
+          VER            DATE                   AUTHOR             DESCRIPTION
+          ---------  ----------            ---------------     ------------------------------------
+          1.0        06-MAR-2020                 Sarath         Created this Procedure.
+       ************************************************************************ ***************/
+      --get cartons from carton stg table
+      CURSOR c1
+      IS
+         SELECT carton.shipment_no,
+                (SELECT shp.wms_id
+                   FROM t_wms_shipments shp
+                  WHERE     carton.shipment_no = shp.shipment_no
+                        AND carton.warehouse_id = shp.warehouse_id
+                        AND carton.carrier_id = shp.carrier_id
+                        AND carton.flow_id = shp.flow_id
+                        AND shp.active_status = pkg_common_util.v_y_status
+                        AND shp.status =
+                               pkg_common_util.v_shipments_load_completed)
+                   AS wms_id,
+                carton.carton_no,
+                carton.plt_id,
+                carton.weight,
+                carton.volume,
+                carton.load_logic,
+                carton.weight_unit,
+                carton.tracking_no,
+                carton.delivery_note_no,
+                carton.flow_id,
+                carton.pallet_code,
+                carton.carton_type,
+                carton.master_carton,
+                carton.parcel_shipment,
+                carton.estimated_wgt,
+                carton.load_nbr,
+                carton.load_date,
+                carton.carrier_id,
+                carton.warehouse_id,
+                carton.ship_via,
+                carton.carton_size,
+                carton.ftw_sku,
+                carton.app_sku,
+                carton.ag_sku,
+                carton.total_skus,
+                carton.oth_sku
+           FROM t_wms_carton_stg carton
+          WHERE carton.load_status = pkg_common_util.v_sfs_carton_load_completed;
+
+      TYPE typ_tb IS TABLE OF c1%ROWTYPE
+         INDEX BY PLS_INTEGER;
+
+      vtyp_tb   typ_tb;
+   BEGIN
+      pkg_common_util.v_procedure_name := 'PR_LOAD_CARTONS';
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      -- log event into t_fia_event_log table with Started status
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => pkg_common_util.v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      --Bulk insert and commit data into stg table for every 1000 records
+      OPEN c1;
+
+      LOOP
+         FETCH c1
+            BULK COLLECT INTO vtyp_tb
+            LIMIT pkg_common_util.v_batch_size;
+
+         EXIT WHEN vtyp_tb.COUNT = 0;
+
+         BEGIN
+            FORALL i IN 1 .. vtyp_tb.COUNT
+               UPDATE t_wms_carton
+                  SET active_status = pkg_common_util.v_n_status, -- Mark old cartons as inactive and insert cartons as new records
+                      last_modified_by = pkg_common_util.v_modified_by,
+                      modification_date = SYSDATE
+                WHERE     shipment_no = vtyp_tb (i).shipment_no
+                      AND carton_no = vtyp_tb (i).carton_no
+                      AND flow_id = vtyp_tb (i).flow_id
+                      AND carrier_id = vtyp_tb (i).carrier_id
+                      AND warehouse_id = vtyp_tb (i).warehouse_id;
+
+
+            FORALL i IN 1 .. vtyp_tb.COUNT SAVE EXCEPTIONS
+               INSERT INTO t_wms_carton (wms_carton_id,
+                                         shipment_no,
+                                         wms_id,
+                                         carton_no,
+                                         plt_id,
+                                         weight,
+                                         volume,
+                                         load_logic,
+                                         tracking_no,
+                                         delivery_note_no,
+                                         flow_id,
+                                         pallet_code,
+                                         active_status,
+                                         carton_type,
+                                         master_carton,
+                                         parcel_shipment,
+                                         estimated_wgt,
+                                         load_nbr,
+                                         load_date,
+                                         creation_date,
+                                         modification_date,
+                                         last_modified_by,
+                                         carrier_id,
+                                         warehouse_id,
+                                         ship_via,
+                                         carton_size,
+                                         ftw_sku,
+                                         app_sku,
+                                         ag_sku,
+                                         total_skus,
+                                         oth_sku,
+                                         status)
+                    VALUES (seq_wmscartonid.NEXTVAL,
+                            vtyp_tb (i).shipment_no,
+                            vtyp_tb (i).wms_id,
+                            vtyp_tb (i).carton_no,
+                            vtyp_tb (i).plt_id,
+                            vtyp_tb (i).weight,
+                            vtyp_tb (i).volume,
+                            vtyp_tb (i).load_logic,
+                            vtyp_tb (i).tracking_no,
+                            vtyp_tb (i).delivery_note_no,
+                            vtyp_tb (i).flow_id,
+                            vtyp_tb (i).pallet_code,
+                            pkg_common_util.v_y_status,
+                            vtyp_tb (i).carton_type,
+                            vtyp_tb (i).master_carton,
+                            vtyp_tb (i).parcel_shipment,
+                            vtyp_tb (i).estimated_wgt,
+                            vtyp_tb (i).load_nbr,
+                            vtyp_tb (i).load_date,
+                            SYSDATE,
+                            SYSDATE,
+                            pkg_common_util.v_modified_by,
+                            vtyp_tb (i).carrier_id,
+                            vtyp_tb (i).warehouse_id,
+                            vtyp_tb (i).ship_via,
+                            vtyp_tb (i).carton_size,
+                            vtyp_tb (i).ftw_sku,
+                            vtyp_tb (i).app_sku,
+                            vtyp_tb (i).ag_sku,
+                            vtyp_tb (i).total_skus,
+                            vtyp_tb (i).oth_sku,
+                            pkg_common_util.v_cartons_load_completed);
+
+            --count no.of records successfully inserted into table
+            FOR i IN 1 .. vtyp_tb.COUNT
+            LOOP
+               v_no_of_rec_proces :=
+                  v_no_of_rec_proces + SQL%BULK_ROWCOUNT (i);
+            END LOOP;
+         EXCEPTION
+            WHEN OTHERS
+            THEN
+               FOR ind IN 1 .. SQL%BULK_EXCEPTIONS.COUNT
+               LOOP
+                  v_idx := SQL%BULK_EXCEPTIONS (ind).ERROR_INDEX;
+                  v_errno := SQL%BULK_EXCEPTIONS (ind).ERROR_CODE;
+                  v_err_msg := SQLERRM (-v_errno) || ' - '|| vtyp_tb (v_idx).shipment_no || ' - '|| vtyp_tb (v_idx).carton_no ;
+
+                  --update status to 171 for shipments in shipment stg table on failure
+                  UPDATE t_wms_shipments
+                     SET status = pkg_common_util.v_cartons_load_error,
+                         modification_date = SYSDATE
+                   WHERE wms_id = vtyp_tb (v_idx).wms_id;
+
+                  --log record into t_fia_error_log table for the failure records
+                  pkg_common_util.pr_error_log (
+                     p_event_id        => v_event_id,
+                     p_error_type      => pkg_common_util.v_technical_error,
+                     p_error_process   => pkg_common_util.v_err_process_shld,
+                     p_log_level       => pkg_common_util.v_error_5,
+                     p_log_message     => v_err_msg,
+                     p_created_by      => v_interface_name);
+               END LOOP;
+         END;
+
+         COMMIT;
+      END LOOP;
+
+      CLOSE c1;
+
+      -- Update wms_id for the carton which are partically loaded in the previous load for the same shipment no
+      UPDATE t_wms_carton wmscar
+         SET wms_id =
+                (SELECT wms_id
+                   FROM t_wms_shipments wmsship
+                  WHERE     wmsship.shipment_no = wmscar.shipment_no
+                        AND wmsship.carrier_id = wmscar.carrier_id
+                        AND wmsship.flow_id = wmscar.flow_id
+                        AND wmsship.warehouse_id = wmscar.warehouse_id
+                        AND wmsship.active_status = wmscar.active_status)
+       WHERE     NOT EXISTS
+                        (SELECT 1
+                           FROM t_wms_shipments wmsship
+                          WHERE     wmsship.wms_id = wmscar.wms_id
+                                AND wmsship.active_status =
+                                       wmscar.active_status)
+             AND wmscar.active_status = pkg_common_util.v_y_status
+             AND wmscar.wms_id IN (SELECT wms_id from t_wms_shipments 
+             where TRUNC(MODIFICATION_DATE)=TRUNC(sysdate) and ACTIVE_STATUS='N')
+             and wms_carton_id>50358401;
+      COMMIT;
+
+      -- log event into t_fia_event_log table with Completed status
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => pkg_common_util.v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   END;
+
+   PROCEDURE PR_POSTPROCESS
+   IS
+   /*****************************************************************************************
+       NAME:       PR_POSTPROCESS
+       PURPOSE:    This procedure is used to update skus information
+       REVISIONS:
+       VER            DATE                   AUTHOR             DESCRIPTION
+       ---------  ----------            ---------------     ------------------------------------
+       1.0        06-MAR-2020                 Sarath         Created this Procedure.
+    ************************************************************************ ***************/
+   BEGIN
+      pkg_common_util.v_procedure_name := 'PR_POSTPROCESS';
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      -- log event into t_fia_event_log table with Started status
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => pkg_common_util.v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      /*  update total pallets, total cartons and skus in t_wms_order table based on
+      data available in the t_wms_carton table.   */
+      UPDATE t_wms_order wmsord
+         SET (wmsord.total_pallets,
+              wmsord.total_cartons,
+              wmsord.total_skus,
+              wmsord.ftw_sku,
+              wmsord.app_sku,
+              wmsord.ag_sku,
+              wmsord.oth_sku) =
+                (SELECT COUNT (DISTINCT plt_id) AS total_pallets,
+                        COUNT (carton_no) AS total_cartons,
+                        SUM (total_skus) AS total_skus,
+                        SUM (ftw_sku) AS ftw_sku,
+                        SUM (app_sku) AS app_sku,
+                        SUM (ag_sku) AS ag_sku,
+                        SUM (oth_sku) AS oth_sku
+                   FROM t_wms_carton
+                  WHERE     wms_id = wmsord.wms_id
+                        AND delivery_note_no = wmsord.delivery_note_no
+                        AND active_status=wmsord.active_status),
+             modification_date = SYSDATE,
+             last_modified_by = pkg_common_util.v_modified_by
+       WHERE     status = pkg_common_util.v_orders_load_completed
+             AND active_status = pkg_common_util.v_y_status;
+
+      v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+
+      COMMIT;
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_process_inmt,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     =>    'PP1-> No. of rec updated for t_wms_order '
+                              || SQL%ROWCOUNT,
+         p_created_by      => v_interface_name);
+
+      /*  update total pallets, total cartons and skus in t_wms_shipment table based on
+     data available in the t_wms_order table.   */
+      UPDATE t_wms_shipments wmsship
+         SET (wmsship.total_pallets,
+              wmsship.total_cartons,
+              wmsship.total_skus,
+              wmsship.ftw_sku,
+              wmsship.app_sku,
+              wmsship.ag_sku,
+              wmsship.oth_sku,
+              wmsship.total_weight,
+              wmsship.total_volume,
+              wmsship.total_pack_units) =
+                (  SELECT COUNT (DISTINCT plt_id) AS total_pallets,
+                          COUNT (carton_no) AS total_cartons,
+                          SUM (total_skus) AS total_skus,
+                          SUM (ftw_sku) AS ftw_sku,
+                          SUM (app_sku) AS app_sku,
+                          SUM (ag_sku) AS ag_sku,
+                          SUM (oth_sku) AS oth_sku,
+                          SUM (weight) AS weight,
+                          SUM (volume) AS volume,
+                          (CASE
+                              WHEN shiptype_id = v_ship_type_plt
+                              THEN
+                                 COUNT (DISTINCT plt_id)
+                              ELSE
+                                 COUNT (carton_no)
+                           END)
+                             AS total_pack_units
+                     FROM t_wms_carton
+                    where WMS_ID = WMSSHIP.WMS_ID
+                    and wms_carton_id>=50358401
+                 GROUP BY carrier_id),
+             modification_date = SYSDATE,
+             last_modified_by = pkg_common_util.v_modified_by
+       WHERE     status = pkg_common_util.v_shipments_load_completed
+             AND active_status = pkg_common_util.v_y_status;
+
+      v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+
+      COMMIT;
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_process_inmt,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     =>    'PP2-> No. of rec updated for t_wms_shipments '
+                              || SQL%ROWCOUNT,
+         p_created_by      => v_interface_name);
+
+      -- derive shiptype_id for FTL based on total pallets
+      UPDATE t_wms_shipments wmsship
+         SET wmsship.shiptype_id =
+                (SELECT shiptype_id
+                   FROM t_shiptype
+                  WHERE shiptype_code = pkg_common_util.v_ftl
+                  and inb_outb_id=0),
+             modification_date = SYSDATE,
+             last_modified_by = pkg_common_util.v_modified_by
+       WHERE     wmsship.total_pallets >
+                    (SELECT tp.pallet_count
+                       FROM T_PALLET tp
+                      WHERE     tp.pallet_id = wmsship.pallet_id )
+             AND status = pkg_common_util.v_shipments_load_completed
+             AND active_status = pkg_common_util.v_y_status;
+
+      COMMIT;
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_process_inmt,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     =>    'PP3-> No. of rec updated for t_wms_shipments '
+                              || SQL%ROWCOUNT,
+         p_created_by      => v_interface_name);
+
+      -- derive service_id for FTL based on shiptype_id
+      UPDATE t_wms_shipments sh
+         SET service_id =
+                (SELECT service_id
+                   FROM t_service service, t_carrier carrier
+                  WHERE     service.carrier_id = carrier.carrier_id
+                        AND service.active_status = carrier.active_status
+                        AND service.service_code =
+                               carrier.carrier_code || pkg_common_util.v_ftl
+                        AND service.carrier_id = sh.carrier_id
+                        AND service.shiptype_id = sh.shiptype_id
+                        AND service.warehouse_id = sh.warehouse_id
+						AND carrier.inb_outb_id = pkg_common_util.v_flow_id_outbound
+                        AND service.active_status =
+                               pkg_common_util.v_y_status),
+             modification_date = SYSDATE,
+             last_modified_by = pkg_common_util.v_procedure_name
+       WHERE     status = pkg_common_util.v_shipments_load_completed
+             AND active_status = pkg_common_util.v_y_status
+             AND shiptype_id = pkg_common_util.v_ftl_shiptype;
+
+      COMMIT;
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_process_inmt,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     =>    'PP4-> No. of rec updated for t_wms_shipments '
+                              || SQL%ROWCOUNT,
+         p_created_by      => v_interface_name);
+
+      -- log event into t_fia_event_log table with Completed status
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => pkg_common_util.v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   END;
+
+   PROCEDURE PR_LOAD_MAIN
+   IS
+      v_count                NUMBER;
+      v_fia_procedure_name   VARCHAR2 (30);
+      v_fia_event_id         NUMBER;
+      v_stg_enable_flag      VARCHAR2 (2);
+      v_stg_status_flag      VARCHAR2 (2);
+      v_enable_flag          VARCHAR2 (2);
+      v_status_flag          VARCHAR2 (2);
+      lv_configured_ctrys    t_fia_config.key_value%TYPE;
+   /*****************************************************************************************
+    NAME:       PR_LOAD_MAIN
+    PURPOSE:    This procedure is used to trigger sub-procs to load from t_*_stg to main tables
+                      This is the main procedure to be invoked first in this package.
+    REVISIONS:
+    VER            DATE                   AUTHOR             DESCRIPTION
+    ---------  ----------            ---------------     ------------------------------------
+    1.0        06-MAR-2020                 Sarath         Created this Procedure.
+ ************************************************************************ ***************/
+   BEGIN
+     dbms_output.put_line('1.. ');
+      v_fia_procedure_name := 'PR_LOAD_MAIN';
+      v_fia_event_id := sq_event_id.NEXTVAL;
+      v_process_id := sq_job_id.NEXTVAL;
+
+      v_stg_status_flag := 'N';
+
+      v_status_flag :=
+         pkg_common_util.fn_check_job (pkg_common_util.v_storeloading_job_id);
+      -- Get enable flag of Job2
+      v_enable_flag :=
+         pkg_common_util.fn_enable_flag (pkg_common_util.v_storeloading_job_id);
+dbms_output.put_line('2.. ');
+      -- If enable_flag is Y and current_status is N for both Job1 and Job2, then load shipments into Final tables
+      IF v_stg_status_flag = pkg_common_util.v_n_status
+      THEN
+         IF v_enable_flag = pkg_common_util.v_y_status
+         THEN
+            IF v_status_flag = pkg_common_util.v_n_status
+            THEN
+               --This will mark the job status to Y before start
+               pkg_common_util.pr_update_start_t_job (
+                  pkg_common_util.v_storeloading_job_id,
+                  pkg_common_util.v_y_status);
+
+                SELECT 	key_value INTO lv_configured_ctrys
+                    FROM   	t_fia_config
+                    WHERE  	key_category = 'FIP_STORE_SHPMNTS'
+                            AND key_name = 'CONFIGURED_COUNTRY_CODES';  
+
+             UPDATE T_WMS_SHIPMENT_STG SH
+				SET SH.load_status = pkg_common_util.v_shipments_load_completed , SH.SOURCE_NAME='STORE'
+			 WHERE SH.LOAD_STATUS IN (pkg_common_util.v_sfs_pltshpmt_load_completed, pkg_common_util.v_sfs_parshpmt_load_completed)
+                   AND INSTR(','||lv_configured_ctrys||',',','||SH.to_country||',')=0;
+            COMMIT;
+dbms_output.put_line('3.. ');
+               -- Get the count from carton stg table for which load to stg is completed
+               SELECT COUNT (*)
+                 INTO v_count
+                 FROM t_wms_carton_stg
+                WHERE load_status = pkg_common_util.v_sfs_carton_load_completed;
+dbms_output.put_line('v_count.. '||v_count);
+               -- If count is 0, no records exists to load from stg to main tables
+               IF v_count = 0
+               THEN
+                  -- if no shipments available to process, log the event in t_fia_event_log table
+                  pkg_common_util.pr_event_log (
+                     p_event_id          => v_fia_event_id,
+                     p_process_id        => v_process_id,
+                     p_proc_name         => v_fia_procedure_name,
+                     p_no_of_rec_proce   => 0,
+                     p_status            => pkg_common_util.v_no_records_to_process,
+                     p_process_name      => v_interface_name);
+               ELSE
+                  -- log event into t_fia_event_log table with Started status
+                  pkg_common_util.pr_event_log (
+                     p_event_id          => v_fia_event_id,
+                     p_process_id        => v_process_id,
+                     p_proc_name         => v_fia_procedure_name,
+                     p_no_of_rec_proce   => 0,
+                     p_status            => pkg_common_util.v_status_start,
+                     p_process_name      => v_interface_name);
+
+
+			 UPDATE T_WMS_SHIPMENT_STG SH
+				SET SH.CARRIER_CODE = SUBSTR(SH.CARRIER_CODE,INSTR(SH.CARRIER_CODE,'_')+1) , SH.SOURCE_NAME='STORE' , SH.FLOW_ID=0
+			 WHERE SH.LOAD_STATUS IN (pkg_common_util.v_sfs_pltshpmt_load_completed, pkg_common_util.v_sfs_parshpmt_load_completed);
+
+			 UPDATE T_WMS_ORDER_STG ORDR
+				SET ORDR.CARRIER_CODE = SUBSTR(ORDR.CARRIER_CODE,INSTR(ORDR.CARRIER_CODE,'_')+1) , ORDR.FLOW_ID=0
+		     WHERE ORDR.LOAD_STATUS IN (pkg_common_util.v_sfs_order_load_completed);
+
+			 UPDATE T_WMS_CARTON_STG CART
+				SET CART.CARRIER_CODE = SUBSTR(CART.CARRIER_CODE,INSTR(CART.CARRIER_CODE,'_')+1) , CART.FLOW_ID=0
+			 WHERE CART.LOAD_STATUS IN (pkg_common_util.v_sfs_carton_load_completed);
+			   dbms_output.put_line('4.. ');
+			 COMMIT;
+
+             --Make changes to configure this values
+			  UPDATE T_WMS_SHIPMENT_STG SH
+				SET SH.CARRIER_CODE = CASE WHEN SH.CARRIER_CODE ='PNL' THEN 'MPNL'
+											WHEN SH.CARRIER_CODE ='DHD' THEN 'DHL'
+											WHEN SH.CARRIER_CODE ='DHW' THEN 'DHL'
+											WHEN SH.CARRIER_CODE ='COR' THEN 'MCOR'
+											WHEN SH.CARRIER_CODE ='ROM' THEN 'MROM'
+											WHEN SH.CARRIER_CODE ='CLS' THEN 'MCLS'
+											WHEN SH.CARRIER_CODE ='PAF' THEN 'MPAF'
+											WHEN SH.CARRIER_CODE ='CHR' THEN 'MCHR'
+										   ELSE SH.CARRIER_CODE END
+			  WHERE SH.LOAD_STATUS IN (pkg_common_util.v_sfs_pltshpmt_load_completed, pkg_common_util.v_sfs_parshpmt_load_completed);
+
+			  UPDATE T_WMS_ORDER_STG ORDR
+				SET ORDR.CARRIER_CODE = CASE WHEN ORDR.CARRIER_CODE ='PNL' THEN 'MPNL'
+											WHEN ORDR.CARRIER_CODE ='DHD' THEN 'DHL'
+											WHEN ORDR.CARRIER_CODE ='DHW' THEN 'DHL'
+											WHEN ORDR.CARRIER_CODE ='COR' THEN 'MCOR'
+											WHEN ORDR.CARRIER_CODE ='ROM' THEN 'MROM'
+											WHEN ORDR.CARRIER_CODE ='CLS' THEN 'MCLS'
+											WHEN ORDR.CARRIER_CODE ='PAF' THEN 'MPAF'
+											WHEN ORDR.CARRIER_CODE ='CHR' THEN 'MCHR'
+										     ELSE ORDR.CARRIER_CODE END
+		      WHERE ORDR.LOAD_STATUS IN (pkg_common_util.v_sfs_order_load_completed);
+
+			 UPDATE T_WMS_CARTON_STG CART
+				SET CART.CARRIER_CODE = CASE WHEN CART.CARRIER_CODE ='PNL' THEN 'MPNL'
+											WHEN CART.CARRIER_CODE ='DHD' THEN 'DHL'
+											WHEN CART.CARRIER_CODE ='DHW' THEN 'DHL'
+											WHEN CART.CARRIER_CODE ='COR' THEN 'MCOR'
+											WHEN CART.CARRIER_CODE ='ROM' THEN 'MROM'
+											WHEN CART.CARRIER_CODE ='CLS' THEN 'MCLS'
+											WHEN CART.CARRIER_CODE ='PAF' THEN 'MPAF'
+											WHEN CART.CARRIER_CODE ='CHR' THEN 'MCHR'
+										     ELSE CART.CARRIER_CODE END
+			 WHERE CART.LOAD_STATUS IN (pkg_common_util.v_sfs_carton_load_completed);
+dbms_output.put_line('5.. ');
+			 COMMIT;
+
+			 UPDATE T_WMS_CARTON_STG CART
+				SET CART.SHIP_VIA = SUBSTR(CART.SHIP_VIA,1,8)
+			 WHERE CART.LOAD_STATUS IN (pkg_common_util.v_sfs_carton_load_completed) and LENGTH(CART.SHIP_VIA)>8 ;
+
+			 COMMIT;
+
+			 UPDATE T_WMS_ORDER_STG ORDR
+				SET ORDR.CHANNEL_CODE = CASE WHEN ORDR.CHANNEL_CODE='adidas_NL' THEN 'ADNL'
+											 WHEN ORDR.CHANNEL_CODE='reebok_NL' THEN 'RENL'
+											 ELSE ORDR.CHANNEL_CODE END
+			 WHERE ORDR.LOAD_STATUS IN (pkg_common_util.v_sfs_order_load_completed);
+dbms_output.put_line('6.. ');
+			 COMMIT;
+dbms_output.put_line('7.. ');
+                  -- preprocess outbound shipments
+                  pr_preprocess_outbounds;
+dbms_output.put_line('8.. ');
+                  -- Turned off Returns as of now. Uncomment below procedure call to load returns in future
+                  -- pr_preprocess_returns;
+
+                  -- load shipments from stg to main tables
+                  pr_load_shipments;
+
+                  -- load orders from stg to main tables
+                  pr_load_orders;
+
+                  -- load cartons from stg to main tables
+                  pr_load_cartons;
+
+                  -- update total, ftw, app, ag and oth skus information in carton table
+                  pr_postprocess;
+
+                  -- update status to 200 in shipment stg and main tables
+                  UPDATE t_wms_shipments
+                     SET status =
+                            pkg_common_util.v_shipment_load_to_final_comp,
+                         modification_date = SYSDATE,
+                         last_modified_by = pkg_common_util.v_modified_by
+                   WHERE status = pkg_common_util.v_shipments_load_completed;
+
+                  COMMIT;
+
+                update t_wms_carton_stg set load_status= pkg_common_util.v_carton_load_completed where load_status=pkg_common_util.v_sfs_carton_load_completed;
+				commit;
+
+                update t_wms_order_stg set load_status= pkg_common_util.v_order_load_completed where load_status=pkg_common_util.v_sfs_order_load_completed;
+				commit;
+
+               END IF;
+
+               --This will mark the job status to N, once the loading is completed
+               pkg_common_util.pr_update_t_job (
+                  pkg_common_util.v_storeloading_job_id,
+                  pkg_common_util.v_n_status);
+            ELSE
+               --This will log in the event log that the job is already running
+               pkg_common_util.pr_event_log (
+                  p_event_id          => v_fia_event_id,
+                  p_process_id        => v_process_id,
+                  p_proc_name         => v_fia_procedure_name,
+                  p_no_of_rec_proce   => 0,
+                  p_status            => pkg_common_util.v_status_running,
+                  p_process_name      => v_interface_name);
+            END IF;
+         ELSE
+            -- if job enable flag is N this will log in the t_fia_event_log table that the job is disabled
+            pkg_common_util.pr_event_log (
+               p_event_id          => v_fia_event_id,
+               p_process_id        => v_process_id,
+               p_proc_name         => v_fia_procedure_name,
+               p_no_of_rec_proce   => 0,
+               p_status            => pkg_common_util.v_status_job_disabled,
+               p_process_name      => v_interface_name);
+         END IF;
+
+         -- if job enable flag is Y and status is Y, this will log in the event log that the job is already running
+         pkg_common_util.pr_event_log (
+            p_event_id          => v_fia_event_id,
+            p_process_id        => v_process_id,
+            p_proc_name         => v_fia_procedure_name,
+            p_no_of_rec_proce   => 0,
+            p_status            => pkg_common_util.v_status_running,
+            p_process_name      => v_interface_name);
+      END IF;
+
+      --Check if any errors are there in the error log table and send email notification for both success and failure
+      pkg_common_util.pr_email_message (
+         p_jobname          => pkg_common_util.v_mail_job_name_shld,
+         p_error_process    => pkg_common_util.v_err_process_shld,
+         p_process_id       => v_process_id,
+         p_interface_name   => v_interface_name);
+
+      --Check if any errors are there in the error log table and create clear ticket for failure
+      pkg_common_util.pr_email_message_cl_tk (
+         p_jobname          => pkg_common_util.v_mail_job_name_shld,
+         p_error_process    => pkg_common_util.v_err_process_shld,
+         p_process_id       => v_process_id,
+         p_interface_name   => v_interface_name);
+
+      -- log event into t_fia_event_log table with Completed status
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_fia_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => v_fia_procedure_name,
+         p_no_of_rec_proce   => 0,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         -- log record into t_fia_error_log table for the failure records
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_err_process_shld,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+
+         -- update current status back to N, when there is an exception during the loading
+         pkg_common_util.pr_update_t_job (
+            pkg_common_util.v_storeloading_job_id,
+            pkg_common_util.v_n_status);
+   END;
+END PKG_LOAD_STORE_SHPT_STG_TO_MAIN;

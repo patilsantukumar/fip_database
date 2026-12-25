@@ -1,0 +1,8 @@
+create or replace PACKAGE PKG_TMP_LINK_INVOICES
+IS
+    TYPE t_invoices IS TABLE OF NUMBER;
+
+	PROCEDURE pr_link_existing_invoices(pr_invoices			IN 	PKG_TMP_LINK_INVOICES.t_invoices);
+
+    PROCEDURE pr_revalidate_existing_invoice(pr_invoices	IN 	PKG_TMP_LINK_INVOICES.t_invoices);
+END;

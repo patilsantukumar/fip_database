@@ -1,0 +1,56 @@
+create or replace FUNCTION fn_get_column_descriptions
+(
+	pi_table			IN	 VARCHAR2,
+	pi_type				IN	 VARCHAR2,
+	pi_value			IN	 VARCHAR2
+) RETURN VARCHAR2
+IS
+	lv_return_val			VARCHAR2(200);
+BEGIN
+
+	IF pi_table ='T_INB_INVOICE' AND pi_type IN ( 'INVOICE_STATUS','STATUS') THEN
+
+		SELECT  description INTO lv_return_val
+		FROM 	t_inb_status_master
+		WHERE	status = pi_value
+				AND PROCESS<>'Invoice Matching';
+
+	ELSIF pi_table = 'T_INB_INVOICE' AND pi_type = 'MATCH_STATUS' THEN
+		SELECT  description INTO lv_return_val
+		FROM 	t_inb_status_master
+		WHERE	status = pi_value
+				AND PROCESS='Invoice Matching';
+
+	ELSIF pi_table = 'T_WAREHOUSE' AND pi_type = 'WAREHOUSE_ID' THEN
+		SELECT 	warehouse_name INTO lv_return_val
+		FROM 	t_warehouse
+		WHERE	warehouse_id = pi_value;
+
+	ELSIF pi_table = 'T_INCOTERM' AND pi_type = 'INCOTERM_ID' THEN
+		SELECT 	incoterm_desc INTO lv_return_val
+		FROM 	t_incoterm
+		WHERE 	incoterm_id	= pi_value;
+
+	ELSIF pi_table = 'T_REGION' AND pi_type = 'REGION_ID' THEN
+		SELECT region_name INTO lv_return_val
+		FROM t_region
+		WHERE region_id = pi_value;
+
+	ELSIF pi_table = 'T_LOCATION_CODE' AND pi_type = 'LOCATION_ID' THEN
+		SELECT location_name INTO lv_return_val
+		FROM  t_location_code
+		WHERE location_id = pi_value;
+
+	ELSIF pi_table = 'T_SHIPTYPE' AND pi_type = 'SHIPTYPE_ID' THEN
+		SELECT shiptype_description INTO lv_return_val
+		FROM t_shiptype
+		WHERE shiptype_id = pi_value;
+
+	END IF;
+
+	RETURN lv_return_val;
+
+EXCEPTION
+	WHEN OTHERS THEN
+		RETURN NULL;
+END fn_get_column_descriptions;

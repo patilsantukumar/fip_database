@@ -1,0 +1,31 @@
+create or replace PACKAGE     PKG_FIAR_PUBLISH
+IS
+   /***************************************************************************************************************************************************
+         NAME:       PKG_FIA_PUBLISH
+         PURPOSE:    To publish the shipment and invoice data from FIA to FIAR reporting schema
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     ------------------------------------
+         1.0        11/26/2014                 Sai               CREATED THIS PACKAGE SPEC.
+      ****************************************************************************************************************************************************/
+
+
+   PROCEDURE pr_publish_shipments;
+
+   PROCEDURE pr_publish_orders;
+
+   PROCEDURE pr_publish_cartons;
+
+  -- PROCEDURE pr_publish_packunits;
+
+   PROCEDURE pr_publish_inv_shipments;
+
+   PROCEDURE pr_publish_inv_carton;
+
+   PROCEDURE pr_publish_inv_orders;
+
+   PROCEDURE pr_publish_inv_summary;
+
+
+   PROCEDURE pr_main;
+END PKG_FIAR_PUBLISH;

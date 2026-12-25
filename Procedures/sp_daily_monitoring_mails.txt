@@ -1,0 +1,487 @@
+create or replace PROCEDURE sp_daily_monitoring_mails
+IS
+	lv_mail_from		varchar2(100) := 'FIP_IT_Support@adidas-group.com';
+	lv_mail_server		varchar2(30);
+	lv_mail_footer		constant varchar2(1000) := '</font></body></html>';
+	lv_recip			VARCHAR2(200);
+
+	v_connection		UTL_SMTP.connection;
+	-- mime blocks (the sections of the email body that can become attachments)
+	-- must be delimited by a string, this particular string is just an example
+	c_mime_boundary		CONSTANT VARCHAR2(256) := '-----AABCDEFBBCCC0123456789DE';
+
+	TYPE rec_type IS RECORD 
+	(
+		sno				NUMBER,
+		category_name	VARCHAR2(200),
+		start_date		varchar2(50),
+		end_date		varchar2(50),
+		message			VARCHAR2(400)
+	);	
+
+	TYPE nt_notification_message	IS TABLE OF rec_type;
+	nt_notification_message_val		nt_notification_message:=nt_notification_message();
+
+	lv_wms_id			NUMBER;
+	lv_wms_ord_id		NUMBER;
+	lv_wms_carton_id	NUMBER;
+	lv_date				DATE:=SYSDATE;
+	lv_start_date		DATE;
+	lv_end_date			DATE;
+	lv_count			NUMBER;
+	lv_no_rec			NUMBER;
+	pi_file_name		VARCHAR2(20):='SKUS_'||TO_CHAR(SYSDATE,'MON');
+	pi_file_name1		VARCHAR2(30):='ZIP_COUNTRY_Missed';
+	pi_file_name2		VARCHAR2(50):='Simulation_status_'||TO_CHAR(SYSDATE,'YYYY-MON');
+	pi_file_ext			VARCHAR2(20):='csv';
+	lv_database_type	VARCHAR2(20):= CASE WHEN sys_context('USERENV','DB_NAME')='FIA_P' THEN 'Prod' 
+											WHEN sys_context('USERENV','DB_NAME')='FIA_T' THEN 'Test'
+											WHEN sys_context('USERENV','DB_NAME')='OSDEV' THEN 'Dev' ELSE 'Other' END;
+BEGIN 
+	--Mailing Server
+	SELECT key_value
+	INTO   lv_mail_server
+	FROM   t_fia_config
+	WHERE  key_category = 'EMAIL' AND key_name = 'HOST_NAME';	
+
+	BEGIN
+       -- lv_recip:='sarath.nellore@externals.adidas.com,Nagamounica_N@infosys.com';
+		SELECT key_value
+		INTO   lv_recip
+		FROM   t_fia_config
+		WHERE  key_category = 'OUT_MONITORING_NOTIFICATION' AND key_name = 'RECIEVERS';	
+	EXCEPTION 
+		WHEN OTHERS THEN 
+			lv_recip:='Santhosh_Dadi@infosys.com';
+	END;	
+
+	SELECT MIN(wms_id) INTO lv_wms_id
+	FROM   t_wms_shipments shp
+	WHERE  shp.pickup_date>=(lv_date-2);
+
+	SELECT MIN(wms_ord_id) INTO lv_wms_ord_id
+	FROM   t_wms_order ord
+	WHERE  wms_id=lv_wms_id;
+
+	SELECT MIN(wms_carton_id) INTO lv_wms_carton_id
+	FROM   t_wms_carton ord
+	WHERE  wms_id=lv_wms_id;
+
+	dbms_output.put_line('wms_id : '||lv_wms_id||' wms_ord_id : '||lv_wms_ord_id||' wms_carton_id : '||lv_wms_carton_id);
+
+
+	--Case1	     
+SELECT COUNT(1) INTO lv_count
+  FROM T_WMS_SHIPMENTS SHP
+ WHERE     wms_id >= lv_wms_id
+       AND SHP.ACTIVE_STATUS = 'Y'
+       AND SHP.DELIVERY_NOTE_NO NOT IN
+              (SELECT ORD.DELIVERY_NOTE_NO
+                 FROM T_WMS_ORDER ORD
+                WHERE     ORD.SHIPMENT_NO = SHP.SHIPMENT_NO
+                      AND ORD.WMS_ID = SHP.WMS_ID
+                      AND ORD.ACTIVE_STATUS = SHP.ACTIVE_STATUS);      
+
+
+	lv_no_rec:=nt_notification_message_val.COUNT;
+	lv_no_rec:=lv_no_rec+1;
+	nt_notification_message_val.EXTEND;
+	nt_notification_message_val(lv_no_rec).sno:=1;
+	nt_notification_message_val(lv_no_rec).category_name:='DN at Shipments not present in Orders ';
+	nt_notification_message_val(lv_no_rec).start_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+	nt_notification_message_val(lv_no_rec).end_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+	nt_notification_message_val(lv_no_rec).message:=CASE WHEN lv_count=0 THEN 'No Data Found' ELSE lv_count||' No of records having Problem' END;
+
+	--Case2
+	lv_start_date := sysdate;
+	SELECT COUNT(1) INTO lv_count
+	FROM t_wms_shipments shp
+	WHERE shp.pickup_date >= (lv_date - 5)	
+	AND shp.active_status = 'Y'
+	AND NOT EXISTS
+	(
+		SELECT 1 FROM t_wms_order ORD
+		WHERE ord.active_status = shp.active_status
+			  AND ord.flow_id = shp.flow_id
+			  AND ord.shipment_no = shp.shipment_no
+	);
+
+
+	lv_no_rec:=nt_notification_message_val.COUNT;
+	lv_no_rec:=lv_no_rec+1;
+	nt_notification_message_val.EXTEND;
+	nt_notification_message_val(lv_no_rec).sno:=2;
+	nt_notification_message_val(lv_no_rec).category_name:='Shipments dont have Orders';
+	nt_notification_message_val(lv_no_rec).start_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+	nt_notification_message_val(lv_no_rec).end_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+	nt_notification_message_val(lv_no_rec).message:=CASE WHEN lv_count=0 THEN 'No Data Found' ELSE lv_count||' No of records having Problem' END;	
+
+	--Case3
+	lv_start_date := sysdate;
+	SELECT COUNT(1) INTO lv_count
+		FROM t_wms_shipments shp
+		WHERE shp.pickup_date >= (lv_date - 5)	
+		AND shp.active_status = 'Y'
+		AND NOT EXISTS
+		(
+			SELECT 1 FROM T_WMS_CARTON CART
+				WHERE CART.ACTIVE_STATUS = SHP.ACTIVE_STATUS
+				AND CART.FLOW_ID = SHP.FLOW_ID
+				AND CART.SHIPMENT_NO = SHP.SHIPMENT_NO
+		);
+
+
+	lv_no_rec:=nt_notification_message_val.COUNT;
+	lv_no_rec:=lv_no_rec+1;
+	nt_notification_message_val.EXTEND;
+	nt_notification_message_val(lv_no_rec).sno:=3;
+	nt_notification_message_val(lv_no_rec).category_name:='Shipments dont have Cartons';
+	nt_notification_message_val(lv_no_rec).start_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+	nt_notification_message_val(lv_no_rec).end_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+	nt_notification_message_val(lv_no_rec).message:=CASE WHEN lv_count=0 THEN 'No Data Found' ELSE lv_count||' No of records having Problem' END;
+
+	--Case4
+	lv_start_date := sysdate;
+	SELECT COUNT(1) INTO lv_count
+		FROM t_wms_shipments shp
+		WHERE shp.pickup_date >= (lv_date - 5)	
+		AND shp.active_status = 'Y'
+		AND SHP.TOTAL_CARTONS NOT IN
+		(
+			SELECT COUNT (1)
+				FROM T_WMS_CARTON CART
+                WHERE CART.ACTIVE_STATUS = SHP.ACTIVE_STATUS
+					AND CART.WMS_ID= SHP.WMS_ID
+		);
+
+
+	lv_no_rec:=nt_notification_message_val.COUNT;
+	lv_no_rec:=lv_no_rec+1;
+	nt_notification_message_val.EXTEND;
+	nt_notification_message_val(lv_no_rec).sno:=4;
+	nt_notification_message_val(lv_no_rec).category_name:='Shipments not having total cartons and the actual number of cartons loaded are same ';
+	nt_notification_message_val(lv_no_rec).start_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+	nt_notification_message_val(lv_no_rec).end_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+	nt_notification_message_val(lv_no_rec).message:=CASE WHEN lv_count=0 THEN 'No Data Found' ELSE lv_count||' No of records having Problem' END;
+
+	--Case5
+	lv_start_date := sysdate;
+	SELECT COUNT(1) INTO lv_count
+	FROM T_WMS_ORDER ORD
+	WHERE   wms_ord_id>=lv_wms_ord_id
+	--and TRUNC (ORD.CREATION_DATE) >= (lv_date - 5)	
+    AND ORD.ACTIVE_STATUS = 'Y'
+	AND NOT EXISTS
+	(
+		SELECT 	1
+                FROM T_WMS_shipments SHP
+                WHERE      SHP.SHIPMENT_NO = ORD.SHIPMENT_NO
+                      AND SHP.WMS_ID = ORD.WMS_ID 
+                      AND SHP.ACTIVE_STATUS = ORD.ACTIVE_STATUS
+	);
+
+
+	lv_no_rec:=nt_notification_message_val.COUNT;
+	lv_no_rec:=lv_no_rec+1;
+	nt_notification_message_val.EXTEND;
+	nt_notification_message_val(lv_no_rec).sno:=5;
+	nt_notification_message_val(lv_no_rec).category_name:='Orders dont have Shipments ';
+	nt_notification_message_val(lv_no_rec).start_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+	nt_notification_message_val(lv_no_rec).end_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+	nt_notification_message_val(lv_no_rec).message:=CASE WHEN lv_count=0 THEN 'No Data Found' ELSE lv_count||' No of records having Problem' END;	
+
+	--Case6
+	lv_start_date := sysdate;
+	SELECT COUNT(1) INTO lv_count
+	FROM T_WMS_ORDER ORD
+	WHERE   wms_ord_id>=lv_wms_ord_id
+	--and TRUNC (ORD.CREATION_DATE) >= (lv_date - 5)	
+    AND ORD.ACTIVE_STATUS = 'Y'
+	AND EXISTS
+	(
+		SELECT 	1
+                FROM T_WMS_CARTON CART
+                WHERE      CART.SHIPMENT_NO = ORD.SHIPMENT_NO
+                      AND CART.WMS_ID = ORD.WMS_ID 
+                      AND CART.ACTIVE_STATUS = ORD.ACTIVE_STATUS
+					  AND CART.DELIVERY_NOTE_NO<> ORD.DELIVERY_NOTE_NO
+	);
+
+
+	lv_no_rec:=nt_notification_message_val.COUNT;
+	lv_no_rec:=lv_no_rec+1;
+	nt_notification_message_val.EXTEND;
+	nt_notification_message_val(lv_no_rec).sno:=6;
+	nt_notification_message_val(lv_no_rec).category_name:='Orders dont have Cartons ';
+	nt_notification_message_val(lv_no_rec).start_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+	nt_notification_message_val(lv_no_rec).end_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+	nt_notification_message_val(lv_no_rec).message:=CASE WHEN lv_count=0 THEN 'No Data Found' ELSE lv_count||' No of records having Problem' END;	
+
+	--Case7
+	lv_start_date := sysdate;
+	SELECT COUNT(1) INTO lv_count
+	FROM T_WMS_CARTON CAR
+	WHERE    wms_carton_id>=lv_wms_carton_id
+	--and TRUNC (CAR.CREATION_DATE) >= (lv_date - 5)	
+    AND CAR.ACTIVE_STATUS = 'Y'
+	AND NOT EXISTS
+	(
+		SELECT 	1
+                FROM T_WMS_shipments SHP
+                WHERE      SHP.SHIPMENT_NO = CAR.SHIPMENT_NO
+                      AND SHP.WMS_ID = CAR.WMS_ID 
+                      AND SHP.ACTIVE_STATUS = CAR.ACTIVE_STATUS
+	);
+
+
+	lv_no_rec:=nt_notification_message_val.COUNT;
+	lv_no_rec:=lv_no_rec+1;
+	nt_notification_message_val.EXTEND;
+	nt_notification_message_val(lv_no_rec).sno:=7;
+	nt_notification_message_val(lv_no_rec).category_name:='Cartons dont have Shipments';
+	nt_notification_message_val(lv_no_rec).start_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+	nt_notification_message_val(lv_no_rec).end_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+	nt_notification_message_val(lv_no_rec).message:=CASE WHEN lv_count=0 THEN 'No Data Found' ELSE lv_count||' No of records having Problem' END;
+
+	--Case8
+	lv_start_date := sysdate;
+	SELECT COUNT(1) INTO lv_count
+	FROM T_WMS_CARTON CART
+	WHERE  wms_carton_id>=lv_wms_carton_id
+		--TRUNC (CART.CREATION_DATE) >= '19-FEB-2018'
+		AND CART.ACTIVE_STATUS = 'Y'
+		AND cart.DELIVERY_NOTE_NO not in 
+		(
+			SELECT DELIVERY_NOTE_NO
+                FROM T_WMS_ORDER ORD
+                WHERE     ORD.SHIPMENT_NO = CART.SHIPMENT_NO
+                      AND ORD.WMS_ID = CART.WMS_ID
+                      AND ORD.ACTIVE_STATUS = CART.ACTIVE_STATUS
+		);
+
+
+	lv_no_rec:=nt_notification_message_val.COUNT;
+	lv_no_rec:=lv_no_rec+1;
+	nt_notification_message_val.EXTEND;
+	nt_notification_message_val(lv_no_rec).sno:=8;
+	nt_notification_message_val(lv_no_rec).category_name:='Cartons dont have Orders ';
+	nt_notification_message_val(lv_no_rec).start_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+	nt_notification_message_val(lv_no_rec).end_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+	nt_notification_message_val(lv_no_rec).message:=CASE WHEN lv_count=0 THEN 'No Data Found' ELSE lv_count||' No of records having Problem' END;
+
+	--Case9
+	lv_start_date := sysdate;
+
+	--SKUS
+	lv_no_rec:=nt_notification_message_val.COUNT;
+	lv_no_rec:=lv_no_rec+1;
+	nt_notification_message_val.EXTEND;
+	nt_notification_message_val(lv_no_rec).sno:=9;
+	nt_notification_message_val(lv_no_rec).category_name:='Shipment SKUs based on pickup_date';
+	nt_notification_message_val(lv_no_rec).start_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+	nt_notification_message_val(lv_no_rec).end_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+	nt_notification_message_val(lv_no_rec).message:='Please Refer attached CSV file : '||pi_file_name||'.csv';		
+
+	--Case10
+	lv_start_date := sysdate;
+
+	lv_no_rec:=nt_notification_message_val.COUNT;
+	lv_no_rec:=lv_no_rec+1;
+	nt_notification_message_val.EXTEND;
+	nt_notification_message_val(lv_no_rec).sno:=10;
+	nt_notification_message_val(lv_no_rec).category_name:='Shipments dont have Country and Zip in Last 15 Days';
+	nt_notification_message_val(lv_no_rec).start_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+	nt_notification_message_val(lv_no_rec).end_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+	nt_notification_message_val(lv_no_rec).message:='Please Refer attached CSV file : '||pi_file_name1||'.csv';
+
+	--Case11
+	lv_start_date := sysdate;
+
+	lv_no_rec:=nt_notification_message_val.COUNT;
+	lv_no_rec:=lv_no_rec+1;
+	nt_notification_message_val.EXTEND;
+	nt_notification_message_val(lv_no_rec).sno:=11;
+	nt_notification_message_val(lv_no_rec).category_name:='Simualtion Shipment status';
+	nt_notification_message_val(lv_no_rec).start_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+	nt_notification_message_val(lv_no_rec).end_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+	nt_notification_message_val(lv_no_rec).message:='Please Refer attached CSV file : '||pi_file_name2||'.csv';
+
+	--Case12
+	lv_start_date := sysdate;
+	SELECT COUNT(1) INTO lv_count
+	FROM   t_wms_shipments shp
+	WHERE  wms_id >= lv_wms_id
+	AND shp.active_status='Y' and (shp.internal_order_no like '999%' or shp.internal_order_no IS NULL)
+	AND shp.PICKUP_DATE >= ADD_MONTHS(LAST_DAY(trunc(lv_date)),-1)+1 AND pickup_date <=LAST_DAY(lv_date); 
+
+
+	lv_no_rec:=nt_notification_message_val.COUNT;
+	lv_no_rec:=lv_no_rec+1;
+	nt_notification_message_val.EXTEND;
+	nt_notification_message_val(lv_no_rec).sno:=12;
+	nt_notification_message_val(lv_no_rec).category_name:='Shipments with out IONs';
+	nt_notification_message_val(lv_no_rec).start_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+	nt_notification_message_val(lv_no_rec).end_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+	nt_notification_message_val(lv_no_rec).message:=CASE WHEN lv_count=0 THEN 'No Data Found' ELSE lv_count||' No of records having Problem' END;
+
+----	
+    v_connection := UTL_SMTP.open_connection(lv_mail_server);
+    UTL_SMTP.helo(v_connection, lv_mail_server);
+    UTL_SMTP.mail(v_connection, lv_mail_from);
+
+	For i IN (SELECT ''||(column_value)||'' rec FROM  xmltable(('"'|| REPLACE(lv_recip, ',', '","')|| '"')))
+	LOOP
+		UTL_SMTP.rcpt(v_connection, i.rec);
+	END LOOP;	
+    UTL_SMTP.open_data(v_connection);	
+
+    UTL_SMTP.write_data(v_connection, 'From: ' || lv_mail_from || UTL_TCP.crlf);
+    UTL_SMTP.write_data(v_connection, 'To: ' || lv_recip || UTL_TCP.crlf);
+    UTL_SMTP.write_data(v_connection, 'Subject: FIP Outbound Monitoring - '||lv_database_type||' - '||TO_CHAR(SYSTIMESTAMP,'DD/MON/YYYY') /*||TO_CHAR(SYSTIMESTAMP,'DD-MON-YYYY HH24:MI:SS')*/ || UTL_TCP.crlf);
+    UTL_SMTP.write_data(v_connection, 'MIME-Version: 1.0' || UTL_TCP.crlf);
+    UTL_SMTP.write_data(v_connection, 'Content-Type: multipart/mixed; boundary="' || c_mime_boundary || '"' || UTL_TCP.crlf);
+
+    UTL_SMTP.write_data(v_connection,'This is a multi-part message in MIME format.' || UTL_TCP.crlf);
+    UTL_SMTP.write_data(v_connection, '--' || c_mime_boundary || UTL_TCP.crlf);
+
+	UTL_SMTP.write_data(v_connection, 'Content-Type: text/html "' || UTL_TCP.crlf||  UTL_TCP.crlf);
+	UTL_SMTP.write_data(v_connection, 'Hi Team,</BR>');	
+	UTL_SMTP.write_data(v_connection, 'Please find below the Outbound Monitoring Checks.');
+	UTL_SMTP.write_data(v_connection, '</BR>');	
+	UTL_SMTP.write_data(v_connection, UTL_TCP.crlf||UTL_TCP.crlf);		
+	UTL_SMTP.write_data(v_connection,'<table cellspacing="0" cellpadding="0" border = 2>');		
+
+	UTL_SMTP.write_data(v_connection,
+		  '<H3><tr>'||
+		  '<td width="50" bgcolor="Lavender"><font face="Calibri"><b>'||'  S.No     </b>'||
+		  '<td width="400" bgcolor="Lavender"><font face="Calibri"><b>'||' Category </b>'||
+		  '<td width="200" bgcolor="Lavender"><font face="Calibri"><b>'||' Start Date </b>'||
+		  '<td width="200" bgcolor="Lavender"><font face="Calibri"><b>'||' End Date </b>'||
+		  '<td width="450" bgcolor="Lavender"><font face="Calibri"><b>'||' Message  </b>'||
+		  '</tr></H3>'||UTL_TCP.crlf
+	  )	;
+
+	IF nt_notification_message_val IS NOT NULL THEN 
+		FOR i IN nt_notification_message_val.FIRST..nt_notification_message_val.COUNT 
+		LOOP		
+			UTL_SMTP.write_data(v_connection,
+			  '<tr>'||
+			  '<td width="50"><font face="Calibri">'||nt_notification_message_val(i).sno||
+			  '<td width="400"><font face="Calibri">'||nt_notification_message_val(i).category_name||
+			  '<td width="200"><font face="Calibri">'||nt_notification_message_val(i).start_date||
+			  '<td width="200"><font face="Calibri">'||nt_notification_message_val(i).end_date||			  
+			  '<td width="450"><font face="Calibri">'||nt_notification_message_val(i).message||
+			  '</tr>'||UTL_TCP.crlf
+			  );				
+		END LOOP;			
+	END IF;
+
+	utl_smtp.write_data(v_connection,'</table>');	
+	--utl_smtp.write_data(v_connection,'</BR></BR>Note: Do actions on respective categories if problem exists');	
+	--utl_smtp.write_data(v_connection,'</BR></BR>Have a good Day!!!!!! ');	
+	--utl_smtp.write_data(v_connection,'</BR></BR>Appreciate Your Support');	
+	UTL_SMTP.write_data(v_connection, '</BR></BR>Thanks &'||' Regards,');		
+	utl_smtp.write_data(v_connection,'</BR>FIP IT Support Automation</BR></BR>');
+	UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);	
+	--UTL_SMTP.write_data(v_connection, '--' || c_mime_boundary || UTL_TCP.crlf);	
+
+	--skus Attachment 
+	--UTL_SMTP.write_data(v_connection, 'Content-Type: text/plain charset="iso-8859-1"' || UTL_TCP.crlf||  UTL_TCP.crlf);
+	--UTL_SMTP.write_data(v_connection, 'Hi');	
+	UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);	
+    UTL_SMTP.write_data(v_connection, '--' || c_mime_boundary || UTL_TCP.crlf);	
+	-- Set up attachment header	
+	UTL_SMTP.write_data(v_connection,'Content-Disposition: attachment; filename="'|| pi_file_name||'.'||pi_file_ext|| '"'|| UTL_TCP.crlf);
+	UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);		
+	UTL_SMTP.write_data(v_connection, 'Pickup_date,Count of SKUS');	
+	UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);
+	FOR sku IN (
+		        SELECT TO_CHAR(pickup_date,'DD-MON-YYYY') PICKUP_DATE, COUNT(1) , SUM(TOTAL_SKUS)  SKUS
+                FROM T_WMS_SHIPMENTS WHERE PICKUP_DATE >= ADD_MONTHS(LAST_DAY(trunc(lv_date)),-1)+1 AND pickup_date <=LAST_DAY(lv_date)       
+                GROUP BY TO_CHAR(pickup_date,'DD-MON-YYYY'), pickup_date, 'DD-MON-YYYY' 
+                ORDER BY pickup_date
+		)
+	LOOP 
+		UTL_SMTP.write_data(v_connection,sku.pickup_date||','||sku.skus);
+		UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);
+
+	END LOOP;
+
+    UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);
+	--UTL_SMTP.write_data(v_connection, '--' || c_mime_boundary || UTL_TCP.crlf);	
+	--skus end
+
+	--Country and ZIP missed shipments 
+	--Last 15 Days zip code and country missed records 
+	--UTL_SMTP.write_data(v_connection, 'Content-Type: text/plain charset="iso-8859-1"' || UTL_TCP.crlf||  UTL_TCP.crlf);
+	--UTL_SMTP.write_data(v_connection, 'Hi');	
+	UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);	
+    UTL_SMTP.write_data(v_connection, '--' || c_mime_boundary || UTL_TCP.crlf);	
+	-- Set up attachment header	
+	UTL_SMTP.write_data(v_connection,'Content-Disposition: attachment; filename="'|| pi_file_name1||'.'||pi_file_ext|| '"'|| UTL_TCP.crlf);
+	UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);		
+	UTL_SMTP.write_data(v_connection, 'Shipment_no,Delivery Note,pickup_date,is simulated,to_country,zip_code');	
+	UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);
+	FOR sku IN (
+			SELECT shipment_no, delivery_note_no, trunc(pickup_date) pickup_date, is_simulated, to_country_id, zip_code, COUNT(1) FROM T_WMS_SHIPMENTS
+			WHERE pickup_date >= lv_date-15  -- AND TRUNC (CREATION_DATE) < '19-FEB-2018'
+			AND active_status='Y'
+			AND (TO_COUNTRY_ID IS NULL OR TO_COUNTRY_ID IN (SELECT C.COUNTRY_ID FROM T_COUNTRY C WHERE C.COUNTRY_CODE IN ('XX','YY')))
+			AND ZIP_CODE IS NULL
+			GROUP BY shipment_no, delivery_note_no, trunc(pickup_date), is_simulated, to_country_id, zip_code 
+			ORDER BY shipment_no, delivery_note_no, trunc(pickup_date), is_simulated	
+		)
+	LOOP 
+		UTL_SMTP.write_data(v_connection,sku.shipment_no||','||sku.delivery_note_no||','||sku.pickup_date||','||sku.is_simulated||','||sku.to_country_id||','||sku.zip_code);
+		UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);
+		--dbms_output.put_line('hi');
+	END LOOP;
+	-- End attachment
+	UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);
+
+
+	--Simulation errors
+	--UTL_SMTP.write_data(v_connection, 'Content-Type: text/plain charset="iso-8859-1"' || UTL_TCP.crlf||  UTL_TCP.crlf);
+	--UTL_SMTP.write_data(v_connection, 'Hi');	
+	UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);	
+    UTL_SMTP.write_data(v_connection, '--' || c_mime_boundary || UTL_TCP.crlf);	
+	-- Set up attachment header	
+	UTL_SMTP.write_data(v_connection,'Content-Disposition: attachment; filename="'|| pi_file_name2||'.'||pi_file_ext|| '"'|| UTL_TCP.crlf);
+	UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);		
+	UTL_SMTP.write_data(v_connection, 'Warehouse_id,Warehouse,Year-Month,Total_Shipments,Simulated,NOt Simulated');	
+	UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);
+	FOR sku IN (
+			select a.WAREHOUSE_ID,b.warehouse_code,TO_CHAR(PICKUP_DATE,'YYYY-MON') yearMon,/*TO_CHAR(PICKUP_DATE,'MM'),*/COUNT(1) TOTAL_RECORDS, 
+				COUNT(case when RATES_ID is not null then 1 end) RATES_EXISTS_CNT,
+				(COUNT(1) -COUNT(case when RATES_ID is not null then 1 end)) DIFF 
+				from T_WMS_SHIPMENTS a left join T_WAREHOUSE B on a.WAREHOUSE_ID=B.WAREHOUSE_ID
+				where PICKUP_DATE>=ADD_MONTHS(LAST_DAY(trunc(lv_date)),-1)+1 AND pickup_date <=LAST_DAY(lv_date)
+				AND a.ACTIVE_STATUS='Y' 
+				group by a.WAREHOUSE_ID,B.WAREHOUSE_CODE,TO_CHAR(PICKUP_DATE,'YYYY-MON')--,TO_CHAR(PICKUP_DATE,'MM')
+				order by a.WAREHOUSE_ID,b.warehouse_code,TO_CHAR(PICKUP_DATE,'YYYY-MON')--,TO_CHAR(PICKUP_DATE,'MM');  	
+			)
+	LOOP 
+		UTL_SMTP.write_data(v_connection,sku.WAREHOUSE_ID||','||sku.warehouse_code||','||sku.yearMon||','||sku.TOTAL_RECORDS||','||sku.RATES_EXISTS_CNT||','||sku.DIFF);
+		UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);
+		--dbms_output.put_line('hi');
+	END LOOP;
+	-- End attachment
+	UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);
+---
+
+	UTL_SMTP.write_data(v_connection, '--' || c_mime_boundary || '--' || UTL_TCP.crlf);	
+	utl_smtp.close_data(v_connection);
+	utl_smtp.quit(v_connection);		
+
+EXCEPTION 
+	WHEN OTHERS THEN
+	pkg_common_util.pr_error_log
+	(
+		p_event_id        => NULL,
+		p_error_type      => pkg_common_util.v_technical_error,
+		p_error_process   => pkg_common_util.v_inb_err_process_inld,
+		p_log_level       => pkg_common_util.v_error_5,
+		p_log_message     => DBMS_UTILITY.FORMAT_ERROR_BACKTRACE||'-Error:'||SUBSTR(SQLERRM,1,500),--v_err_msg,
+		p_created_by      => 'SP_DAILY_MONITORING_MAILS'
+	);
+END sp_daily_monitoring_mails;

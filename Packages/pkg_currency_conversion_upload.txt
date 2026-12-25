@@ -1,0 +1,18 @@
+create or replace PACKAGE pkg_currency_conversion_upload
+IS
+	gv_error_status				VARCHAR2(2):='N';
+	gv_batch_id					VARCHAR2(30);
+	
+	PROCEDURE sp_curr_conv_validation_main;
+	PROCEDURE sp_currency_error_login
+	(
+		pi_row_num					IN NUMBER,
+		pi_error_message			IN VARCHAR2,
+		pi_type_message				IN VARCHAR2
+	);
+	PROCEDURE sp_error_logging
+	(
+		pi_log_message         IN VARCHAR2
+	);
+
+END pkg_currency_conversion_upload;

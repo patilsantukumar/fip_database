@@ -1,0 +1,66 @@
+create or replace TRIGGER TRG_T_INV_SUMMARY_NOTIFICATION
+AFTER INSERT OR
+	 DELETE OR
+	 UPDATE OF INVOICE_FILE_PATH,
+			   INVOICE_FILE_NAME
+ON T_INVOICE_SUMMARY
+FOR EACH ROW
+DECLARE
+  warehouse NUMBER;
+  pdf_notifications NUMBER;
+  zeroBytePDF_notif NUMBER;
+
+  outbPDFNotRcvd VARCHAR2(60) := pkg_common_util.v_outb_pdf_not_rcvd;
+  zeroBytesFileRcvd VARCHAR2(60) := pkg_common_util.v_zero_bytes_file_rcvd;
+
+BEGIN
+
+select COUNT(WAREHOUSE_CODE) INTO warehouse from T_WAREHOUSE where
+WAREHOUSE_CODE IN (select regexp_substr((select KEY_NAME from T_FIA_CONFIG WHERE KEY_CATEGORY='OUTB_CARRIERS_WITH_PDF'),'[^,]+',1,level) from dual
+connect by regexp_substr((select KEY_NAME from T_FIA_CONFIG WHERE KEY_CATEGORY='OUTB_CARRIERS_WITH_PDF'),'[^,]+',1,level) is not null);
+
+-- count(*) to check if a record with same invoice and notif category already exists in t_inb_notifications
+select count(*) into pdf_notifications from t_inb_notifications where
+invoice_no=:new.invoice_no and NOTIFICATION_CATEGORY LIKE outbPDFNotRcvd and EMAIL_FLAG='N';
+
+select count(*) into zeroBytePDF_notif from t_inb_notifications where
+invoice_no=:new.invoice_no and NOTIFICATION_CATEGORY LIKE zeroBytesFileRcvd and EMAIL_FLAG='N';
+
+IF (:new.INVOICE_FILE_PATH IS NULL AND :new.INVOICE_FILE_NAME LIKE zeroBytesFileRcvd) AND zeroBytePDF_notif=0 AND warehouse!=0 THEN
+insert into t_inb_notifications
+	(inv_id,created_date, invoice_no,INVOICED_COST, MARKET_USER_GRP_ID, email_flag, msg_id, notification_category, notification_reason,carrier)
+	values
+	(:new.invoice_id,sysdate,:new.invoice_no,:new.INV_TOTAL_CHARGES,
+	CASE
+		WHEN :new.warehouse_id=1 then 1001
+		WHEN :new.warehouse_id=2 then 1002
+		WHEN :new.warehouse_id=3 then 1003
+		WHEN :new.warehouse_id=4 then 1004
+		WHEN :new.warehouse_id=5 then 1005
+		ELSE 9999 END,
+	'N',seq_inb_notifications.NEXTVAL,zeroBytesFileRcvd,zeroBytesFileRcvd,fn_get_common_description(:new.carrier_id,'CARRIER'));
+
+ ELSIF (:new.INVOICE_FILE_PATH IS NULL AND :new.INVOICE_FILE_NAME IS NULL) AND pdf_notifications=0 AND warehouse!=0 THEN
+   insert into t_inb_notifications
+	(inv_id,created_date, invoice_no,INVOICED_COST,MARKET_USER_GRP_ID, email_flag, msg_id, notification_category, notification_reason,carrier)
+	values
+   (:new.invoice_id,sysdate,:new.invoice_no,:new.INV_TOTAL_CHARGES,
+   CASE
+		WHEN :new.warehouse_id=1 then 1001
+		WHEN :new.warehouse_id=2 then 1002
+		WHEN :new.warehouse_id=3 then 1003
+		WHEN :new.warehouse_id=4 then 1004
+		WHEN :new.warehouse_id=5 then 1005
+		ELSE 9999 END,
+   'N',seq_inb_notifications.NEXTVAL,outbPDFNotRcvd,outbPDFNotRcvd,fn_get_common_description(:new.carrier_id,'CARRIER'));
+
+	ELSIF (:new.INVOICE_FILE_PATH IS NOT NULL AND :new.INVOICE_FILE_NAME IS NOT NULL) AND pdf_notifications<>0 AND warehouse!=0 THEN
+		UPDATE T_INB_NOTIFICATIONS SET EMAIL_FLAG='P' WHERE inv_id=:new.invoice_id AND notification_category=outbPDFNotRcvd;
+
+ END IF;
+
+ EXCEPTION
+  WHEN OTHERS THEN
+  DBMS_OUTPUT.PUT_LINE('TRG_T_INV_SUMMARY_NOTIFICATION EXCEPTION');
+
+END;

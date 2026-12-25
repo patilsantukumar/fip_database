@@ -1,0 +1,206 @@
+create or replace PROCEDURE sp_batch_comasn_check
+IS
+/***************************************************************************************************************************************************
+	 NAME:       T_INVOICE_CARTON_ARC
+	 PURPOSE:    This procedure is used to check COMSAN data for all assigned invoices in FIP. This batch is updating the flag and updating the status so that the invoices can be reprocessed.
+
+	 REVISIONS:
+	 VER            DATE                   AUTHOR             DESCRIPTION
+	 ---------  ----------            ---------------     -------------------------
+	 1.0        16/03/2018                 Piyush         Created this Procedure.
+  ****************************************************************************************************************************************************/
+
+	lv_INV_ID              NUMBER;
+	lv_COMASN              NUMBER;
+	lv_CONTAINER           NUMBER;
+	lv_BL                  NUMBER;
+	lv_rate_seq            NUMBER;
+	LV_COUNT               NUMBER;
+	v_procedure_name       VARCHAR2 (30):= 'SP_BATCH_COMASN_CHECK';
+	v_event_id             NUMBER := sq_event_id.NEXTVAL;
+	v_no_of_rec_proces     NUMBER := 0;
+	v_no_of_rec_proces_ocn NUMBER := 0;
+	v_no_of_rec_proces_at  NUMBER := 0;
+	v_process_id_1         NUMBER := sq_job_id.NEXTVAL;
+	v_process_id_2         NUMBER := sq_job_id.NEXTVAL;
+	v_interface_name CONSTANT VARCHAR2 (100) := 'SP_BATCH_COMASN_CHECK';
+	v_err_msg  VARCHAR2 (4000);
+    v_inv_id  NUMBER;
+    lv_comasan VARCHAR2(10);
+    lv_status  VARCHAR2(10);
+
+BEGIN
+	pkg_common_util.pr_event_log
+	(
+		p_event_id          => v_event_id,
+		p_process_id        => v_process_id_2,
+		p_proc_name         => v_procedure_name,
+		p_no_of_rec_proce   => v_no_of_rec_proces,
+		p_status            => pkg_common_util.v_status_start,
+		p_process_name      => v_interface_name
+	);
+
+    BEGIN
+
+	FOR idx IN (SELECT inv_id from t_inb_invoice S
+                WHERE S.CONTAINER_NO_CHECK=PKG_COMMON_UTIL.V_N_STATUS
+                AND S.BL_NO_CHECK=PKG_COMMON_UTIL.V_N_STATUS
+                AND INV_VERSION=PKG_COMMON_UTIL.V_INB_INV_VERSION_DEF
+                AND STATUS=320
+                AND ACTIVE_STATUS='Y'
+                AND INVOICE_STATUS IN (PKG_COMMON_UTIL.V_ASSIGNED_STATUS,PKG_COMMON_UTIL.V_CN_AUTO_REQUESTED_STATUS,
+                                       PKG_COMMON_UTIL.V_DISPUTED_INTERNAL)) LOOP
+    EXECUTE IMMEDIATE 'UPDATE T_INB_INVOICE S SET S.JOB_ID=:1, S.STATUS = :2 WHERE S.INV_ID = :3'
+	USING v_process_id_1,pkg_common_util.v_inb_inv_received_pdf, idx.inv_id;
+
+	EXECUTE IMMEDIATE 'DELETE FROM T_INB_INV_PO_LINE_ITEM S WHERE S.INV_ID = :3'
+	USING idx.inv_id;
+
+	EXECUTE IMMEDIATE 'DELETE FROM T_INB_INV_PO S WHERE S.INV_ID = :3'
+	USING idx.inv_id;
+
+	END LOOP;
+	COMMIT;
+
+	PKG_COST_SPLIT_ACROSS_PO.sp_cost_spliting_po ( v_process_id_1 ) ;
+
+
+    EXCEPTION
+    WHEN OTHERS THEN
+         v_err_msg := SQLERRM || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+
+END;
+
+    FOR I IN
+	(
+		SELECT  inv_id,
+				comasn_data_exists,
+				container_check,
+				bl_check  , status
+		FROM
+				(
+					SELECT s.inv_id,
+							(
+								SELECT 1 FROM t_inb_inv_po inv_po WHERE inv_po.inv_id=s.inv_id AND inv_po.active_status=pkg_common_util.v_y_status
+								AND inv_po.po_no not like '%PODEF%'
+								AND rownum=1
+							) comasn_data_exists,
+							(
+								SELECT 1 FROM t_inb_inv_po inv_po,t_inb_inv_po_line_item lines WHERE inv_po.inv_id=s.inv_id AND inv_po.active_status=pkg_common_util.v_y_status
+								AND inv_po.po_no not like '%PODEF%'
+								AND lines.inv_po_id=inv_po.inv_po_id
+								AND lines.inv_container_id IS NOT NULL
+								AND rownum=1
+							) container_check,
+							(
+								SELECT 1 FROM t_inb_inv_po inv_po,t_inb_inv_po_line_item lines WHERE inv_po.inv_id=s.inv_id AND inv_po.active_status=pkg_common_util.v_y_status
+								AND inv_po.po_no not like '%PODEF%'
+								AND lines.inv_po_id=inv_po.inv_po_id
+								AND lines.inv_bl_id IS NOT NULL
+								AND rownum=1
+							) bl_check    , status
+					FROM 	t_inb_invoice s
+					WHERE 	s.container_no_check=pkg_common_util.v_n_status
+                            AND s.bl_no_check=pkg_common_util.v_n_status
+							AND inv_version=pkg_common_util.v_inb_inv_version_def
+							AND status=240
+                            AND active_status='Y'
+							AND invoice_status IN ( PKG_COMMON_UTIL.V_ASSIGNED_STATUS,PKG_COMMON_UTIL.V_CN_AUTO_REQUESTED_STATUS,PKG_COMMON_UTIL.V_DISPUTED_INTERNAL)--PRB0056995
+							AND ship_mode_id=pkg_common_util.g_ship_mode_id
+				)
+		WHERE comasn_data_exists is not null
+    )
+
+   LOOP
+
+
+		 EXECUTE IMMEDIATE 'UPDATE t_inb_invoice SET container_no_check=:1,bl_no_check=:2, status=:3, job_id=:4 WHERE inv_id=:5'
+		 USING CASE WHEN i.container_check IS NOT NULL THEN 'Y' ELSE 'N' END,CASE WHEN i.bl_check IS NOT NULL THEN 'Y' ELSE 'N' END,
+         pkg_common_util.g_cost_split_sts,v_process_id_2,i.inv_id;
+
+
+		v_no_of_rec_proces_ocn:=v_no_of_rec_proces_ocn+SQL%ROWCOUNT;
+		COMMIT;
+
+	END LOOP;
+
+begin
+    FOR IDX IN
+	(
+		SELECT inv_id,
+		       comans_data_exists,status
+        FROM
+                (
+                   SELECT s.inv_id,
+                   (
+				     SELECT 1 FROM t_inb_inv_po inv_po,t_inb_po po,t_sailtype sail  WHERE inv_po.inv_id=s.inv_id AND inv_po.active_status=pkg_common_util.v_y_status
+                     AND inv_po.po_no not like '%PODEF%'
+                     AND inv_po.container_no=po.container_no
+                     AND inv_po.po_no=po.po_no
+                     AND po.sail_type_id IS NOT NULL
+                     AND inv_po.bl_no=po.bl_no
+                     AND po.active_status=pkg_common_util.v_y_status
+                     AND sail.sail_type_id=po.sail_type_id
+                     AND sail.inv_ship_sailtype_reference_id=s.sail_type_id
+                     AND rownum=1
+					) comans_data_exists, status
+                    FROM t_inb_invoice s
+					WHERE s.container_no_check=pkg_common_util.v_n_status
+					AND s.bl_no_check=pkg_common_util.v_n_status
+                    AND inv_version=pkg_common_util.v_inb_inv_version_def
+                    AND status=240
+                    AND active_status='Y'
+                    AND invoice_status IN ( PKG_COMMON_UTIL.V_ASSIGNED_STATUS,PKG_COMMON_UTIL.V_CN_AUTO_REQUESTED_STATUS,PKG_COMMON_UTIL.V_DISPUTED_INTERNAL)--PRB0056995
+                    AND ship_mode_id<>pkg_common_util.g_ship_mode_id
+                 )
+   WHERE comans_data_exists is not null)
+
+ LOOP
+
+         EXECUTE IMMEDIATE 'UPDATE t_inb_invoice SET bl_no_check=''Y'' , job_id=:1, status=:2 WHERE inv_id=:3'
+         USING v_process_id_2,pkg_common_util.g_cost_split_sts,idx.inv_id;
+
+            v_no_of_rec_proces_at:=v_no_of_rec_proces_at+SQL%ROWCOUNT;
+            COMMIT;
+
+             v_no_of_rec_proces:=v_no_of_rec_proces_ocn+v_no_of_rec_proces_at;
+   END LOOP;
+   EXCEPTION WHEN OTHERS THEN
+   dbms_output.put_line('Error '|| dbms_utility.format_error_backtrace||sqlerrm);
+end;
+
+              PKG_INB_INV_COST_CALCULATION.pr_cost_type_validation ( v_process_id_2 );
+              PKG_INB_INV_COST_CALCULATION.pr_cost_calculation ( v_process_id_2 ) ;
+			  PKG_INB_INV_MATCHING.pr_invoice_validation ( v_process_id_2 ) ; --GLC 190
+              PKG_INB_INV_MATCHING.sp_inb_inv_matching_main ( v_process_id_2 ) ;
+              PKG_INB_INV_LEGAL_VERIFICATION.pr_inv_final_processing ( v_process_id_2 ) ;
+
+       pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id_2,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+
+END sp_batch_comasn_check;

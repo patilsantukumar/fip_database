@@ -1,0 +1,36 @@
+create or replace PACKAGE     PKG_ONB_ION_ASSIGNMENT
+IS
+/***************************************************************************************************************************************************
+       NAME:       pr_main_controller
+       PURPOSE:    1) Call all required procedures
+
+       REVISIONS:
+       VER            DATE                   AUTHOR             DESCRIPTION
+       ---------  ----------            ---------------     ------------------------------------
+       1.0       04/06/2016                 NARESH               CREATED THIS PACKAGE BODY.
+****************************************************************************************************************************************************/
+PROCEDURE pr_main_controller
+(
+    pi_start_date            IN         VARCHAR2,
+    pi_end_date                IN        VARCHAR2
+);
+
+PROCEDURE pr_ion_assignment
+(
+    pi_start_date            IN         VARCHAR2,
+    pi_end_date                IN        VARCHAR2
+);
+
+PROCEDURE pr_shipment_ion_update
+(
+    pi_start_date            IN         VARCHAR2,
+    pi_end_date                IN        VARCHAR2
+);
+
+PROCEDURE pr_main_controller_ui
+(
+    pi_start_date            IN         VARCHAR2,
+    pi_end_date                IN        VARCHAR2
+);
+
+END PKG_ONB_ION_ASSIGNMENT;

@@ -1,0 +1,1087 @@
+create or replace PACKAGE BODY PKG_ION_ASSIGN
+/***************************************************************************************************************************************************
+        NAME:       PKG_ION_ASSIGN
+        PURPOSE:    To Assign ION based on ION matrix for orders and shipments
+        REVISIONS:
+        VER            DATE                   AUTHOR             DESCRIPTION
+        ---------  ----------            ---------------     ------------------------------------
+        1.0       20/10/2015                 Phani               CREATED THIS PACKAGE BODY.
+     ****************************************************************************************************************************************************/
+IS
+   v_procedure_name          VARCHAR2 (100);
+   c_status_start   CONSTANT VARCHAR2 (50) := 'STARTED';
+   c_status_comp    CONSTANT VARCHAR2 (50) := 'COMPLETED';
+   v_interface_name          VARCHAR2 (100) := 'PKG_ION_ASSIGN';
+   v_last_modified_by        VARCHAR2 (30);
+   v_event_id                NUMBER;
+   v_no_of_rec_proces        NUMBER := 0;
+   v_idx                     NUMBER;
+   v_errno                   NUMBER;
+   v_err_msg                 VARCHAR2 (4000);
+   v_warehouse_code          VARCHAR2 (20);
+
+
+   PROCEDURE pr_ion_update_rule_one
+   /***************************************************************************************************************************************************
+            NAME:       pr_ion_update_rule_one
+            PURPOSE:    1) ION update for rule one
+            REVISIONS:
+            VER            DATE                   AUTHOR             DESCRIPTION
+            ---------  ----------            ---------------     ------------------------------------
+            1.0       20/10/2015                 Phani               CREATED THIS PACKAGE BODY.
+    ****************************************************************************************************************************************************/
+   IS
+      CURSOR cur_ion
+      IS
+           SELECT tim.rule_id,
+                  tim.warehouse_id,
+                  tim.customer_nbr,
+                  tim.sales_org,
+                  tim.dest_country_id,
+                  tim.sales_office,
+                  tim.ion
+             FROM t_ion_matrix tim
+            WHERE     tim.active_status = pkg_common_util.v_y_status
+                  AND tim.rule_id = 1
+         ORDER BY tim.rule_id;
+
+      TYPE typ_tb_ion IS TABLE OF cur_ion%ROWTYPE
+         INDEX BY PLS_INTEGER;
+
+      vtyp_tb_ion   typ_tb_ion;
+   --  rule_num      NUMBER;
+   BEGIN
+      OPEN cur_ion;
+
+      LOOP
+         FETCH cur_ion
+            BULK COLLECT INTO vtyp_tb_ion
+            LIMIT 50;
+
+         EXIT WHEN vtyp_tb_ion.COUNT = 0;
+
+         BEGIN
+            FOR i IN 1 .. vtyp_tb_ion.COUNT
+            LOOP
+               UPDATE t_wms_order two
+                  SET two.rule_id = 1,
+                      two.Internal_order_no =
+                         CONCAT (
+                            (select gl_account from t_wms_shipments tws
+                            inner join t_gl_account_config tgac
+                            on tws.shiptype_id = tgac.shiptype_id
+                            where tws.wms_id = two.wms_id),
+                            (SELECT tim.ion
+                               FROM t_ion_matrix tim
+                              WHERE     tim.warehouse_id = two.warehouse_id
+                                    AND tim.customer_nbr = two.customer_id
+                                    AND tim.sales_org = two.channel_code
+                                    AND active_status =
+                                           pkg_common_util.v_y_status)),
+                      two.modification_date = SYSDATE,
+                      two.last_modified_by = v_procedure_name
+                WHERE     two.status =
+                             pkg_common_util.v_orders_load_completed
+                      AND two.rule_id = 0
+                      AND two.active_status = pkg_common_util.v_y_status;
+
+               COMMIT;
+            END LOOP;
+         EXCEPTION
+            WHEN OTHERS
+            THEN
+               FOR ind IN 1 .. SQL%BULK_EXCEPTIONS.COUNT
+               LOOP
+                  v_idx := SQL%BULK_EXCEPTIONS (IND).ERROR_INDEX;
+                  v_errno := SQL%BULK_EXCEPTIONS (IND).ERROR_CODE;
+                  v_err_msg := SQLERRM (-v_errno);
+
+                  pkg_common_util.pr_error_log (
+                     p_event_id        => v_event_id,
+                     p_entity_pkey     => vtyp_tb_ion (v_idx).rule_id,
+                     p_error_type      => pkg_common_util.v_technical_error,
+                     p_error_process   => pkg_common_util.v_error_process_shsm,
+                     p_log_level       => pkg_common_util.v_error_5,
+                     p_log_message     => v_err_msg,
+                     p_created_by      => v_interface_name);
+               END LOOP;
+         END;
+
+         COMMIT;
+      END LOOP;
+
+      CLOSE cur_ion;
+   END;
+
+   PROCEDURE pr_ion_update_rule_two
+   /***************************************************************************************************************************************************
+            NAME:       pr_ion_update_rule_two
+            PURPOSE:    1) ION update for rule two
+            REVISIONS:
+            VER            DATE                   AUTHOR             DESCRIPTION
+            ---------  ----------            ---------------     ------------------------------------
+            1.0       20/10/2015                 Phani               CREATED THIS PACKAGE BODY.
+    ****************************************************************************************************************************************************/
+   IS
+      CURSOR cur_ion
+      IS
+           SELECT tim.rule_id,
+                  tim.warehouse_id,
+                  tim.customer_nbr,
+                  tim.sales_org,
+                  tim.dest_country_id,
+                  tim.sales_office,
+                  tim.ion
+             FROM t_ion_matrix tim
+            WHERE     tim.active_status = pkg_common_util.v_y_status
+                  AND tim.rule_id = 2
+         ORDER BY tim.rule_id;
+
+      TYPE typ_tb_ion IS TABLE OF cur_ion%ROWTYPE
+         INDEX BY PLS_INTEGER;
+
+      vtyp_tb_ion   typ_tb_ion;
+      rule_num      NUMBER;
+   BEGIN
+      OPEN cur_ion;
+
+      LOOP
+         FETCH cur_ion
+            BULK COLLECT INTO vtyp_tb_ion
+            LIMIT 50;
+
+         EXIT WHEN vtyp_tb_ion.COUNT = 0;
+
+         BEGIN
+            FOR i IN 1 .. vtyp_tb_ion.COUNT
+            LOOP
+               UPDATE t_wms_order two
+                  SET two.rule_id =
+                         (SELECT tim.rule_id
+                            FROM t_ion_matrix tim
+                           WHERE     tim.warehouse_id = two.warehouse_id
+                                 AND tim.sales_org = two.channel_code
+                                 AND TIM.DEST_COUNTRY_ID =
+                                        (SELECT to_country_id
+                                           FROM t_wms_shipments
+                                          WHERE     wms_id = two.wms_id
+                                                AND active_status =
+                                                       pkg_common_util.v_y_status)
+                                 AND TIM.sales_office = two.sales_office
+                                 AND active_status =
+                                        pkg_common_util.v_y_status),
+                      two.Internal_order_no =
+                         CONCAT (
+                            (select gl_account from t_wms_shipments tws
+                            inner join t_gl_account_config tgac
+                            on tws.shiptype_id = tgac.shiptype_id
+                            where tws.wms_id = two.wms_id),
+                            (SELECT tim.ion
+                               FROM t_ion_matrix tim
+                              WHERE     tim.warehouse_id = two.warehouse_id
+                                    AND tim.sales_org = two.channel_code
+                                    AND TIM.DEST_COUNTRY_ID =
+                                           (SELECT to_country_id
+                                              FROM t_wms_shipments
+                                             WHERE     wms_id = two.wms_id
+                                                   AND active_status =
+                                                          pkg_common_util.v_y_status)
+                                    AND TIM.sales_office = two.sales_office
+                                    AND active_status =
+                                           pkg_common_util.v_y_status)),
+                      two.modification_date = SYSDATE,
+                      two.last_modified_by = v_procedure_name
+                WHERE     two.status =
+                             pkg_common_util.v_orders_load_completed
+                      AND two.rule_id = 0
+                      AND two.active_status = pkg_common_util.v_y_status;
+
+               COMMIT;
+            END LOOP;
+         EXCEPTION
+            WHEN OTHERS
+            THEN
+               FOR ind IN 1 .. SQL%BULK_EXCEPTIONS.COUNT
+               LOOP
+                  v_idx := SQL%BULK_EXCEPTIONS (IND).ERROR_INDEX;
+                  v_errno := SQL%BULK_EXCEPTIONS (IND).ERROR_CODE;
+                  v_err_msg := SQLERRM (-v_errno);
+
+                  pkg_common_util.pr_error_log (
+                     p_event_id        => v_event_id,
+                     p_entity_pkey     => vtyp_tb_ion (v_idx).rule_id,
+                     p_error_type      => pkg_common_util.v_technical_error,
+                     p_error_process   => pkg_common_util.v_error_process_shsm,
+                     p_log_level       => pkg_common_util.v_error_5,
+                     p_log_message     => v_err_msg,
+                     p_created_by      => v_interface_name);
+               END LOOP;
+         END;
+
+         COMMIT;
+      END LOOP;
+
+      CLOSE cur_ion;
+   END;
+
+   PROCEDURE pr_ion_update_rule_three
+   /***************************************************************************************************************************************************
+            NAME:       pr_ion_update_rule_three
+            PURPOSE:    1) ION update for rule three
+            REVISIONS:
+            VER            DATE                   AUTHOR             DESCRIPTION
+            ---------  ----------            ---------------     ------------------------------------
+            1.0       20/10/2015                 Phani               CREATED THIS PACKAGE BODY.
+    ****************************************************************************************************************************************************/
+   IS
+      CURSOR cur_ion
+      IS
+           SELECT tim.rule_id,
+                  tim.warehouse_id,
+                  tim.customer_nbr,
+                  tim.sales_org,
+                  tim.dest_country_id,
+                  tim.sales_office,
+                  tim.ion
+             FROM t_ion_matrix tim
+            WHERE     tim.active_status = pkg_common_util.v_y_status
+                  AND tim.rule_id = 3
+         ORDER BY tim.rule_id;
+
+      TYPE typ_tb_ion IS TABLE OF cur_ion%ROWTYPE
+         INDEX BY PLS_INTEGER;
+
+      vtyp_tb_ion   typ_tb_ion;
+      rule_num      NUMBER;
+   BEGIN
+      OPEN cur_ion;
+
+      LOOP
+         FETCH cur_ion
+            BULK COLLECT INTO vtyp_tb_ion
+            LIMIT 50;
+
+         EXIT WHEN vtyp_tb_ion.COUNT = 0;
+
+         BEGIN
+            FOR i IN 1 .. vtyp_tb_ion.COUNT
+            LOOP
+               UPDATE t_wms_order two
+                  SET two.rule_id =
+                         (SELECT tim.rule_id
+                            FROM t_ion_matrix tim
+                           WHERE     tim.warehouse_id = two.warehouse_id
+                                 AND tim.sales_org = two.channel_code
+                                 AND TIM.sales_office = two.sales_office
+                                 AND active_status =
+                                        pkg_common_util.v_y_status),
+                      two.Internal_order_no =
+                         CONCAT (
+                            (select gl_account from t_wms_shipments tws
+                            inner join t_gl_account_config tgac
+                            on tws.shiptype_id = tgac.shiptype_id
+                            where tws.wms_id = two.wms_id),
+                            (SELECT tim.ion
+                               FROM t_ion_matrix tim
+                              WHERE     tim.warehouse_id = two.warehouse_id
+                                    AND tim.sales_org = two.channel_code
+                                    AND TIM.sales_office = two.sales_office
+                                    AND active_status =
+                                           pkg_common_util.v_y_status)),
+                      two.modification_date = SYSDATE,
+                      two.last_modified_by = v_procedure_name
+                WHERE     two.status =
+                             pkg_common_util.v_orders_load_completed
+                      AND two.rule_id = 0
+                      AND two.active_status = pkg_common_util.v_y_status;
+
+               COMMIT;
+            END LOOP;
+         EXCEPTION
+            WHEN OTHERS
+            THEN
+               FOR ind IN 1 .. SQL%BULK_EXCEPTIONS.COUNT
+               LOOP
+                  v_idx := SQL%BULK_EXCEPTIONS (IND).ERROR_INDEX;
+                  v_errno := SQL%BULK_EXCEPTIONS (IND).ERROR_CODE;
+                  v_err_msg := SQLERRM (-v_errno);
+
+                  pkg_common_util.pr_error_log (
+                     p_event_id        => v_event_id,
+                     p_entity_pkey     => vtyp_tb_ion (v_idx).rule_id,
+                     p_error_type      => pkg_common_util.v_technical_error,
+                     p_error_process   => pkg_common_util.v_error_process_shsm,
+                     p_log_level       => pkg_common_util.v_error_5,
+                     p_log_message     => v_err_msg,
+                     p_created_by      => v_interface_name);
+               END LOOP;
+         END;
+
+         COMMIT;
+      END LOOP;
+
+      CLOSE cur_ion;
+   END;
+
+   PROCEDURE pr_ion_update_rule_four
+   /***************************************************************************************************************************************************
+            NAME:       pr_ion_update_rule_four
+            PURPOSE:    1) ION update for rule four
+            REVISIONS:
+            VER            DATE                   AUTHOR             DESCRIPTION
+            ---------  ----------            ---------------     ------------------------------------
+            1.0       20/10/2015                 Phani               CREATED THIS PACKAGE BODY.
+    ****************************************************************************************************************************************************/
+   IS
+      CURSOR cur_ion
+      IS
+           SELECT tim.rule_id,
+                  tim.warehouse_id,
+                  tim.customer_nbr,
+                  tim.sales_org,
+                  tim.dest_country_id,
+                  tim.sales_office,
+                  tim.ion
+             FROM t_ion_matrix tim
+            WHERE     tim.active_status = pkg_common_util.v_y_status
+                  AND tim.rule_id = 4
+         ORDER BY tim.rule_id;
+
+      TYPE typ_tb_ion IS TABLE OF cur_ion%ROWTYPE
+         INDEX BY PLS_INTEGER;
+
+      vtyp_tb_ion   typ_tb_ion;
+      rule_num      NUMBER;
+   BEGIN
+      OPEN cur_ion;
+
+      LOOP
+         FETCH cur_ion
+            BULK COLLECT INTO vtyp_tb_ion
+            LIMIT 50;
+
+         EXIT WHEN vtyp_tb_ion.COUNT = 0;
+
+         BEGIN
+            FOR i IN 1 .. vtyp_tb_ion.COUNT
+            LOOP
+               UPDATE t_wms_order two
+                  SET two.rule_id =
+                         (SELECT tim.rule_id
+                            FROM t_ion_matrix tim
+                           WHERE     tim.warehouse_id = two.warehouse_id
+                                 AND TIM.DEST_COUNTRY_ID =
+                                        (SELECT to_country_id
+                                           FROM t_wms_shipments
+                                          WHERE     wms_id = two.wms_id
+                                                AND active_status =
+                                                       pkg_common_util.v_y_status)
+                                 AND TIM.sales_office = two.sales_office
+                                 AND active_status =
+                                        pkg_common_util.v_y_status),
+                      two.Internal_order_no =
+                         CONCAT (
+                            (select gl_account from t_wms_shipments tws
+                            inner join t_gl_account_config tgac
+                            on tws.shiptype_id = tgac.shiptype_id
+                            where tws.wms_id = two.wms_id),
+                            (SELECT tim.ion
+                               FROM t_ion_matrix tim
+                              WHERE     tim.warehouse_id = two.warehouse_id
+                                    AND TIM.DEST_COUNTRY_ID =
+                                           (SELECT to_country_id
+                                              FROM t_wms_shipments
+                                             WHERE     wms_id = two.wms_id
+                                                   AND active_status =
+                                                          pkg_common_util.v_y_status)
+                                    AND TIM.sales_office = two.sales_office
+                                    AND active_status =
+                                           pkg_common_util.v_y_status)),
+                      two.modification_date = SYSDATE,
+                      two.last_modified_by = v_procedure_name
+                WHERE     two.status =
+                             pkg_common_util.v_orders_load_completed
+                      AND two.rule_id = 0
+                      AND two.active_status = pkg_common_util.v_y_status;
+
+               COMMIT;
+            END LOOP;
+         EXCEPTION
+            WHEN OTHERS
+            THEN
+               FOR ind IN 1 .. SQL%BULK_EXCEPTIONS.COUNT
+               LOOP
+                  v_idx := SQL%BULK_EXCEPTIONS (IND).ERROR_INDEX;
+                  v_errno := SQL%BULK_EXCEPTIONS (IND).ERROR_CODE;
+                  v_err_msg := SQLERRM (-v_errno);
+
+                  pkg_common_util.pr_error_log (
+                     p_event_id        => v_event_id,
+                     p_entity_pkey     => vtyp_tb_ion (v_idx).rule_id,
+                     p_error_type      => pkg_common_util.v_technical_error,
+                     p_error_process   => pkg_common_util.v_error_process_shsm,
+                     p_log_level       => pkg_common_util.v_error_5,
+                     p_log_message     => v_err_msg,
+                     p_created_by      => v_interface_name);
+               END LOOP;
+         END;
+
+         COMMIT;
+      END LOOP;
+
+      CLOSE cur_ion;
+   END;
+
+   PROCEDURE pr_ion_update_rule_five
+   /***************************************************************************************************************************************************
+            NAME:       pr_ion_update_rule_five
+            PURPOSE:    1) ION update for rule five
+            REVISIONS:
+            VER            DATE                   AUTHOR             DESCRIPTION
+            ---------  ----------            ---------------     ------------------------------------
+            1.0       20/10/2015                 Phani               CREATED THIS PACKAGE BODY.
+    ****************************************************************************************************************************************************/
+   IS
+      CURSOR cur_ion
+      IS
+           SELECT tim.rule_id,
+                  tim.warehouse_id,
+                  tim.customer_nbr,
+                  tim.sales_org,
+                  tim.dest_country_id,
+                  tim.sales_office,
+                  tim.ion
+             FROM t_ion_matrix tim
+            WHERE     tim.active_status = pkg_common_util.v_y_status
+                  AND tim.rule_id = 5
+         ORDER BY tim.rule_id;
+
+      TYPE typ_tb_ion IS TABLE OF cur_ion%ROWTYPE
+         INDEX BY PLS_INTEGER;
+
+      vtyp_tb_ion   typ_tb_ion;
+      rule_num      NUMBER;
+   BEGIN
+      OPEN cur_ion;
+
+      LOOP
+         FETCH cur_ion
+            BULK COLLECT INTO vtyp_tb_ion
+            LIMIT 50;
+
+         EXIT WHEN vtyp_tb_ion.COUNT = 0;
+
+         BEGIN
+            FOR i IN 1 .. vtyp_tb_ion.COUNT
+            LOOP
+               UPDATE t_wms_order two
+                  SET two.rule_id =
+                         (SELECT tim.rule_id
+                            FROM t_ion_matrix tim
+                           WHERE     tim.warehouse_id = two.warehouse_id
+                                 AND TIM.sales_office = two.sales_office
+                                 AND active_status =
+                                        pkg_common_util.v_y_status),
+                      two.internal_order_no =
+                         CONCAT (
+                            (select gl_account from t_wms_shipments tws
+                            inner join t_gl_account_config tgac
+                            on tws.shiptype_id = tgac.shiptype_id
+                            where tws.wms_id = two.wms_id),
+                            (SELECT tim.ion
+                               FROM t_ion_matrix tim
+                              WHERE     tim.warehouse_id = two.warehouse_id
+                                    AND TIM.sales_office = two.sales_office
+                                    AND active_status =
+                                           pkg_common_util.v_y_status)),
+                      two.modification_date = SYSDATE,
+                      two.last_modified_by = v_procedure_name
+                WHERE     two.status =
+                             pkg_common_util.v_orders_load_completed
+                      AND two.rule_id = 0
+                      AND two.active_status = pkg_common_util.v_y_status;
+
+               COMMIT;
+            END LOOP;
+         EXCEPTION
+            WHEN OTHERS
+            THEN
+               FOR ind IN 1 .. SQL%BULK_EXCEPTIONS.COUNT
+               LOOP
+                  v_idx := SQL%BULK_EXCEPTIONS (IND).ERROR_INDEX;
+                  v_errno := SQL%BULK_EXCEPTIONS (IND).ERROR_CODE;
+                  v_err_msg := SQLERRM (-v_errno);
+
+                  pkg_common_util.pr_error_log (
+                     p_event_id        => v_event_id,
+                     p_entity_pkey     => vtyp_tb_ion (v_idx).rule_id,
+                     p_error_type      => pkg_common_util.v_technical_error,
+                     p_error_process   => pkg_common_util.v_error_process_shsm,
+                     p_log_level       => pkg_common_util.v_error_5,
+                     p_log_message     => v_err_msg,
+                     p_created_by      => v_interface_name);
+               END LOOP;
+         END;
+
+         COMMIT;
+      END LOOP;
+
+      CLOSE cur_ion;
+   END;
+
+   PROCEDURE pr_ion_update_rule_six
+   /***************************************************************************************************************************************************
+            NAME:       pr_ion_update_rule_six
+            PURPOSE:    1) ION update for rule six
+            REVISIONS:
+            VER            DATE                   AUTHOR             DESCRIPTION
+            ---------  ----------            ---------------     ------------------------------------
+            1.0       20/10/2015                 Phani               CREATED THIS PACKAGE BODY.
+    ****************************************************************************************************************************************************/
+   IS
+      CURSOR cur_ion
+      IS
+           SELECT tim.rule_id,
+                  tim.warehouse_id,
+                  tim.customer_nbr,
+                  tim.sales_org,
+                  tim.dest_country_id,
+                  tim.sales_office,
+                  tim.ion
+             FROM t_ion_matrix tim
+            WHERE     tim.active_status = pkg_common_util.v_y_status
+                  AND tim.rule_id = 6
+         ORDER BY tim.rule_id;
+
+      TYPE typ_tb_ion IS TABLE OF cur_ion%ROWTYPE
+         INDEX BY PLS_INTEGER;
+
+      vtyp_tb_ion   typ_tb_ion;
+      rule_num      NUMBER;
+   BEGIN
+      OPEN cur_ion;
+
+      LOOP
+         FETCH cur_ion
+            BULK COLLECT INTO vtyp_tb_ion
+            LIMIT 50;
+
+         EXIT WHEN vtyp_tb_ion.COUNT = 0;
+
+         BEGIN
+            FOR i IN 1 .. vtyp_tb_ion.COUNT
+            LOOP
+               UPDATE t_wms_order two
+                  SET two.rule_id =
+                         (SELECT tim.rule_id
+                            FROM t_ion_matrix tim
+                           WHERE     tim.warehouse_id = two.warehouse_id
+                                 AND tim.sales_org = two.channel_code
+                                 AND TIM.DEST_COUNTRY_ID =
+                                        (SELECT to_country_id
+                                           FROM t_wms_shipments
+                                          WHERE     wms_id = two.wms_id
+                                                AND active_status =
+                                                       pkg_common_util.v_y_status)
+                                 AND active_status =
+                                        pkg_common_util.v_y_status),
+                      two.Internal_order_no =
+                         CONCAT (
+                            (select gl_account from t_wms_shipments tws
+                            inner join t_gl_account_config tgac
+                            on tws.shiptype_id = tgac.shiptype_id
+                            where tws.wms_id = two.wms_id),
+                            (SELECT tim.ion
+                               FROM t_ion_matrix tim
+                              WHERE     tim.warehouse_id = two.warehouse_id
+                                    AND tim.sales_org = two.channel_code
+                                    AND TIM.DEST_COUNTRY_ID =
+                                           (SELECT to_country_id
+                                              FROM t_wms_shipments
+                                             WHERE     wms_id = two.wms_id
+                                                   AND active_status =
+                                                          pkg_common_util.v_y_status)
+                                    AND active_status =
+                                           pkg_common_util.v_y_status)),
+                      two.modification_date = SYSDATE,
+                      two.last_modified_by = v_procedure_name
+                WHERE     two.status =
+                             pkg_common_util.v_orders_load_completed
+                      AND two.rule_id = 0
+                      AND two.active_status = pkg_common_util.v_y_status;
+
+               COMMIT;
+            END LOOP;
+         EXCEPTION
+            WHEN OTHERS
+            THEN
+               FOR ind IN 1 .. SQL%BULK_EXCEPTIONS.COUNT
+               LOOP
+                  v_idx := SQL%BULK_EXCEPTIONS (IND).ERROR_INDEX;
+                  v_errno := SQL%BULK_EXCEPTIONS (IND).ERROR_CODE;
+                  v_err_msg := SQLERRM (-v_errno);
+
+                  pkg_common_util.pr_error_log (
+                     p_event_id        => v_event_id,
+                     p_entity_pkey     => vtyp_tb_ion (v_idx).rule_id,
+                     p_error_type      => pkg_common_util.v_technical_error,
+                     p_error_process   => pkg_common_util.v_error_process_shsm,
+                     p_log_level       => pkg_common_util.v_error_5,
+                     p_log_message     => v_err_msg,
+                     p_created_by      => v_interface_name);
+               END LOOP;
+         END;
+
+         COMMIT;
+      END LOOP;
+
+      CLOSE cur_ion;
+   END;
+
+
+   PROCEDURE pr_ion_update_rule_seven
+   /***************************************************************************************************************************************************
+            NAME:       pr_ion_update_rule_seven
+            PURPOSE:    1) ION update for rule seven
+            REVISIONS:
+            VER            DATE                   AUTHOR             DESCRIPTION
+            ---------  ----------            ---------------     ------------------------------------
+            1.0       20/10/2015                 Phani               CREATED THIS PACKAGE BODY.
+    ****************************************************************************************************************************************************/
+   IS
+      CURSOR cur_ion
+      IS
+           SELECT tim.rule_id,
+                  tim.warehouse_id,
+                  tim.customer_nbr,
+                  tim.sales_org,
+                  tim.dest_country_id,
+                  tim.sales_office,
+                  tim.ion
+             FROM t_ion_matrix tim
+            WHERE     tim.active_status = pkg_common_util.v_y_status
+                  AND tim.rule_id = 7
+         ORDER BY tim.rule_id;
+
+      TYPE typ_tb_ion IS TABLE OF cur_ion%ROWTYPE
+         INDEX BY PLS_INTEGER;
+
+      vtyp_tb_ion   typ_tb_ion;
+      rule_num      NUMBER;
+   BEGIN
+      OPEN cur_ion;
+
+      LOOP
+         FETCH cur_ion
+            BULK COLLECT INTO vtyp_tb_ion
+            LIMIT 50;
+
+         EXIT WHEN vtyp_tb_ion.COUNT = 0;
+
+         BEGIN
+            FOR i IN 1 .. vtyp_tb_ion.COUNT
+            LOOP
+               UPDATE t_wms_order two
+                  SET two.rule_id =
+                         (SELECT tim.rule_id
+                            FROM t_ion_matrix tim
+                           WHERE     tim.warehouse_id = two.warehouse_id
+                                 AND tim.sales_org = two.channel_code
+                                 AND active_status =
+                                        pkg_common_util.v_y_status),
+                      two.Internal_order_no =
+                         CONCAT (
+                            (select gl_account from t_wms_shipments tws
+                            inner join t_gl_account_config tgac
+                            on tws.shiptype_id = tgac.shiptype_id
+                            where tws.wms_id = two.wms_id),
+                            (SELECT tim.ion
+                               FROM t_ion_matrix tim
+                              WHERE     tim.warehouse_id = two.warehouse_id
+                                    AND tim.sales_org = two.channel_code
+                                    AND active_status =
+                                           pkg_common_util.v_y_status)),
+                      two.modification_date = SYSDATE,
+                      two.last_modified_by = v_procedure_name
+                WHERE     two.status =
+                             pkg_common_util.v_orders_load_completed
+                      AND two.rule_id = 0
+                      AND two.active_status = pkg_common_util.v_y_status;
+
+               COMMIT;
+            END LOOP;
+         EXCEPTION
+            WHEN OTHERS
+            THEN
+               FOR ind IN 1 .. SQL%BULK_EXCEPTIONS.COUNT
+               LOOP
+                  v_idx := SQL%BULK_EXCEPTIONS (IND).ERROR_INDEX;
+                  v_errno := SQL%BULK_EXCEPTIONS (IND).ERROR_CODE;
+                  v_err_msg := SQLERRM (-v_errno);
+
+                  pkg_common_util.pr_error_log (
+                     p_event_id        => v_event_id,
+                     p_entity_pkey     => vtyp_tb_ion (v_idx).rule_id,
+                     p_error_type      => pkg_common_util.v_technical_error,
+                     p_error_process   => pkg_common_util.v_error_process_shsm,
+                     p_log_level       => pkg_common_util.v_error_5,
+                     p_log_message     => v_err_msg,
+                     p_created_by      => v_interface_name);
+               END LOOP;
+         END;
+
+         COMMIT;
+      END LOOP;
+
+      CLOSE cur_ion;
+   END;
+
+   PROCEDURE pr_ion_update_rule_eight
+   /***************************************************************************************************************************************************
+            NAME:       pr_ion_update_rule_eight
+            PURPOSE:    1) ION update for rule eight
+            REVISIONS:
+            VER            DATE                   AUTHOR             DESCRIPTION
+            ---------  ----------            ---------------     ------------------------------------
+            1.0       20/10/2015                 Phani               CREATED THIS PACKAGE BODY.
+    ****************************************************************************************************************************************************/
+   IS
+      CURSOR cur_ion
+      IS
+           SELECT tim.rule_id,
+                  tim.warehouse_id,
+                  tim.customer_nbr,
+                  tim.sales_org,
+                  tim.dest_country_id,
+                  tim.sales_office,
+                  tim.ion
+             FROM t_ion_matrix tim
+            WHERE     tim.active_status = pkg_common_util.v_y_status
+                  AND tim.rule_id = 8
+         ORDER BY tim.rule_id;
+
+      TYPE typ_tb_ion IS TABLE OF cur_ion%ROWTYPE
+         INDEX BY PLS_INTEGER;
+
+      vtyp_tb_ion   typ_tb_ion;
+      rule_num      NUMBER;
+   BEGIN
+      OPEN cur_ion;
+
+      LOOP
+         FETCH cur_ion
+            BULK COLLECT INTO vtyp_tb_ion
+            LIMIT 50;
+
+         EXIT WHEN vtyp_tb_ion.COUNT = 0;
+
+         BEGIN
+            FOR i IN 1 .. vtyp_tb_ion.COUNT
+            LOOP
+               UPDATE t_wms_order two
+                  SET two.rule_id =
+                         (SELECT tim.rule_id
+                            FROM t_ion_matrix tim
+                           WHERE     tim.warehouse_id = two.warehouse_id
+                                 AND TIM.DEST_COUNTRY_ID =
+                                        (SELECT to_country_id
+                                           FROM t_wms_shipments
+                                          WHERE     wms_id = two.wms_id
+                                                AND active_status =
+                                                       pkg_common_util.v_y_status)
+                                 AND active_status =
+                                        pkg_common_util.v_y_status),
+                      two.Internal_order_no =
+                         CONCAT (
+                            (select gl_account from t_wms_shipments tws
+                            inner join t_gl_account_config tgac
+                            on tws.shiptype_id = tgac.shiptype_id
+                            where tws.wms_id = two.wms_id),
+                            (SELECT tim.ion
+                               FROM t_ion_matrix tim
+                              WHERE     tim.warehouse_id = two.warehouse_id
+                                    AND TIM.DEST_COUNTRY_ID =
+                                           (SELECT to_country_id
+                                              FROM t_wms_shipments
+                                             WHERE     wms_id = two.wms_id
+                                                   AND active_status =
+                                                          pkg_common_util.v_y_status)
+                                    AND active_status =
+                                           pkg_common_util.v_y_status)),
+                      two.modification_date = SYSDATE,
+                      two.last_modified_by = v_procedure_name
+                WHERE     two.status =
+                             pkg_common_util.v_orders_load_completed
+                      AND two.rule_id = 0
+                      AND two.active_status = pkg_common_util.v_y_status;
+
+               COMMIT;
+            END LOOP;
+         EXCEPTION
+            WHEN OTHERS
+            THEN
+               FOR ind IN 1 .. SQL%BULK_EXCEPTIONS.COUNT
+               LOOP
+                  v_idx := SQL%BULK_EXCEPTIONS (IND).ERROR_INDEX;
+                  v_errno := SQL%BULK_EXCEPTIONS (IND).ERROR_CODE;
+                  v_err_msg := SQLERRM (-v_errno);
+
+                  pkg_common_util.pr_error_log (
+                     p_event_id        => v_event_id,
+                     p_entity_pkey     => vtyp_tb_ion (v_idx).rule_id,
+                     p_error_type      => pkg_common_util.v_technical_error,
+                     p_error_process   => pkg_common_util.v_error_process_shsm,
+                     p_log_level       => pkg_common_util.v_error_5,
+                     p_log_message     => v_err_msg,
+                     p_created_by      => v_interface_name);
+               END LOOP;
+         END;
+
+         COMMIT;
+      END LOOP;
+
+      CLOSE cur_ion;
+   END;
+
+   PROCEDURE pr_ion_update_rule_nine
+   /***************************************************************************************************************************************************
+            NAME:       pr_ion_update_rule_nine
+            PURPOSE:    1) ION update for rule nine
+            REVISIONS:
+            VER            DATE                   AUTHOR             DESCRIPTION
+            ---------  ----------            ---------------     ------------------------------------
+            1.0       20/10/2015                 Phani               CREATED THIS PACKAGE BODY.
+    ****************************************************************************************************************************************************/
+   IS
+      CURSOR cur_ion
+      IS
+           SELECT tim.rule_id,
+                  tim.warehouse_id,
+                  tim.customer_nbr,
+                  tim.sales_org,
+                  tim.dest_country_id,
+                  tim.sales_office,
+                  tim.ion
+             FROM t_ion_matrix tim
+            WHERE     tim.active_status = pkg_common_util.v_y_status
+                  AND tim.rule_id = 9
+         ORDER BY tim.rule_id;
+
+      TYPE typ_tb_ion IS TABLE OF cur_ion%ROWTYPE
+         INDEX BY PLS_INTEGER;
+
+      vtyp_tb_ion   typ_tb_ion;
+      rule_num      NUMBER;
+   BEGIN
+      OPEN cur_ion;
+
+      LOOP
+         FETCH cur_ion
+            BULK COLLECT INTO vtyp_tb_ion
+            LIMIT 50;
+
+         EXIT WHEN vtyp_tb_ion.COUNT = 0;
+
+         BEGIN
+            FOR i IN 1 .. vtyp_tb_ion.COUNT
+            LOOP
+               UPDATE t_wms_order two
+                  SET two.rule_id =
+                         (SELECT tim.rule_id
+                            FROM t_ion_matrix tim
+                           WHERE     tim.warehouse_id = two.warehouse_id
+                                 AND active_status =
+                                        pkg_common_util.v_y_status),
+                      two.Internal_order_no =
+                         CONCAT (
+                            (select gl_account from t_wms_shipments tws
+                            inner join t_gl_account_config tgac
+                            on tws.shiptype_id = tgac.shiptype_id
+                            where tws.wms_id = two.wms_id),
+                            (SELECT tim.ion
+                               FROM t_ion_matrix tim
+                              WHERE     tim.warehouse_id = two.warehouse_id
+                                    AND active_status =
+                                           pkg_common_util.v_y_status)),
+                      two.modification_date = SYSDATE,
+                      two.last_modified_by = v_procedure_name
+                WHERE     two.status =
+                             pkg_common_util.v_orders_load_completed
+                      AND two.rule_id = 0
+                      AND two.active_status = pkg_common_util.v_y_status;
+
+               COMMIT;
+            END LOOP;
+         EXCEPTION
+            WHEN OTHERS
+            THEN
+               FOR ind IN 1 .. SQL%BULK_EXCEPTIONS.COUNT
+               LOOP
+                  v_idx := SQL%BULK_EXCEPTIONS (IND).ERROR_INDEX;
+                  v_errno := SQL%BULK_EXCEPTIONS (IND).ERROR_CODE;
+                  v_err_msg := SQLERRM (-v_errno);
+
+                  pkg_common_util.pr_error_log (
+                     p_event_id        => v_event_id,
+                     p_entity_pkey     => vtyp_tb_ion (v_idx).rule_id,
+                     p_error_type      => pkg_common_util.v_technical_error,
+                     p_error_process   => pkg_common_util.v_error_process_shsm,
+                     p_log_level       => pkg_common_util.v_error_5,
+                     p_log_message     => v_err_msg,
+                     p_created_by      => v_interface_name);
+               END LOOP;
+         END;
+
+         COMMIT;
+      END LOOP;
+
+      CLOSE cur_ion;
+   END;
+
+   PROCEDURE pr_ion_update_shipment
+   /***************************************************************************************************************************************************
+            NAME:       pr_ion_update_shipment
+            PURPOSE:    1) ION update for shipments
+            REVISIONS:
+            VER            DATE                   AUTHOR             DESCRIPTION
+            ---------  ----------            ---------------     ------------------------------------
+            1.0       20/10/2015                 Phani               CREATED THIS PACKAGE BODY.
+    ****************************************************************************************************************************************************/
+   IS
+   BEGIN
+      v_procedure_name := 'PR_ION_UPDATE_SHIPMENT';
+      v_event_id := sq_EVENT_ID.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id           => v_event_id,
+         p_process_id         => '',
+         p_proc_name          => v_procedure_name,
+         p_no_of_rec_proce    => v_no_of_rec_proces,
+         p_status             => c_status_start,
+         p_process_name       => v_interface_name,
+         p_warehouse_code     => v_warehouse_code,
+         p_last_modified_by   => v_last_modified_by);
+
+      /* Formatted on 10/21/2015 3:35:46 PM (QP5 v5.227.12220.39724) */
+UPDATE t_wms_shipments tws
+   SET tws.internal_order_no =
+          (SELECT two.internal_order_no
+             FROM t_wms_order two
+            WHERE     two.wms_id = tws.wms_id
+                  AND two.status = pkg_common_util.v_orders_load_completed
+                  AND two.rule_id != 0
+                  AND ROWNUM = 1)
+ WHERE     active_status = pkg_common_util.v_y_status
+       AND tws.wms_id IN
+              (SELECT two.wms_id
+                 FROM t_wms_order two
+                WHERE     two.wms_id = tws.wms_id
+                      AND two.status =
+                             pkg_common_util.v_orders_load_completed
+                      AND two.rule_id != 0
+                      AND two.active_status = pkg_common_util.v_y_status)
+       AND tws.status IN
+              (pkg_common_util.v_pltshpmt_load_completed,
+               pkg_common_util.v_parshpmt_load_completed);
+
+      v_no_of_rec_proces := SQL%ROWCOUNT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id           => v_event_id,
+         p_process_id         => '',
+         p_proc_name          => v_procedure_name,
+         p_no_of_rec_proce    => v_no_of_rec_proces,
+         p_status             => c_status_comp,
+         p_process_name       => v_interface_name,
+         p_warehouse_code     => v_warehouse_code,
+         p_last_modified_by   => v_last_modified_by);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         ROLLBACK;
+         pkg_common_util.pr_event_log (
+            p_event_id           => v_event_id,
+            p_process_id         => '',
+            p_proc_name          => v_procedure_name,
+            p_no_of_rec_proce    => v_no_of_rec_proces,
+            p_status             => pkg_common_util.v_status_error,
+            p_process_name       => v_interface_name,
+            p_warehouse_code     => v_warehouse_code,
+            p_last_modified_by   => v_last_modified_by);
+
+         v_err_msg := SQLERRM;
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_misc1           => 'Update failed at shipment level ',
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_error_process_shsm,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END;
+
+   PROCEDURE pr_main
+   /***************************************************************************************************************************************************
+           NAME:       pr_main
+           PURPOSE:    1) Call all required procedures
+
+           REVISIONS:
+           VER            DATE                   AUTHOR             DESCRIPTION
+           ---------  ----------            ---------------     ------------------------------------
+           1.0       20/10/2015                 Phani               CREATED THIS PACKAGE BODY.
+   ****************************************************************************************************************************************************/
+   IS
+      v_main_event_id        NUMBER;
+      v_cnt                  NUMBER;
+
+      v_m_no_of_rec_proces   NUMBER;
+   BEGIN
+
+      v_main_event_id := sq_event_id.NEXTVAL;
+      v_m_no_of_rec_proces := 0;
+      pkg_common_util.pr_event_log (
+         p_event_id           => v_main_event_id,
+         p_process_id         => '',
+         p_proc_name          => pkg_common_util.v_main_procedure_name,
+         p_no_of_rec_proce    => v_no_of_rec_proces,
+         p_status             => c_status_start,
+         p_process_name       => v_interface_name,
+         p_warehouse_code     => v_warehouse_code,
+         p_last_modified_by   => v_last_modified_by);
+
+      pr_ion_update_rule_one;
+      pr_ion_update_rule_two;
+      pr_ion_update_rule_three;
+      pr_ion_update_rule_four;
+      pr_ion_update_rule_five;
+      pr_ion_update_rule_six;
+      pr_ion_update_rule_seven;
+      pr_ion_update_rule_eight;
+      pr_ion_update_rule_nine;
+      pr_ion_update_shipment;
+
+      pkg_common_util.pr_event_log (
+         p_event_id           => v_main_event_id,
+         p_process_id         => '',
+         p_proc_name          => pkg_common_util.v_main_procedure_name,
+         p_no_of_rec_proce    => v_m_no_of_rec_proces,
+         p_status             => c_status_comp,
+         p_process_name       => v_interface_name,
+         p_warehouse_code     => v_warehouse_code,
+         p_last_modified_by   => v_last_modified_by);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg :=
+            SQLERRM || SUBSTR (DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, 1, 300);
+
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_main_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_error_process_shsm,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END;
+END;

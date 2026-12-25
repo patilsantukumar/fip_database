@@ -1,0 +1,114 @@
+create or replace TRIGGER TRG_T_CARRIER_ACCOUNT AFTER
+    INSERT OR DELETE OR UPDATE OF ACCOUNT_NO ON T_VENDOR_ACCOUNT
+    FOR EACH ROW
+DECLARE
+    l_action   VARCHAR2(1);
+    l_notes    VARCHAR2(250);
+BEGIN
+    IF deleting THEN
+        l_action := 'D';
+        l_notes := 'Record is Deleted ';
+    ELSIF inserting THEN
+        l_action := 'I';
+        l_notes := 'Record is Inserted ';
+    ELSIF updating THEN
+        l_action := 'M';
+        l_notes := 'Record is Updated';
+    END IF;
+
+    IF ( ( l_action = 'D' ) OR ( l_action = 'I' ) ) THEN
+        BEGIN
+            INSERT INTO t_audit_mst_data (
+                history_id,
+                logic_id,
+                tolerance_id,
+                volfac_id,
+                rates_addsur_id,
+                rates_exp_id,
+                rates_id,
+                customer_id,
+                inv_id,
+                column_name,
+                old_val,
+                new_val,
+                tbl_name,
+                cre_date,
+                action,
+                notes,
+                cre_by,
+                vendor_account_id
+            ) VALUES (
+                t_audit_mst_data_seq.NEXTVAL,
+                '',
+                '',
+                '',
+                '',
+                '',
+                '',
+                '',
+                '',
+                'ACCOUNT_NO',
+                :old.account_no,
+                :new.account_no,
+                't_vendor_account',
+                SYSDATE,
+                'U',
+                l_notes,
+                DECODE(l_action, 'D', :old.last_modified_by, :new.last_modified_by),
+                DECODE(l_action, 'D', :old.vendor_account_id, :new.vendor_account_id)
+            );
+
+            return;
+        END;
+
+    END IF;
+
+    IF l_action = 'M' THEN
+        IF nvl(:old.account_no, -1000) != nvl(:new.account_no, -1000) THEN
+            INSERT INTO t_audit_mst_data (
+                history_id,
+                logic_id,
+                tolerance_id,
+                volfac_id,
+                rates_addsur_id,
+                rates_exp_id,
+                rates_id,
+                customer_id,
+                inv_id,
+                column_name,
+                old_val,
+                new_val,
+                tbl_name,
+                cre_date,
+                action,
+                notes,
+                cre_by,
+                vendor_account_id
+            ) VALUES (
+                t_audit_mst_data_seq.NEXTVAL,
+                '',
+                '',
+                '',
+                '',
+                '',
+                '',
+                '',
+                '',
+                'ACCOUNT_NO',
+                :old.account_no,
+                :new.account_no,
+                't_vendor_account',
+                SYSDATE,
+                'U',
+                l_notes,
+                DECODE(l_action, 'D', :old.last_modified_by, :new.last_modified_by),
+                DECODE(l_action, 'D', :old.vendor_account_id, :new.vendor_account_id)
+            );
+
+        END IF;
+    END IF;
+
+EXCEPTION
+    WHEN OTHERS THEN
+        raise_application_error(-20020, substr(sqlerrm, 1, 80));
+END;

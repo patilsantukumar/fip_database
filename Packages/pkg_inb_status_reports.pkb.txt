@@ -1,0 +1,539 @@
+create or replace PACKAGE  BODY pkg_inb_status_reports
+IS
+PROCEDURE sp_inb_status_rpt_controller
+(
+	pi_start_date				DATE,
+	pi_end_date					DATE DEFAULT NULL,
+	pi_user						VARCHAR2
+)
+IS
+	lv_batch_proc_name			VARCHAR2(30);
+	lv_batch_event_id			NUMBER;
+	lv_status_flag				VARCHAR2(2);
+	lv_enable_flag				VARCHAR2(2);
+	lv_count					NUMBER;
+BEGIN
+	lv_batch_proc_name := 'SP_INB_STATUS_RPT_CONTROLLER';
+	lv_batch_event_id  := sq_event_id.NEXTVAL;
+	gv_process_id      := sq_job_id.NEXTVAL;
+	gv_count:=NULL;
+	-- Get the status
+	lv_status_flag := pkg_common_util.fn_check_job (gv_job_id);
+
+	-- Get the enable flag
+	lv_enable_flag := pkg_common_util.fn_enable_flag (gv_job_id);
+
+	IF lv_enable_flag = pkg_common_util.v_y_status THEN
+		IF lv_status_flag = pkg_common_util.v_n_status THEN
+			--This will mark the job status to Y before start
+			pkg_common_util.pr_update_start_t_job(gv_job_id,pkg_common_util.v_y_status);
+
+			gv_count:=	lv_count;
+			pkg_common_util.pr_event_log
+			(
+				p_event_id          => lv_batch_event_id,
+				p_process_id        => gv_process_id,
+				p_proc_name         => lv_batch_proc_name,
+				p_no_of_rec_proce   => lv_count,
+				p_status            => pkg_common_util.v_status_start,
+				p_error_message		=> NULL,
+				p_process_name      => gv_interface_name
+			);
+
+			-- calling to status report procedure
+			sp_status_report_main(pi_start_date,pi_end_date,pi_user);
+
+			--This will mark the job status to N, once the loading is completed
+			pkg_common_util.pr_update_t_job(gv_job_id,pkg_common_util.v_n_status);
+		ELSE
+		--This will log in the event log that the job is already running
+			pkg_common_util.pr_event_log
+			(
+				p_event_id          => lv_batch_event_id,
+				p_process_id        => gv_process_id,
+				p_proc_name         => lv_batch_proc_name,
+				p_no_of_rec_proce   => 0,
+				p_status            => pkg_common_util.v_status_running,
+				p_process_name      => gv_interface_name
+			);
+		END IF;
+	ELSE
+		-- if job enable flag is N this will log in the t_fia_event_log table that the job is disabled
+		pkg_common_util.pr_event_log
+		(
+			p_event_id          => lv_batch_event_id,
+			p_process_id        => gv_process_id,
+			p_proc_name         => lv_batch_proc_name,
+			p_no_of_rec_proce   => 0,
+			p_status            => pkg_common_util.v_status_job_disabled,
+			p_process_name      => gv_interface_name
+		);
+	END IF;
+
+	-- log event into t_fia_event_log table with Completed status
+	pkg_common_util.pr_event_log
+	(
+		p_event_id          => lv_batch_event_id,
+		p_process_id        => gv_process_id,
+		p_proc_name         => lv_batch_proc_name,
+		p_no_of_rec_proce   => lv_count,
+		p_status            => pkg_common_util.v_status_end,
+		p_error_message		=> NULL,
+		p_process_name      => gv_interface_name
+	);
+
+
+
+EXCEPTION
+	WHEN OTHERS THEN
+	-- log record into t_fia_error_log table for the failure records
+	pkg_common_util.pr_error_log
+	(
+		p_event_id        => lv_batch_event_id,
+		p_error_type      => pkg_common_util.v_technical_error,
+		p_error_process   => pkg_common_util.v_inb_err_process_inld,
+		p_log_level       => pkg_common_util.v_error_5,
+		p_log_message     => DBMS_UTILITY.FORMAT_ERROR_BACKTRACE||'-'||SUBSTR(SQLERRM,1,200),--v_err_msg,
+		p_created_by      => gv_interface_name
+	);
+	-- update current status back to N, when there is an exception during the loading
+	pkg_common_util.pr_update_t_job(gv_job_id,pkg_common_util.v_n_status);
+END sp_inb_status_rpt_controller;
+
+
+PROCEDURE sp_status_report_main
+(
+	pi_start_date				DATE,
+	pi_end_date					DATE,
+	pi_user						VARCHAR2
+)
+IS
+	lv_start_date				DATE:=pi_start_date;
+	lv_end_date					DATE:=pi_end_date;
+	lv_user						VARCHAR2(100):=pi_user;
+	processingDate				DATE;
+
+	--Daily
+	CURSOR cur_status_daily(pi_start_date DATE, pi_end_date DATE)
+	IS
+	/*
+	SELECT NVL(stg_creation_date,inv_creation_date) creation_date,
+		   NVL(total_no_invoice,0) stg_total_no_invoice,
+		   NVL(total_success_records,0) stg_total_success_records,
+		   NVL(total_failed_records,0) stg_total_failed_records,
+		   NVL(total_inv_recieved,0) main_total_inv_recieved,
+		   NVL(awaiting_pdf,0)       main_awaiting_pdf,
+		   NVL(duplicate_rec,0)+NVL(rejected,0)      main_rejected_duplicate_rec,
+		   NVL(assigned_no_rates,0)  main_assigned_no_rates,
+		   NVL(assigned_other,0)     main_assigned_other,
+		   NVL(disputed,0)           main_disputed,
+		   NVL(cn_requested,0)       main_cn_requested,
+		   NVL(disputed_int,0)       main_disputed_int,
+		   NVL(disputed_car,0)       main_disputed_car,
+		   NVL(cn_requested_auto,0)  main_cn_requested_auto,
+		   NVL(Auto_approved,0)      main_Auto_approved,
+		   NVL(approved,0)           main_approved,
+		   NVL(Auto_approved,0)+NVL(approved,0)   total_approved,
+		   NVL(Send_SAP,0)           main_Send_SAP
+	FROM
+	(
+	SELECT TRUNC(s.creation_date) stg_creation_date,COUNT(1) total_no_invoice,
+		   COUNT(CASE WHEN s.status=210 THEN 1 END) total_success_records,
+		   COUNT(CASE WHEN s.status=210 AND s.inv_version<>1 THEN 1 END) total_succ_duplicate_records,
+		   COUNT(CASE WHEN s.status NOT IN (210,140) THEN 1 END) total_failed_records,
+		   COUNT(CASE WHEN s.status=140 THEN 1 END) total_ready_to_process
+	FROM   t_inb_inv_stg s
+	WHERE  trunc(s.creation_date)>=pi_start_date AND trunc(s.creation_date)<=pi_end_date
+	GROUP BY TRUNC(s.creation_date)
+	) FULL OUTER JOIN
+	(
+	  SELECT TRUNC(audits.created_date) inv_creation_date,
+			 COUNT(DISTINCT CASE WHEN new_val='Received, Awaiting PDF' and old_val is null THEN inv.inv_id END) total_inv_recieved,
+			 COUNT(DISTINCT CASE WHEN new_val='Duplicate' THEN inv.inv_id END) duplicate_rec,
+			 COUNT(DISTINCT CASE WHEN new_val IN ('Received, Awaiting PDF','PDF not received') AND inv_version=1 THEN inv.inv_id END) awaiting_pdf,
+			 COUNT(DISTINCT CASE WHEN new_val='Rejected' THEN inv.inv_id END) rejected,
+			 COUNT(DISTINCT CASE WHEN new_val LIKE '%No rate found for One or More line items%' AND (SELECT 1 FROM t_inb_audit_mst_data mm where mm.inv_id=inv.inv_id and trunc(mm.created_date)=trunc(audits.created_date) and mm.column_name='INVOICE_STATUS' and new_val='Assigned'
+			 AND ROWNUM=1)=1 THEN inv.inv_id END) assigned_no_rates,
+			 COUNT(
+			 DISTINCT CASE WHEN new_val NOT LIKE'%No rate found for One or More line items%' AND (SELECT 1 FROM t_inb_audit_mst_data mm where mm.inv_id=inv.inv_id and trunc(mm.created_date)=trunc(audits.created_date) and mm.column_name='INVOICE_STATUS' and new_val='Assigned'
+			 AND ROWNUM=1)=1 THEN inv.inv_id END
+			 ) assigned_other,
+			 COUNT(DISTINCT CASE WHEN new_val in ('Disputed') THEN inv.inv_id END) disputed,
+			 COUNT(DISTINCT CASE WHEN new_val in ('Disputed Internal') THEN inv.inv_id END) disputed_int,
+			 COUNT(DISTINCT CASE WHEN new_val in ('Disputed Carrier') THEN inv.inv_id END) disputed_car,
+			 COUNT(DISTINCT CASE WHEN new_val IN ('CN Requested') THEN inv.inv_id END) cn_requested,
+			 COUNT(DISTINCT CASE WHEN new_val IN ('CN Auto Requested') THEN inv.inv_id END) cn_requested_auto,
+			 COUNT(DISTINCT CASE WHEN new_val in ('Auto-approved','Auto Approved-CN') THEN inv.inv_id END) Auto_approved,
+			 COUNT(DISTINCT CASE WHEN new_val in ('Approved-CN','Approved') THEN inv.inv_id END) approved,
+			 COUNT(DISTINCT CASE WHEN new_val ='Sent to SAP' THEN inv.inv_id END) Send_SAP
+	  FROM   t_inb_invoice inv,
+			 t_inb_audit_mst_data audits
+	  WHERE  TRUNC(audits.created_date)>='01-JUN-2018'
+			 AND inv.active_status='Y'
+			 AND TRUNC(audits.created_date)>=pi_start_date AND TRUNC(audits.created_date)<=pi_end_date
+			 AND inv.inv_id=audits.inv_id
+			 AND audits.column_name IN ('INVOICE_STATUS','STATUS')
+			 AND tbl_name='T_INB_INVOICE'
+			 AND history_id>=3308719
+	  GROUP BY TRUNC(audits.created_date)
+	)  ON stg_creation_date=inv_creation_date
+	ORDER BY creation_date;
+	*/
+	SELECT NVL(stg_creation_date,inv_creation_date) creation_date,
+		   NVL(total_no_invoice,0) stg_total_no_invoice,
+		   NVL(total_success_records,0) stg_total_success_records,
+		   NVL(total_failed_records,0) stg_total_failed_records,
+		   NVL(total_inv_recieved,0) main_total_inv_recieved,
+		   NVL(awaiting_pdf,0)       main_awaiting_pdf,
+		   NVL(duplicate_rec,0)+NVL(rejected,0)      main_rejected_duplicate_rec,
+		   NVL(assigned_no_rates,0)  main_assigned_no_rates,
+		   NVL(assigned_other,0)     main_assigned_other,
+		   NVL(disputed,0)           main_disputed,
+		   NVL(cn_requested,0)       main_cn_requested,
+		   NVL(disputed_int,0)       main_disputed_int,
+		   NVL(disputed_car,0)       main_disputed_car,
+		   NVL(cn_requested_auto,0)  main_cn_requested_auto,
+		   NVL(Auto_approved,0)      main_Auto_approved,
+		   NVL(approved,0)           main_approved,
+		   NVL(Auto_approved,0)+NVL(approved,0)   total_approved,
+		   NVL(Send_SAP,0)           main_Send_SAP
+	FROM
+	(
+	SELECT TRUNC(s.creation_date) stg_creation_date,COUNT(1) total_no_invoice,
+		   COUNT(CASE WHEN s.status=210 THEN 1 END) total_success_records,
+		   COUNT(CASE WHEN s.status=210 AND s.inv_version<>1 THEN 1 END) total_succ_duplicate_records,
+		   COUNT(CASE WHEN s.status NOT IN (210,140) THEN 1 END) total_failed_records,
+		   COUNT(CASE WHEN s.status=140 THEN 1 END) total_ready_to_process
+	FROM   t_inb_inv_stg s
+	WHERE  trunc(s.creation_date)>=pi_start_date AND trunc(s.creation_date)<=pi_end_date
+		   AND trunc(s.creation_date)>='01-JUN-2018'
+	GROUP BY TRUNC(s.creation_date)
+	) FULL OUTER JOIN
+	(
+     WITH invoice_data AS
+     (
+        SELECT inv_id,inv_version,invoice_status
+        FROM t_inb_invoice
+        WHERE TRUNC(creation_date)>='01-JUN-2018'
+		AND TRUNC(creation_date)>=pi_start_date AND TRUNC(creation_date)<=pi_end_date
+        and active_status='Y'
+     ),
+     audit_data as
+     (
+     SELECT inv_id,audits.created_date,column_name,new_val,old_val
+     from t_inb_audit_mst_data audits
+	  WHERE  TRUNC(audits.created_date)>='01-JUN-2018'
+			 AND audits.column_name IN ('INVOICE_STATUS','STATUS')
+			 AND tbl_name='T_INB_INVOICE'
+			 AND TRUNC(audits.created_date)>=pi_start_date AND TRUNC(audits.created_date)<=pi_end_date
+			 AND history_id>=3308719
+     )
+	  SELECT TRUNC(audits.created_date) inv_creation_date,
+			 COUNT(DISTINCT CASE WHEN new_val='Received, Awaiting PDF' and old_val is null THEN inv.inv_id END) total_inv_recieved,
+			 COUNT(DISTINCT CASE WHEN new_val='Duplicate' THEN inv.inv_id END) duplicate_rec,
+			 COUNT(DISTINCT CASE WHEN new_val IN ('Received, Awaiting PDF','PDF not received') AND inv_version=1 And nvl(inv.invoice_status,-1) not in (6) THEN inv.inv_id END) awaiting_pdf,
+			 COUNT(DISTINCT CASE WHEN new_val='Rejected' THEN inv.inv_id END) rejected,
+             COUNT(DISTINCT CASE WHEN (CASE WHEN new_val LIKE '%No rate found for One or More line items%' THEN 1 END)
+             +(CASE WHEN column_name='INVOICE_STATUS' and new_val='Assigned' THEN 1 END)=2
+             THEN inv.inv_id END) assigned_no_rates,
+			 COUNT(DISTINCT CASE WHEN (CASE WHEN new_val NOT LIKE '%No rate found for One or More line items%' THEN 1 END)
+             +(CASE WHEN column_name='INVOICE_STATUS' and new_val='Assigned' THEN 1 END)=2
+             THEN inv.inv_id END) assigned_other,
+			 COUNT(DISTINCT CASE WHEN new_val in ('Disputed') THEN inv.inv_id END) disputed,
+			 COUNT(DISTINCT CASE WHEN new_val in ('Disputed Internal') THEN inv.inv_id END) disputed_int,
+			 COUNT(DISTINCT CASE WHEN new_val in ('Disputed Carrier') THEN inv.inv_id END) disputed_car,
+			 COUNT(DISTINCT CASE WHEN new_val IN ('CN Requested') THEN inv.inv_id END) cn_requested,
+			 COUNT(DISTINCT CASE WHEN new_val IN ('CN Auto Requested') THEN inv.inv_id END) cn_requested_auto,
+			 COUNT(DISTINCT CASE WHEN new_val in ('Auto-approved','Auto Approved-CN','Auto Approved') THEN inv.inv_id END) Auto_approved,
+			 COUNT(DISTINCT CASE WHEN new_val in ('Approved-CN','Approved') THEN inv.inv_id END) approved,
+			 COUNT(DISTINCT CASE WHEN new_val ='Sent to SAP' THEN inv.inv_id END) Send_SAP
+	  FROM   invoice_data inv,
+			 audit_data audits
+	  WHERE  inv.inv_id=audits.inv_id
+	  GROUP BY TRUNC(audits.created_date)
+	)  ON stg_creation_date=inv_creation_date
+	ORDER BY creation_date;
+
+
+	TYPE nt_cur_status_daily IS TABLE OF cur_status_daily%ROWTYPE;
+	nt_cur_status_daily_val					nt_cur_status_daily;
+
+	lv_error_message					VARCHAR2(4000);
+	le_exception					    EXCEPTION ;
+	lv_batch_event_id					NUMBER:=sq_event_id.NEXTVAL;
+BEGIN
+	pkg_common_util.pr_event_log
+	(
+		p_event_id          => lv_batch_event_id,
+		p_process_id        => gv_process_id,
+		p_proc_name         => 'SP_STATUS_REPORT_MAIN',
+		p_no_of_rec_proce   => 0,
+		p_status            => pkg_common_util.v_status_start,
+		p_error_message		=> NULL,
+		p_process_name      => gv_interface_name
+	);
+
+	BEGIN
+		IF pi_start_date IS NOT NULL AND pi_end_date IS NULL THEN
+			lv_start_date				:=pi_start_date;
+			lv_end_date					:=pi_start_date;
+		ELSIF pi_start_date IS NULL AND pi_end_date IS NOT NULL THEN
+			lv_error_message:='Start date should not be empty';
+			RAISE le_exception;
+		ELSIF pi_end_date<pi_start_date THEN
+			lv_error_message:='End date should not be greater than start date';
+			RAISE le_exception;
+		ELSIF pi_start_date IS NULL AND pi_end_date IS NULL THEN
+			lv_error_message:='Start date and End date both should not empty';
+			RAISE le_exception;
+		END IF;
+
+		processingDate := lv_start_date;
+
+		--Cumulative Status
+		BEGIN
+			WHILE processingDate <= lv_end_date LOOP
+				SELECT
+				NVL(stg_cur_date,inv_cur_date) cur_date,
+				NVL(total_no_invoice,0) stg_total_no_invoice,
+				NVL(total_success_records,0) stg_total_success_records,
+				NVL(total_failed_records,0) stg_total_failed_records,
+				NVL(total_inv_recieved,0) main_total_inv_recieved,
+				NVL(awaiting_pdf,0)       main_awaiting_pdf,
+				NVL(duplicate_rec,0)+NVL(rejected,0)      main_rejected_duplicate_rec,
+				NVL(assigned_no_rates,0)  main_assigned_no_rates,
+				NVL(assigned_other,0)     main_assigned_other,
+				NVL(disputed,0)           main_disputed,
+				NVL(cn_requested,0)       main_cn_requested,
+				NVL(disputed_internal,0)       main_disputed_internal,
+				NVL(disputed_carrier,0)       main_disputed_carrier,
+				NVL(auto_cn_requested,0)       main_auto_cn_requested,
+				NVL(Auto_approved,0)      main_Auto_approved,
+				NVL(approved,0)           main_approved,
+				NVL(Auto_approved,0)+NVL(approved,0)      main_total_approved,
+				NVL(Send_SAP,0)           main_Send_SAP
+            BULK COLLECT INTO nt_cur_status_cum_val
+			FROM
+			(
+			SELECT
+               processingDate stg_cur_date,
+               COUNT(1) total_no_invoice,
+               COUNT(CASE WHEN s.status=210 THEN 1 END) total_success_records,
+               COUNT(CASE WHEN s.status=210 AND s.inv_version<>1 THEN 1 END) total_succ_duplicate_records,
+               COUNT(CASE WHEN s.status NOT IN (210,140) THEN 1 END) total_failed_records,
+               COUNT(CASE WHEN s.status=140 THEN 1 END) total_ready_to_process
+			FROM   t_inb_inv_stg s
+			WHERE TRUNC(s.creation_date) <= processingDate
+			)
+			FULL OUTER JOIN
+			(
+			SELECT
+                 processingDate inv_cur_date,
+                 COUNT(1) total_inv_recieved,
+                 COUNT(CASE WHEN inv_version<>1 THEN 1 END) duplicate_rec,
+                 COUNT(CASE WHEN status in (210,222) AND inv_version=1 And nvl(invoice_status,-1) not in (6) THEN 1 END) awaiting_pdf,
+                 COUNT(CASE WHEN invoice_status=6 THEN 1 END) rejected,
+                 COUNT(CASE WHEN status=320 AND inv_version=1 AND invoice_status=5 AND nvl(error_message,'-') LIKE '%No rate found for One or More line items%' THEN 1 END) assigned_no_rates,
+                 COUNT(CASE WHEN status=320 AND inv_version=1 AND invoice_status=5 AND nvl(error_message,'-') NOT LIKE '%No rate found for One or More line items%' THEN 1 END) assigned_other,
+                 COUNT(CASE WHEN status=320 AND inv_version=1 AND invoice_status=7 THEN 1 END) disputed,
+                 COUNT(CASE WHEN status=320 AND inv_version=1 AND invoice_status=8 THEN 1 END) cn_requested,
+                 COUNT(CASE WHEN status=320 AND inv_version=1 AND invoice_status=14 THEN 1 END) disputed_internal,
+                 COUNT(CASE WHEN status=320 AND inv_version=1 AND invoice_status=13 THEN 1 END) disputed_carrier,
+                 COUNT(CASE WHEN status=320 AND inv_version=1 AND invoice_status=12 THEN 1 END) auto_cn_requested,
+                 COUNT(CASE WHEN inv_version=1 AND invoice_status=3 THEN 1 END) Auto_approved,
+                 COUNT(CASE WHEN inv_version=1 AND invoice_status=4 THEN 1 END) approved,
+                 COUNT(CASE WHEN inv_version=1 AND status=610 THEN 1 END) Send_SAP
+			FROM   t_inb_invoice inv
+			WHERE  active_status='Y'
+			AND TRUNC(inv.creation_date) <= processingDate
+			)
+			ON stg_cur_date = inv_cur_date
+			ORDER BY cur_date;
+
+			FOR idx IN 1 .. nt_cur_status_cum_val.COUNT LOOP
+				MERGE INTO t_inb_cum_status_report r USING DUAL ON
+                    (TRUNC(r.creation_date) = TRUNC(nt_cur_status_cum_val(idx).cur_date) )
+                    WHEN MATCHED THEN
+                        UPDATE SET
+                            stg_total_no_invoice			=nt_cur_status_cum_val(idx).stg_total_no_invoice,
+                            stg_total_success_records		=nt_cur_status_cum_val(idx).stg_total_success_records,
+                            stg_total_failed_records		=nt_cur_status_cum_val(idx).stg_total_failed_records,
+                            main_total_inv_recieved			=nt_cur_status_cum_val(idx).main_total_inv_recieved,
+                            main_awaiting_pdf				=nt_cur_status_cum_val(idx).main_awaiting_pdf,
+                            main_rejected_duplicate_rec		=nt_cur_status_cum_val(idx).main_rejected_duplicate_rec,
+                            main_assigned_no_rates			=nt_cur_status_cum_val(idx).main_assigned_no_rates,
+                            main_assigned_other				=nt_cur_status_cum_val(idx).main_assigned_other,
+                            main_disputed					=nt_cur_status_cum_val(idx).main_disputed,
+                            main_cn_requested				=nt_cur_status_cum_val(idx).main_cn_requested,
+                            main_disputed_int				=nt_cur_status_cum_val(idx).main_disputed_internal,
+                            main_disputed_car				=nt_cur_status_cum_val(idx).main_disputed_carrier,
+                            main_cn_requested_auto			=nt_cur_status_cum_val(idx).main_auto_cn_requested,
+                            main_auto_approved				=nt_cur_status_cum_val(idx).main_Auto_approved,
+                            main_approved					=nt_cur_status_cum_val(idx).main_approved,
+                            total_approved					=nt_cur_status_cum_val(idx).main_Auto_approved+nt_cur_status_cum_val(idx).main_approved,
+                            main_send_sap					=nt_cur_status_cum_val(idx).main_Send_SAP,
+                            modified_date					=SYSDATE,
+                            modified_by						=pi_user,
+                            audit_comments					=SUBSTR(pi_user||'--'||TO_CHAR(SYSDATE,'YYYY-MM-DD HH24:MI:SS')||CHR(13)||audit_comments,1,3900)
+                    WHEN NOT MATCHED THEN
+                        INSERT
+                        (
+                            creation_date,stg_total_no_invoice,stg_total_success_records,stg_total_failed_records,
+                            main_total_inv_recieved,main_awaiting_pdf,main_rejected_duplicate_rec,main_assigned_no_rates,
+                            main_assigned_other,main_disputed,main_cn_requested,main_disputed_int,main_disputed_car,
+                            main_cn_requested_auto,main_auto_approved,main_approved,total_approved,main_send_sap,
+                            created_date,created_by,modified_date,modified_by,audit_comments
+                        )
+                        VALUES
+                        (
+                        nt_cur_status_cum_val(idx).cur_date,
+                        nt_cur_status_cum_val(idx).stg_total_no_invoice, nt_cur_status_cum_val(idx).stg_total_success_records, nt_cur_status_cum_val(idx).stg_total_failed_records,
+                        nt_cur_status_cum_val(idx).main_total_inv_recieved,nt_cur_status_cum_val(idx).main_awaiting_pdf, nt_cur_status_cum_val(idx).main_rejected_duplicate_rec,
+                        nt_cur_status_cum_val(idx).main_assigned_no_rates, nt_cur_status_cum_val(idx).main_assigned_other,nt_cur_status_cum_val(idx).main_disputed,
+                        nt_cur_status_cum_val(idx).main_cn_requested, nt_cur_status_cum_val(idx).main_disputed_internal, nt_cur_status_cum_val(idx).main_disputed_carrier,
+                        nt_cur_status_cum_val(idx).main_auto_cn_requested, nt_cur_status_cum_val(idx).main_Auto_approved, nt_cur_status_cum_val(idx).main_approved,
+                        nt_cur_status_cum_val(idx).main_Auto_approved+nt_cur_status_cum_val(idx).main_approved,	nt_cur_status_cum_val(idx).main_Send_SAP,
+                        SYSDATE,pi_user,NULL,NULL,pi_user||'--'||TO_CHAR(SYSDATE,'YYYY-MM-DD HH24:MI:SS')
+                        );
+                    COMMIT;
+
+				END LOOP;
+				processingDate := processingDate +1;
+			END LOOP; --End While Loop
+
+
+
+		EXCEPTION
+		WHEN OTHERS THEN
+			pkg_common_util.pr_error_log
+					(
+						p_event_id        => NULL,
+						p_error_type      => pkg_common_util.v_technical_error,
+						p_error_process   => pkg_common_util.v_inb_err_process_inld,
+						p_log_level       => pkg_common_util.v_error_5,
+						p_log_message     => 'Cumulative Status:'||DBMS_UTILITY.FORMAT_ERROR_BACKTRACE||'-'||SUBSTR(SQLERRM,1,200),--v_err_msg,
+						p_created_by      => gv_interface_name
+					);
+		END;
+		--End of cumulative report
+
+
+		--Daily Report
+		OPEN cur_status_daily(lv_start_date,lv_end_date);
+		LOOP
+			FETCH cur_status_daily BULK COLLECT INTO nt_cur_status_daily_val LIMIT 50;
+			EXIT WHEN nt_cur_status_daily_val.COUNT =0;
+
+			BEGIN
+				FORALL i IN nt_cur_status_daily_val.FIRST..nt_cur_status_daily_val.COUNT SAVE EXCEPTIONS
+				MERGE INTO t_inb_daily_status_report r USING DUAL ON
+				(TRUNC(r.creation_date) = TRUNC(nt_cur_status_daily_val(i).creation_date) )
+				WHEN MATCHED THEN
+					UPDATE SET
+						stg_total_no_invoice			=nt_cur_status_daily_val(i).stg_total_no_invoice,
+						stg_total_success_records		=nt_cur_status_daily_val(i).stg_total_success_records,
+						stg_total_failed_records		=nt_cur_status_daily_val(i).stg_total_failed_records,
+						main_total_inv_recieved			=nt_cur_status_daily_val(i).main_total_inv_recieved,
+						main_awaiting_pdf				=nt_cur_status_daily_val(i).main_awaiting_pdf,
+						main_rejected_duplicate_rec		=nt_cur_status_daily_val(i).main_rejected_duplicate_rec,
+						main_assigned_no_rates			=nt_cur_status_daily_val(i).main_assigned_no_rates,
+						main_assigned_other				=nt_cur_status_daily_val(i).main_assigned_other,
+						main_disputed					=nt_cur_status_daily_val(i).main_disputed,
+						main_cn_requested				=nt_cur_status_daily_val(i).main_cn_requested,
+						main_disputed_int				=nt_cur_status_daily_val(i).main_disputed_int,
+						main_disputed_car				=nt_cur_status_daily_val(i).main_disputed_car,
+						main_cn_requested_auto			=nt_cur_status_daily_val(i).main_cn_requested_auto,
+						main_auto_approved				=nt_cur_status_daily_val(i).main_Auto_approved,
+						main_approved					=nt_cur_status_daily_val(i).main_approved,
+						total_approved					=nt_cur_status_daily_val(i).main_Auto_approved+nt_cur_status_daily_val(i).main_approved,
+						main_send_sap					=nt_cur_status_daily_val(i).main_Send_SAP,
+						modified_date					=SYSDATE,
+						modified_by						=pi_user,
+						audit_comments					=SUBSTR(pi_user||'--'||TO_CHAR(SYSDATE,'YYYY-MM-DD HH24:MI:SS')||': Start date:'||lv_start_date||' End date:'||lv_end_date||CHR(13)||audit_comments,1,3900)
+				WHEN NOT MATCHED THEN
+					INSERT
+					(
+						creation_date,stg_total_no_invoice,stg_total_success_records,stg_total_failed_records,
+						main_total_inv_recieved,main_awaiting_pdf,main_rejected_duplicate_rec,main_assigned_no_rates,
+						main_assigned_other,main_disputed,main_cn_requested,main_disputed_int,main_disputed_car,
+						main_cn_requested_auto,main_auto_approved,main_approved,total_approved,main_send_sap,
+						created_date,created_by,modified_date,modified_by,audit_comments
+					)
+					VALUES
+					(
+					nt_cur_status_daily_val(i).creation_date,
+					nt_cur_status_daily_val(i).stg_total_no_invoice, nt_cur_status_daily_val(i).stg_total_success_records, nt_cur_status_daily_val(i).stg_total_failed_records,
+					nt_cur_status_daily_val(i).main_total_inv_recieved,nt_cur_status_daily_val(i).main_awaiting_pdf, nt_cur_status_daily_val(i).main_rejected_duplicate_rec,
+					nt_cur_status_daily_val(i).main_assigned_no_rates, nt_cur_status_daily_val(i).main_assigned_other,nt_cur_status_daily_val(i).main_disputed,
+					nt_cur_status_daily_val(i).main_cn_requested, nt_cur_status_daily_val(i).main_disputed_int, nt_cur_status_daily_val(i).main_disputed_car,
+					nt_cur_status_daily_val(i).main_cn_requested_auto, nt_cur_status_daily_val(i).main_Auto_approved, nt_cur_status_daily_val(i).main_approved,
+					nt_cur_status_daily_val(i).main_Auto_approved+nt_cur_status_daily_val(i).main_approved,	nt_cur_status_daily_val(i).main_Send_SAP,
+					SYSDATE,pi_user,NULL,NULL,pi_user||'--'||TO_CHAR(SYSDATE,'YYYY-MM-DD HH24:MI:SS')||': Start date:'||lv_start_date||' End date:'||lv_end_date
+					);
+				COMMIT;
+			EXCEPTION
+				WHEN OTHERS THEN
+					pkg_common_util.pr_error_log
+					(
+						p_event_id        => NULL,
+						p_error_type      => pkg_common_util.v_technical_error,
+						p_error_process   => pkg_common_util.v_inb_err_process_inld,
+						p_log_level       => pkg_common_util.v_error_5,
+						p_log_message     => 'Daily Status:'||DBMS_UTILITY.FORMAT_ERROR_BACKTRACE||'-'||SUBSTR(SQLERRM,1,200),--v_err_msg,
+						p_created_by      => gv_interface_name
+					);
+			END;
+		END LOOP;
+		CLOSE cur_status_daily;
+
+
+
+	EXCEPTION
+		WHEN le_exception THEN
+			pkg_common_util.pr_error_log
+			(
+				p_event_id        => NULL,
+				p_error_type      => pkg_common_util.v_technical_error,
+				p_error_process   => pkg_common_util.v_inb_err_process_inld,
+				p_log_level       => pkg_common_util.v_error_5,
+				p_log_message     => lv_error_message,
+				p_created_by      => gv_interface_name
+			);
+		WHEN OTHERS THEN
+			pkg_common_util.pr_error_log
+			(
+				p_event_id        => NULL,
+				p_error_type      => pkg_common_util.v_technical_error,
+				p_error_process   => pkg_common_util.v_inb_err_process_inld,
+				p_log_level       => pkg_common_util.v_error_5,
+				p_log_message     => DBMS_UTILITY.FORMAT_ERROR_BACKTRACE||'-'||SUBSTR(SQLERRM,1,200),--v_err_msg,
+				p_created_by      => gv_interface_name
+			);
+	END;
+
+	pkg_common_util.pr_event_log
+	(
+		p_event_id          => lv_batch_event_id,
+		p_process_id        => gv_process_id,
+		p_proc_name         => 'SP_STATUS_REPORT_MAIN',
+		p_no_of_rec_proce   => 0,
+		p_status            => pkg_common_util.v_status_end,
+		p_error_message		=> NULL,
+		p_process_name      => gv_interface_name
+	);
+
+
+EXCEPTION
+	WHEN OTHERS THEN
+		pkg_common_util.pr_error_log
+		(
+			p_event_id        => NULL,
+			p_error_type      => pkg_common_util.v_technical_error,
+			p_error_process   => pkg_common_util.v_inb_err_process_inld,
+			p_log_level       => pkg_common_util.v_error_5,
+			p_log_message     => DBMS_UTILITY.FORMAT_ERROR_BACKTRACE||'-'||SUBSTR(SQLERRM,1,200),
+			p_created_by      => gv_interface_name
+		);
+END sp_status_report_main;
+
+END pkg_inb_status_reports;

@@ -1,0 +1,65 @@
+create or replace PACKAGE pkg_inb_rates_upload
+IS
+	TYPE nt_master_data IS TABLE OF NUMBER INDEX BY VARCHAR2(100);
+	gv_location_codes			nt_master_data;
+	gv_country_codes			nt_master_data;
+	gv_costtype_codes			nt_master_data;
+	gv_region_codes				nt_master_data;
+	gv_shiptype_codes			nt_master_data;
+	gv_shipmode					nt_master_data;
+	gv_currency					nt_master_data;
+	gv_category					nt_master_data;
+	gv_carrier					nt_master_data;
+	gv_carrier_name				nt_master_data;
+	gv_error_status				VARCHAR2(2):='N';
+	gv_counter					NUMBER;
+	gv_bussiness_msg			VARCHAR2(20):='Business Validation';
+	gv_data_msg					VARCHAR2(20):='Data Validation';
+	gv_database_msg				VARCHAR2(20):='Database Validation';
+	gv_duplicate_msg			VARCHAR2(20):='Duplicate Validation';
+	gv_of_costtype_id			NUMBER:=13; --Ocean Freight
+	gv_oc_costtype_id			NUMBER:=20; --Oncarriage
+	gv_dthc_costtype_id			NUMBER:=15; --DTHC
+	gv_batch_id					VARCHAR2(30);
+
+	lv_min_digits				NUMBER:=7;
+	lv_min_precision_digits		NUMBER:=4;
+	lv_flat_digits				NUMBER:=9;
+	lv_flat_precision_digits	NUMBER:=6;
+	lv_min_without_precision	NUMBER:=4;
+	lv_flat_without_precision	NUMBER:=5;
+
+	TYPE nt_duplicate_combination_exist IS TABLE OF VARCHAR2(30) INDEX BY VARCHAR2(30);
+	nt_duplicate_comb_exist_type			nt_duplicate_combination_exist;
+
+	PROCEDURE sp_rates_master_data_setup;
+	PROCEDURE sp_type5_rates_upload_main;
+	PROCEDURE sp_rates_error_login
+	(
+		pi_row_num					IN NUMBER,
+		pi_error_message			IN VARCHAR2,
+		pi_type_message				IN VARCHAR2
+	);
+
+	PROCEDURE sp_duplicate_rates_in_sheet
+	(
+		pi_type						IN VARCHAR2
+	);
+
+	PROCEDURE sp_error_logging
+	(
+		pi_log_message         IN VARCHAR2
+	);
+
+	PROCEDURE sp_cost_type_length_check
+	(
+		pi_row_num							IN NUMBER,
+		pi_type								IN VARCHAR2, --MIN, FLAT
+		pi_cost_type_unit_rate				IN NUMBER,        --10021.236 15.1875
+		pi_total_digits						IN NUMBER,  --9
+		pi_precision_position				IN NUMBER,  --6
+		pi_without_precision_digits			IN NUMBER,  --5
+		pi_cost_type_desc					IN VARCHAR2
+	);
+
+END pkg_inb_rates_upload;

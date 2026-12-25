@@ -1,0 +1,22 @@
+create or replace PACKAGE pkg_escalation_mails_log
+IS
+
+PROCEDURE sp_escalation_mails;
+
+PROCEDURE sp_escalation_mails_category
+(
+	pi_type							IN VARCHAR2, --INVOICE_STATUS,STATUS
+	pi_type_value					IN NUMBER, -- Assigned 5, CN Request 8, PO Missing 247 etc...
+	pi_notification_categroy		IN VARCHAR2,
+	pi_notification_message			IN VARCHAR2,
+	pi_configured_interval_days		IN NUMBER,   --No of days after notification send
+	pi_config_times_notification 	IN NUMBER,    --How many times escalation mail need to send
+	pi_duration_between_remainder	IN NUMBER DEFAULT NULL -- During between remainder to remainder
+);
+
+FUNCTION fn_get_escaltion_mail_group
+(
+	pi_market_group_id				IN NUMBER
+) RETURN NUMBER	;
+
+END pkg_escalation_mails_log;

@@ -1,0 +1,31 @@
+create or replace PACKAGE  PKG_FIAR_PUBLISH_UI
+IS
+   /***************************************************************************************************************************************************
+        NAME:       PKG_FIAR_PUBLISH_UI
+        PURPOSE:    To publish the shipment and invoice data from FIA to FIAR reporting schema from UI
+        REVISIONS:
+        VER            DATE                   AUTHOR             DESCRIPTION
+        ---------  ----------            ---------------     ------------------------------------
+        1.0        10/23/2018                 Sarath               CREATED THIS PACKAGE BODY.
+      ****************************************************************************************************************************************************/
+
+
+   PROCEDURE pr_publish_shipments;
+
+   PROCEDURE pr_publish_orders;
+
+   PROCEDURE pr_publish_cartons;
+
+  -- PROCEDURE pr_publish_packunits;
+
+   PROCEDURE pr_publish_inv_shipments;
+
+   PROCEDURE pr_publish_inv_carton;
+
+   PROCEDURE pr_publish_inv_orders;
+
+   PROCEDURE pr_publish_inv_summary;
+
+
+   PROCEDURE pr_main;
+END PKG_FIAR_PUBLISH_UI;

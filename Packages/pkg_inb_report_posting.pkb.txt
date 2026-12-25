@@ -1,0 +1,735 @@
+create or replace PACKAGE BODY pkg_inb_report_posting
+IS
+
+PROCEDURE sp_inb_report_post_controller
+IS
+	lv_batch_proc_name			VARCHAR2(30);
+	lv_batch_event_id			NUMBER;
+	lv_status_flag				VARCHAR2(2);
+	lv_enable_flag				VARCHAR2(2);
+	lv_start_date_time			DATE;
+	lv_end_date_time			DATE;
+	lv_count_invoice    		NUMBER;
+    lv_count_rate               NUMBER;
+	lv_current_date				DATE:=SYSDATE;
+BEGIN
+	lv_batch_proc_name := 'SP_INB_REPORT_POST_CONTROLLER';
+	lv_batch_event_id  := sq_event_id.NEXTVAL;
+	gv_process_id      := sq_job_id.NEXTVAL;
+	-- Get the status
+	lv_status_flag := pkg_common_util.fn_check_job (gv_job_id);
+
+	-- Get the enable flag
+	lv_enable_flag := pkg_common_util.fn_enable_flag (gv_job_id);
+
+	IF lv_enable_flag = pkg_common_util.v_y_status THEN
+		IF lv_status_flag = pkg_common_util.v_n_status THEN
+			--This will mark the job status to Y before start
+			pkg_common_util.pr_update_start_t_job(gv_job_id,pkg_common_util.v_y_status);
+
+			-- Get the last processed time
+			BEGIN
+				SELECT  start_date_time,NVL(end_date_time,lv_current_date) INTO lv_start_date_time,lv_end_date_time
+				FROM 	t_inb_report_summary;
+			EXCEPTION
+				WHEN OTHERS THEN
+					--Record doesnt exist then take one hour duration between start and end date
+					lv_start_date_time:=lv_current_date-(1/24);
+					lv_end_date_time:=lv_current_date;
+			END;
+dbms_output.put_line('Start date :' ||lv_start_date_time);
+dbms_output.put_line('End date :' ||lv_end_date_time);
+			SELECT COUNT(1) INTO lv_count_invoice
+			FROM  t_inb_invoice
+			WHERE modification_date BETWEEN lv_start_date_time AND lv_end_date_time
+				  AND active_status='Y'
+				  AND inv_version = pkg_common_util.v_inb_inv_version_def
+				  AND status>=240;
+
+            --RFC 47
+            SELECT COUNT(1) INTO lv_count_rate
+			FROM  t_inb_rates
+			WHERE ((modification_date BETWEEN lv_start_date_time AND lv_end_date_time)
+                    OR
+                   (creation_date BETWEEN lv_start_date_time AND lv_end_date_time))
+            AND COST_TYPE_ID IN (18,19,21,22,23);
+
+			-- If count is 0, no records exists to load from stg to main tables
+			-- Manually loaded the data between start and end date then only we have end date value.
+			UPDATE t_inb_report_summary SET next_start_date_time=CASE WHEN end_date_time IS NOT NULL THEN next_start_date_time ELSE lv_current_date END;
+			IF lv_count_invoice = 0  THEN
+				-- if no invoice available to process, log the event in t_fia_event_log table
+				pkg_common_util.pr_event_log
+				(
+					p_event_id          => lv_batch_event_id,
+					p_process_id        => gv_process_id,
+					p_proc_name         => lv_batch_proc_name,
+					p_no_of_rec_proce   => 0,
+					p_status            => pkg_common_util.v_no_records_to_process,
+					p_process_name      => gv_interface_name
+				);
+			ELSE
+				-- log event into t_fia_event_log table with Started status
+				pkg_common_util.pr_event_log
+				(
+					p_event_id          => lv_batch_event_id,
+					p_process_id        => gv_process_id,
+					p_proc_name         => lv_batch_proc_name,
+					p_no_of_rec_proce   => lv_count_invoice,
+					p_status            => pkg_common_util.v_status_start,
+					p_error_message		=> 'Invoice Count for Start Time:'||lv_start_date_time||' End Time:'||lv_end_date_time,
+					p_process_name      => gv_interface_name
+				);
+
+
+                -- calling to micro strategy procedure
+			sp_inb_report_micro_strategy
+			(
+				pi_start_date_time		=> lv_start_date_time,
+				pi_end_date_time		=> lv_end_date_time,
+				pi_inv_id				=> NULL,
+				pi_invoked_by			=> 'FIA'
+			);
+
+             END IF;
+
+             --RFC 47
+                 IF lv_count_rate = 0  THEN
+				-- if no invoice available to process, log the event in t_fia_event_log table
+				pkg_common_util.pr_event_log
+				(
+					p_event_id          => lv_batch_event_id,
+					p_process_id        => gv_process_id,
+					p_proc_name         => lv_batch_proc_name,
+					p_no_of_rec_proce   => 0,
+					p_status            => pkg_common_util.v_no_records_to_process,
+					p_process_name      => gv_interface_name
+				);
+			ELSE
+				-- log event into t_fia_event_log table with Started status
+				pkg_common_util.pr_event_log
+				(
+					p_event_id          => lv_batch_event_id,
+					p_process_id        => gv_process_id,
+					p_proc_name         => lv_batch_proc_name,
+					p_no_of_rec_proce   => lv_count_rate,
+					p_status            => pkg_common_util.v_status_start,
+					p_error_message		=> 'Rate Count for Start Time:'||lv_start_date_time||' End Time:'||lv_end_date_time,
+					p_process_name      => gv_interface_name
+				);
+
+
+            sp_inb_rate_report_mstr
+			(
+				pi_start_date_time		=> lv_start_date_time,
+				pi_end_date_time		=> lv_end_date_time,
+				pi_invoked_by			=> 'FIA'
+			);
+
+            END IF;
+			--Update the current time
+			UPDATE t_inb_report_summary SET next_start_date_time=NVL(next_start_date_time,lv_current_date),start_date_time=next_start_date_time,end_date_time=NULL;
+
+
+          		--This will mark the job status to N, once the loading is completed
+			pkg_common_util.pr_update_t_job(gv_job_id,pkg_common_util.v_n_status);
+		ELSE
+		--This will log in the event log that the job is already running
+			pkg_common_util.pr_event_log
+			(
+				p_event_id          => lv_batch_event_id,
+				p_process_id        => gv_process_id,
+				p_proc_name         => lv_batch_proc_name,
+				p_no_of_rec_proce   => 0,
+				p_status            => pkg_common_util.v_status_running,
+				p_process_name      => gv_interface_name
+			);
+		END IF;
+	ELSE
+		-- if job enable flag is N this will log in the t_fia_event_log table that the job is disabled
+		pkg_common_util.pr_event_log
+		(
+			p_event_id          => lv_batch_event_id,
+			p_process_id        => gv_process_id,
+			p_proc_name         => lv_batch_proc_name,
+			p_no_of_rec_proce   => 0,
+			p_status            => pkg_common_util.v_status_job_disabled,
+			p_process_name      => gv_interface_name
+		);
+	END IF;
+
+	--Mail notification is required or not
+
+	-- log event into t_fia_event_log table with Completed status
+	pkg_common_util.pr_event_log
+	(
+		p_event_id          => lv_batch_event_id,
+		p_process_id        => gv_process_id,
+		p_proc_name         => lv_batch_proc_name,
+		p_no_of_rec_proce   => lv_count_invoice,
+		p_status            => pkg_common_util.v_status_end,
+		p_error_message		=> 'Invoice Count for Start Time:'||lv_start_date_time||' End Time:'||lv_end_date_time||' Rate Count for Start Time:'||lv_start_date_time||' End Time:'||lv_end_date_time ,
+		p_process_name      => gv_interface_name
+	);
+
+
+EXCEPTION
+	WHEN OTHERS THEN
+	-- log record into t_fia_error_log table for the failure records
+	pkg_common_util.pr_error_log
+	(
+		p_event_id        => lv_batch_event_id,
+		p_error_type      => pkg_common_util.v_technical_error,
+		p_error_process   => pkg_common_util.v_inb_err_process_inld,
+		p_log_level       => pkg_common_util.v_error_5,
+		p_log_message     => DBMS_UTILITY.FORMAT_ERROR_BACKTRACE,--v_err_msg,
+		p_created_by      => gv_interface_name
+	);
+
+	-- update current status back to N, when there is an exception during the loading
+	pkg_common_util.pr_update_t_job(gv_job_id,pkg_common_util.v_n_status);
+END sp_inb_report_post_controller;
+
+PROCEDURE sp_inb_report_micro_strategy
+(
+	pi_start_date_time				DATE DEFAULT NULL,
+	pi_end_date_time				DATE DEFAULT NULL,
+	pi_inv_id						NUMBER DEFAULT NULL,
+	pi_invoked_by					VARCHAR2
+)
+IS
+	--Pass inv id or fetch the modified records after last run completed
+	CURSOR cur_inb_report
+	IS
+	SELECT po.shipment_id shipment_id,inv_po.container_no,inv_po.po_no, inv_po.ion,
+		   inv.invoice_no,
+		   (SELECT cost_type_code FROM t_costtype cost WHERE cost.cost_type_id=inv_po_lines.cost_type_id) cost_type_code,
+		   (SELECT cost_type_desc FROM t_costtype cost WHERE cost.cost_type_id=inv_po_lines.cost_type_id) cost_type_desc,
+		   inv_po_lines.gl_acct_no,
+		   (SELECT gl_acct_name FROM t_gl_acct_master gl_master WHERE gl_master.gl_acct_no=inv_po_lines.gl_acct_no and rownum=1) gl_acct_name,
+		   inv_po_lines.invoiced_cost cost,
+		   (SELECT currency FROM t_currency cur WHERE cur.currency_id=inv.currency_id) currency,
+		   inv.invoice_status,--(SELECT ss.description FROM t_inb_status_master ss WHERE ss.status=inv.invoice_status) invoice_status,
+		   inv.creation_date,
+		   inv.modification_date,
+		   inv.last_modified_by,
+		   inv.invoice_date invoice_creation_date,
+		   inv.invoice_date invoice_date,
+		   inv.status processing_status,
+		   inv.inv_credit_note_indicator,
+		   (SELECT carrier_code FROM t_carrier cc WHERE cc.carrier_id=inv.carrier_id) carrier_code,
+		   inv.reference_invoice_no,
+		   inv.srv_prvdr_zip,
+		   inv.notify_zip,
+		   inv.error_message,
+		   (SELECT SUBSTR(CASE WHEN NOTES IS NOT NULL THEN NOTES || ' | ' END ||
+						  CASE WHEN VALIDATION_NOTES IS NOT NULL THEN VALIDATION_NOTES || ' | ' END ||
+						 SUBSTR((SELECT LISTAGG(SUBSTR(comments,1,200),',') WITHIN GROUP (order by creation_date) FROM t_inb_invoice_comments WHERE INV_ID = inv.inv_id),1,1000)
+						 , 1, 1000)
+				FROM T_INB_INVOICE WHERE INV_ID = inv.inv_id
+			) notes,--RFC 43
+		   inv.notify_party_name,
+		   inv.calculated_gross_vat_amount,
+		   inv.calculated_cost,
+		   inv.net_amount_include_tax,
+		   inv.inv_id,
+		   inv.invoiced_cost,
+           --CR 98
+		   inv.service_provider_code,
+		   inv.is_cancelled_cn,
+           fn_get_chargeable_days(inv_po_lines.cost_type_id, inv.ship_mode_id, inv.shiptype_id, inv.inv_id, 
+								  inv_po_lines.container_no, inv_po_lines.bl_no, inv_po_lines.so_no,
+								  inv.shipment_date) chargeable_days,
+           (select service_level from t_inb_service_level where service_level_id = inv.service_level_id and active_status='Y') service_level ,
+           (select service_type from t_inb_service_type where service_type_id = inv.service_type_id and active_status='Y') service_type                       
+	FROM  t_inb_invoice inv,
+		  t_inb_inv_po inv_po,
+		  t_inb_inv_po_line_item inv_po_lines,
+		  t_inb_po po
+	WHERE inv.inv_id = NVL(NULL,inv.inv_id)
+		  AND (inv.modification_date BETWEEN pi_start_date_time AND pi_end_date_time)
+		  AND inv.active_status='Y'
+		  AND inv.inv_version = 1
+		  AND inv.inv_id = inv_po.inv_id
+		  AND inv_po.active_status(+)='Y'
+		  AND inv_po.inv_po_id = inv_po_lines.inv_po_id
+		  AND inv_po.container_no=po.container_no(+)
+		  AND inv_po.bl_no=po.bl_no(+)
+		  AND inv_po.po_no=po.po_no(+)
+		  AND po.active_status(+)='Y'
+		  AND inv.status>=240;
+
+	TYPE nt_inb_report IS TABLE OF 	cur_inb_report%ROWTYPE;
+	nt_inb_report_val				nt_inb_report;
+
+	CURSOR cur_inb_report1
+	IS
+	SELECT rowid rowids
+	FROM  t_inb_report rep
+	WHERE EXISTS (SELECT 1 FROM t_inb_invoice inv WHERE
+	( pi_inv_id IS NOT NULL OR  (inv.modification_date BETWEEN pi_start_date_time AND pi_end_date_time))
+	AND inv.inv_id=NVL(pi_inv_id,rep.inv_id)
+	AND inv.active_status='Y'
+	AND inv.status>=240
+	AND inv.inv_version=pkg_common_util.v_inb_inv_version_def);
+
+	TYPE nt_inb_report1 IS TABLE OF 	cur_inb_report1%ROWTYPE;
+	nt_inb_report_val1				nt_inb_report1;
+
+
+	TYPE nt_assoc_inb_invoice IS TABLE OF NUMBER INDEX BY PLS_INTEGER;
+	nt_assoc_inb_invoice_val						nt_assoc_inb_invoice;
+	lv_inv_id										NUMBER;
+	lv_batch_event_id  NUMBER:= sq_event_id.NEXTVAL;
+	lv_batch_proc_name				VARCHAR2(30):='SP_INB_REPORT_MICRO_STRATEGY';
+	lv_count_invoice						NUMBER:=0;
+BEGIN
+	--Process Begin
+dbms_output.put_line('Entered into package');
+	gv_process_id:=NVL(gv_process_id,sq_job_id.NEXTVAL);
+
+	pkg_common_util.pr_event_log
+	(
+		p_event_id          => lv_batch_event_id,
+		p_process_id        => gv_process_id,
+		p_proc_name         => lv_batch_proc_name,
+		p_no_of_rec_proce   => 0,
+		p_status            => pkg_common_util.v_status_start,
+		p_process_name      => gv_interface_name
+	);
+
+	OPEN cur_inb_report1;
+	LOOP
+
+		FETCH cur_inb_report1 BULK COLLECT INTO nt_inb_report_val1 LIMIT 1000;
+		EXIT WHEN nt_inb_report_val1.COUNT =0;
+		lv_count_invoice:=lv_count_invoice+nt_inb_report_val1.COUNT;
+
+		pkg_common_util.pr_event_log
+		(
+			p_event_id          => lv_batch_event_id,
+			p_process_id        => gv_process_id,
+			p_proc_name         => lv_batch_proc_name,
+			p_no_of_rec_proce   => lv_count_invoice,
+			p_status            => 'In-process',
+			p_error_message      => Case WHEN pi_inv_id IS NOT NULL THEN 'Manually Running: Invoice inv id:'||pi_inv_id ELSE 'Deleting Record Details for Start Time:'||pi_start_date_time||' End Time:'||pi_end_date_time END,
+			p_process_name      => gv_interface_name
+		);
+
+		BEGIN
+			FORALL i IN nt_inb_report_val1.FIRST..nt_inb_report_val1.COUNT SAVE EXCEPTIONS
+			EXECUTE IMMEDIATE 'DELETE t_inb_report WHERE rowid=:1' USING nt_inb_report_val1(i).rowids;
+			COMMIT;
+		EXCEPTION
+			WHEN OTHERS THEN
+				NULL;
+		END;
+	END LOOP;
+	CLOSE cur_inb_report1;
+
+	OPEN cur_inb_report;
+	LOOP
+		FETCH cur_inb_report BULK COLLECT INTO nt_inb_report_val LIMIT 100;
+		EXIT WHEN nt_inb_report_val.COUNT =0;
+		lv_count_invoice:=lv_count_invoice+nt_inb_report_val.COUNT;
+
+		pkg_common_util.pr_event_log
+		(
+			p_event_id          => lv_batch_event_id,
+			p_process_id        => gv_process_id,
+			p_proc_name         => lv_batch_proc_name,
+			p_no_of_rec_proce   => lv_count_invoice,
+			p_status            => 'In-process',
+			p_error_message      => Case WHEN pi_inv_id IS NOT NULL THEN 'Manually Running: Invoice inv id:'||pi_inv_id ELSE 'Inserting Record Details for Start Time:'||pi_start_date_time||' End Time:'||pi_end_date_time END,
+			p_process_name      => gv_interface_name
+		);
+
+		BEGIN
+			-- FOR i IN nt_inb_report_val.FIRST..nt_inb_report_val.COUNT
+			-- LOOP
+					--Delete if record already exists
+					-- BEGIN
+						-- lv_inv_id:=	nt_assoc_inb_invoice_val(nt_inb_report_val(i).inv_id);
+					-- EXCEPTION
+						-- WHEN OTHERS THEN
+							-- EXECUTE IMMEDIATE 'DELETE t_inb_report WHERE inv_id=:1' USING nt_inb_report_val(i).inv_id;
+							-- nt_assoc_inb_invoice_val(nt_inb_report_val(i).inv_id):=nt_inb_report_val(i).inv_id;
+					-- END;
+					-- COMMIT;
+			-- END LOOP;
+dbms_output.put_line('Insert');
+			FORALL i IN nt_inb_report_val.FIRST..nt_inb_report_val.COUNT SAVE EXCEPTIONS
+			EXECUTE IMMEDIATE 'INSERT INTO t_inb_report
+			(
+								inv_id, shipment_id, container_no, po_no , ion , invoice_no,
+								cost_type_code, cost_type_desc, gl_acct_no, gl_acct_name, cost,
+								currency, invoice_status, creation_date, modification_date , last_modified_by, invoice_creation_date,
+								invoice_date, processing_status, inv_credit_note_indicator, carrier_code, reference_invoice_no,
+								srv_prvdr_zip, notify_zip, error_message, notes,
+								notify_party_name, calculated_gross_vat_amount, calculated_cost, net_amount_include_tax,
+								invoiced_cost,service_provider_code, is_cancelled_cn, chargeable_days, service_level, service_type
+			) VALUES(:1,:2,:3,:4,:5,:6,:7,:8,:9,:10,:11,:12,:13,:14,:15,:16,
+					 :17,:18,:19,:20,:21,:22,:23,:24,:25,:26,:27,:28,:29,:30,:31,:32,:33,:34,:35,:36)' USING
+			nt_inb_report_val(i).inv_id,nt_inb_report_val(i). shipment_id,nt_inb_report_val(i). container_no,nt_inb_report_val(i). po_no ,nt_inb_report_val(i). ion ,nt_inb_report_val(i). invoice_no,
+			nt_inb_report_val(i).cost_type_code,nt_inb_report_val(i). cost_type_desc,nt_inb_report_val(i). gl_acct_no,nt_inb_report_val(i). gl_acct_name,nt_inb_report_val(i). cost,
+			nt_inb_report_val(i).currency,nt_inb_report_val(i). invoice_status,nt_inb_report_val(i). creation_date,nt_inb_report_val(i). modification_date ,nt_inb_report_val(i). last_modified_by,nt_inb_report_val(i). invoice_creation_date,
+			nt_inb_report_val(i).invoice_date,nt_inb_report_val(i). processing_status,nt_inb_report_val(i). inv_credit_note_indicator,nt_inb_report_val(i). carrier_code,nt_inb_report_val(i). reference_invoice_no,
+			nt_inb_report_val(i).srv_prvdr_zip,nt_inb_report_val(i). notify_zip,nt_inb_report_val(i). error_message,nt_inb_report_val(i). notes,
+			nt_inb_report_val(i).notify_party_name,nt_inb_report_val(i). calculated_gross_vat_amount,nt_inb_report_val(i). calculated_cost,nt_inb_report_val(i). net_amount_include_tax
+			,nt_inb_report_val(i).invoiced_cost,nt_inb_report_val(i).service_provider_code,
+            nt_inb_report_val(i).is_cancelled_cn,
+            nt_inb_report_val(i).chargeable_days,
+            nt_inb_report_val(i).service_level,
+            nt_inb_report_val(i).service_type;
+			COMMIT;
+			dbms_output.put_line('Running:');
+		EXCEPTION
+				WHEN OTHERS THEN
+					dbms_output.put_line('Error:'||sqlerrm||dbms_utility.format_error_backtrace);
+					NULL;
+		END;
+	END LOOP;
+	CLOSE cur_inb_report;
+
+	pkg_common_util.pr_event_log
+	(
+		p_event_id          => lv_batch_event_id,
+		p_process_id        => gv_process_id,
+		p_proc_name         => lv_batch_proc_name,
+		p_no_of_rec_proce   => lv_count_invoice,
+		p_status            => pkg_common_util.v_status_end,
+		p_error_message      => Case WHEN pi_inv_id IS NOT NULL THEN 'Manually Running: Invoice inv id:'||pi_inv_id ELSE 'Record Details for Start Time:'||pi_start_date_time||' End Time:'||pi_end_date_time END,
+		p_process_name      => gv_interface_name
+	);
+
+EXCEPTION
+	WHEN OTHERS THEN
+		pkg_common_util.pr_error_log
+		(
+			p_event_id        => lv_batch_event_id,
+			p_error_type      => pkg_common_util.v_technical_error,
+			p_error_process   => pkg_common_util.v_inb_err_process_inld,
+			p_log_level       => pkg_common_util.v_error_5,
+			p_log_message     => DBMS_UTILITY.FORMAT_ERROR_BACKTRACE||'--'||SUBSTR(SQLERRM,1,300),--v_err_msg,
+			p_created_by      => gv_interface_name
+		);
+END sp_inb_report_micro_strategy;
+
+--RFC 47
+PROCEDURE sp_inb_rate_report_mstr
+(
+	pi_start_date_time				DATE DEFAULT NULL,
+	pi_end_date_time				DATE DEFAULT NULL,
+	pi_invoked_by					VARCHAR2
+)
+IS
+	--Pass inv id or fetch the modified records after last run completed
+	CURSOR cur_inb_rate_report
+	IS
+	SELECT rate.rates_id rates_key,
+          rate_det.rates_det_id rates_sub_key,
+         (SELECT carrier_code FROM t_carrier c WHERE c.carrier_id=rate.carrier_id) carrier,
+         DECODE(rate.SHIP_MODE_ID,1,'Ocean',2,'Truck',3,'Air',5,'Rail') ship_mode,
+         (SELECT shiptype_code FROM t_shiptype t WHERE t.shiptype_id=rate.shiptype_id) shiptype,
+         (SELECT country_code FROM t_country cc WHERE cc.country_id=rate.discharge_country_id) dest_country,
+         (SELECT location_code FROM t_location_code l WHERE l.location_id=rate.discharge_port_id) dest_port,
+         (SELECT cost_type_desc FROM t_costtype cc WHERE cc.cost_type_id=rate.cost_type_id) cost_type_desc,
+         rate.demurrage_detention,
+         rate.demurrage_detention_storage,
+		 rate.start_date,
+		 rate.end_date,
+		 rate.created_by,
+		 rate.last_modified_by,
+		 rate.CREATION_DATE,
+		 rate.MODIFICATION_DATE,
+         rate_det.unit_type,
+		 rate_det.container_type,
+         rate_det.range_from,
+		 rate_det.range_to,
+         (SELECT currency FROM t_currency cc WHERE cc.currency_id=rate_det.currency_id) currency,
+         rate_det.unit_rate, rate.active_status,
+         (SELECT service_level FROM t_inb_service_level WHERE service_level_id=rate.service_level_id) service_level,
+         (SELECT service_type FROM t_inb_service_type WHERE service_type_id =rate.service_type_id) service_type,
+         (SELECT country_code FROM t_country WHERE country_id=rate.origin_country_id) origin_country,
+         (SELECT location_code FROM t_location_code WHERE location_id=rate.port_loading_id) Origin_port,
+         (SELECT country_code FROM t_country WHERE country_id=rate.final_dest_country_id) Final_dest_country,
+         (SELECT location_code FROM t_location_code WHERE location_id=rate.final_dest_id) Final_dest_port,
+         (SELECT country_code FROM t_country WHERE country_id=rate.dest_railramp_cntry_id) Dest_RailRamp_country,
+         (SELECT location_code FROM t_location_code WHERE location_id=rate.dest_railramp_port_id) Dest_RailRamp_port,
+         (SELECT country_code FROM t_country WHERE country_id=rate.origin_factory_country_id) Origin_Factory_country,
+         (SELECT location_code FROM t_location_code WHERE location_id=rate.origin_factory_port_id) Origin_Factory_port,
+         rate_det.free_days Free_days
+         FROM t_inb_rates rate,t_inb_rates_details rate_det
+         WHERE rate.rates_id=rate_det.rates_id
+         AND ((rate.modification_date BETWEEN pi_start_date_time AND pi_end_date_time)
+              OR
+              (rate.creation_date BETWEEN pi_start_date_time AND pi_end_date_time))
+         AND rate.COST_TYPE_ID IN (18,19,21,22,23);
+
+	TYPE nt_inb_rate_report IS TABLE OF cur_inb_rate_report%ROWTYPE;
+	nt_inb_rate_report_val	nt_inb_rate_report;
+
+
+	CURSOR cur_inb_rate_report_exist
+	IS
+	SELECT rowid rowids
+	FROM  t_inb_rate_report rep
+	WHERE EXISTS (SELECT 1 FROM t_inb_rates rate
+    WHERE ( rate.modification_date BETWEEN pi_start_date_time AND pi_end_date_time)
+	AND rate.rates_id=rep.rates_key);
+
+	TYPE nt_inb_rate_report_exist IS TABLE OF 	cur_inb_rate_report_exist%ROWTYPE;
+	nt_inb_rate_report_exist_val				nt_inb_rate_report_exist;
+
+    ex_dml_error EXCEPTION;
+	lv_batch_event_id  NUMBER:= sq_event_id.NEXTVAL;
+	lv_batch_proc_name				VARCHAR2(30):='sp_inb_rate_report_mstr';
+	lv_count						NUMBER:=0;
+    l_error_count  NUMBER;
+BEGIN
+	--Process Begin
+
+	gv_process_id:=NVL(gv_process_id,sq_job_id.NEXTVAL);
+
+	pkg_common_util.pr_event_log
+	(
+		p_event_id          => lv_batch_event_id,
+		p_process_id        => gv_process_id,
+		p_proc_name         => lv_batch_proc_name,
+		p_no_of_rec_proce   => 0,
+		p_status            => pkg_common_util.v_status_start,
+		p_process_name      => gv_interface_name
+	);
+
+	OPEN cur_inb_rate_report_exist;
+	LOOP
+
+		FETCH cur_inb_rate_report_exist BULK COLLECT INTO nt_inb_rate_report_exist_val LIMIT 1000;
+		EXIT WHEN nt_inb_rate_report_exist_val.COUNT =0;
+		lv_count:=lv_count+nt_inb_rate_report_exist_val.COUNT;
+
+		pkg_common_util.pr_event_log
+		(
+			p_event_id          => lv_batch_event_id,
+			p_process_id        => gv_process_id,
+			p_proc_name         => lv_batch_proc_name,
+			p_no_of_rec_proce   => lv_count,
+			p_status            => 'In-process',
+			p_error_message      => 'Deleting Record Details for Start Time:'||pi_start_date_time||' End Time:'||pi_end_date_time,
+			p_process_name      => gv_interface_name
+		);
+
+		BEGIN
+			FORALL i IN nt_inb_rate_report_exist_val.FIRST..nt_inb_rate_report_exist_val.COUNT SAVE EXCEPTIONS
+			EXECUTE IMMEDIATE 'DELETE t_inb_report WHERE rowid=:1' USING nt_inb_rate_report_exist_val(i).rowids;
+			COMMIT;
+		EXCEPTION
+			WHEN OTHERS THEN
+				NULL;
+		END;
+	END LOOP;
+	CLOSE cur_inb_rate_report_exist;
+
+	OPEN cur_inb_rate_report;
+	LOOP
+		FETCH cur_inb_rate_report BULK COLLECT INTO nt_inb_rate_report_val LIMIT 100;
+		EXIT WHEN nt_inb_rate_report_val.COUNT =0;
+		lv_count:=lv_count+nt_inb_rate_report_val.COUNT;
+
+		pkg_common_util.pr_event_log
+		(
+			p_event_id          => lv_batch_event_id,
+			p_process_id        => gv_process_id,
+			p_proc_name         => lv_batch_proc_name,
+			p_no_of_rec_proce   => lv_count,
+			p_status            => 'In-process',
+			p_error_message      => 'Inserting Record Details for Start Time:'||pi_start_date_time||' End Time:'||pi_end_date_time ,
+			p_process_name      => gv_interface_name
+		);
+
+		BEGIN
+            dbms_output.put_line('Entered into loop');
+			FOR i IN nt_inb_rate_report_val.FIRST..nt_inb_rate_report_val.COUNT --SAVE EXCEPTIONS
+            LOOP
+			EXECUTE IMMEDIATE 'INSERT INTO t_inb_rate_report
+			                  (
+								RATES_KEY,
+                                RATES_SUB_KEY,
+                                CARRIER,
+                                SHIP_MODE,
+                                SHIPTYPE,
+                                DEST_COUNTRY,
+                                DEST_PORT,
+                                COST_TYPE_DESC,
+                                DEMURRAGE_DETENTION,
+                                DEMURRAGE_DETENTION_STORAGE,
+                                START_DATE,
+                                END_DATE,
+                                CREATED_BY,
+                                LAST_MODIFIED_BY,
+                                CREATION_DATE,
+                                MODIFICATION_DATE,
+                                UNIT_TYPE,
+                                CONTAINER_TYPE,
+                                RANGE_FROM,
+                                RANGE_TO,
+                                CURRENCY,
+                                UNIT_RATE,
+                                ACTIVE_STATUS,
+                                SERVICE_LEVEL,
+                                SERVICE_TYPE,
+                                ORIGIN_COUNTRY, 
+                                ORIGIN_PORT,
+                                FINAL_DEST_COUNTRY,
+                                FINAL_DEST_PORT,
+                                DEST_RAILRAMP_COUNTRY,
+                                DEST_RAILRAMP_PORT,
+                                ORIGIN_FACTORY_COUNTRY,
+                                ORIGIN_FACTORY_PORT,
+                                FREE_DAYS
+			                   )
+                               VALUES
+                               (:1,:2,:3,:4,:5,:6,:7,:8,:9,:10,:11,:12,:13,:14,:15,:16,:17,:18,:19,:20,:21,:22,:23,:24,:25,:26,:27,:28,:29,:30,:31,:32,:33,:34)'
+                               USING
+                               nt_inb_rate_report_val(i).RATES_KEY,
+                               nt_inb_rate_report_val(i).RATES_SUB_KEY,
+                               nt_inb_rate_report_val(i).CARRIER,
+                               nt_inb_rate_report_val(i).SHIP_MODE,
+                               nt_inb_rate_report_val(i).SHIPTYPE,
+                               nt_inb_rate_report_val(i).DEST_COUNTRY,
+                               nt_inb_rate_report_val(i).DEST_PORT,
+                               nt_inb_rate_report_val(i).COST_TYPE_DESC,
+                               nt_inb_rate_report_val(i).DEMURRAGE_DETENTION,
+                               nt_inb_rate_report_val(i).DEMURRAGE_DETENTION_STORAGE,
+                               nt_inb_rate_report_val(i).START_DATE,
+                               nt_inb_rate_report_val(i).END_DATE,
+                               nt_inb_rate_report_val(i).CREATED_BY,
+                               nt_inb_rate_report_val(i).LAST_MODIFIED_BY,
+                               nt_inb_rate_report_val(i).CREATION_DATE,
+                               nt_inb_rate_report_val(i).MODIFICATION_DATE,
+                               nt_inb_rate_report_val(i).UNIT_TYPE,
+                               nt_inb_rate_report_val(i).CONTAINER_TYPE,
+                               nt_inb_rate_report_val(i).RANGE_FROM,
+                               nt_inb_rate_report_val(i).RANGE_TO,
+                               nt_inb_rate_report_val(i).CURRENCY,
+                               nt_inb_rate_report_val(i).UNIT_RATE,
+                               nt_inb_rate_report_val(i).ACTIVE_STATUS,
+                               nt_inb_rate_report_val(i).SERVICE_LEVEL,
+                               nt_inb_rate_report_val(i).SERVICE_TYPE,
+                               nt_inb_rate_report_val(i).ORIGIN_COUNTRY, 
+                               nt_inb_rate_report_val(i).ORIGIN_PORT,
+                               nt_inb_rate_report_val(i).FINAL_DEST_COUNTRY,
+                               nt_inb_rate_report_val(i).FINAL_DEST_PORT,
+                               nt_inb_rate_report_val(i).DEST_RAILRAMP_COUNTRY,
+                               nt_inb_rate_report_val(i).DEST_RAILRAMP_PORT,
+                               nt_inb_rate_report_val(i).ORIGIN_FACTORY_COUNTRY,
+                               nt_inb_rate_report_val(i).ORIGIN_FACTORY_PORT,
+                               nt_inb_rate_report_val(i).FREE_DAYS
+                               ;
+			    COMMIT;
+               END LOOP;
+			dbms_output.put_line('Running:');
+		    EXCEPTION
+				WHEN others THEN
+                 dbms_output.put_line('Error:'||sqlerrm||dbms_utility.format_error_backtrace);
+                 NULL;
+            END;
+	END LOOP;
+	CLOSE cur_inb_rate_report;
+
+	pkg_common_util.pr_event_log
+	(
+		p_event_id          => lv_batch_event_id,
+		p_process_id        => gv_process_id,
+		p_proc_name         => lv_batch_proc_name,
+		p_no_of_rec_proce   => lv_count,
+		p_status            => pkg_common_util.v_status_end,
+		p_error_message      => 'Record Details for Start Time:'||pi_start_date_time||' End Time:'||pi_end_date_time,
+		p_process_name      => gv_interface_name
+	);
+
+EXCEPTION
+	WHEN OTHERS THEN
+		pkg_common_util.pr_error_log
+		(
+			p_event_id        => lv_batch_event_id,
+			p_error_type      => pkg_common_util.v_technical_error,
+			p_error_process   => pkg_common_util.v_inb_err_process_inld,
+			p_log_level       => pkg_common_util.v_error_5,
+			p_log_message     => DBMS_UTILITY.FORMAT_ERROR_BACKTRACE||'--'||SUBSTR(SQLERRM,1,300),--v_err_msg,
+			p_created_by      => gv_interface_name
+		);
+END sp_inb_rate_report_mstr;
+
+--RFC 178
+FUNCTION fn_get_chargeable_days
+(
+	p_cost_type_id       INTEGER,
+	p_ship_mode_id	  	 INTEGER,
+	p_shiptype_id        INTEGER,
+	p_inv_id             INTEGER,
+	p_inv_cont_no		 VARCHAR2,
+	p_inv_bl_no			 VARCHAR2,
+	p_inv_so_no		 	 VARCHAR2,
+	p_shipment_date		 DATE
+)
+RETURN VARCHAR2
+IS
+	p_chargeable_days  	      INTEGER 		:= NULL;
+	v_calcunit_invoice        VARCHAR2(100);
+	v_costtypes_configured    VARCHAR2(500);
+	chargeable_days_relevant  BOOLEAN	:= FALSE;
+BEGIN
+	/*For Ocean - the list of calculation units for which chargeable days are relevant are configured */
+	IF p_ship_mode_id = 1 THEN
+		SELECT KEY_VALUE INTO v_costtypes_configured
+		FROM T_FIA_CONFIG
+		WHERE KEY_CATEGORY = 'FIP_MSTR_INTERFACE' AND KEY_NAME = 'CHARGEABLE_DAYS_CALC_UNITS';
+
+		SELECT CALC_UNITS INTO v_calcunit_invoice
+		FROM T_SHIPTYPE_COSTTYPE_MAPPING 
+		WHERE COST_TYPE_CODE = (SELECT c.COST_TYPE_CODE FROM T_COSTTYPE c WHERE COST_TYPE_ID = p_cost_type_id)
+		AND SHIPTYPE_CODE = (SELECT s.SHIPTYPE_CODE FROM T_SHIPTYPE s WHERE SHIPTYPE_ID = p_shiptype_id)
+		AND P_SHIPMENT_DATE BETWEEN SHPT_DATE_VALID_FROM AND SHPT_DATE_VALID_TO
+		AND ROWNUM = 1;
+
+		IF INSTR(','||v_costtypes_configured||','  , ','||v_calcunit_invoice||',') > 0 THEN
+			chargeable_days_relevant := TRUE;
+		END IF;
+	/*For Air and Truck - the list of cost type ids for which chargeable days are relevant are configured */	
+	ELSIF p_ship_mode_id IN (2,3) THEN
+		SELECT KEY_VALUE INTO v_costtypes_configured
+		FROM T_FIA_CONFIG
+		WHERE KEY_CATEGORY = 'FIP_MSTR_INTERFACE' AND KEY_NAME = 'CHARGEABLE_DAYS_COSTTYPE_IDs';
+
+		IF INSTR(','||v_costtypes_configured||','  , ','||p_cost_type_id||',') > 0 THEN
+			chargeable_days_relevant := TRUE;
+		END IF;		
+	END IF;
+
+	IF chargeable_days_relevant = TRUE THEN
+		SELECT CHARGEABLE_dAYS INTO p_chargeable_days
+        FROM  (select chargeable_days from t_inb_inv_cont_line_item  cont
+               where cont.inv_id = p_inv_id  
+               and cont.container_no = p_inv_cont_no
+               and cont.cost_type_id = p_cost_type_id
+               UNION
+               select chargeable_days from t_inb_inv_bl_line_item  bl
+               where bl.inv_id = p_inv_id  
+               and bl.bl_no = p_inv_bl_no
+               and bl.cost_type_id = p_cost_type_id
+               UNION
+               select chargeable_days from t_inb_inv_so_line_item  so
+               where so.inv_id = p_inv_id  
+               and so.so_no = p_inv_so_no
+               and so.cost_type_id = p_cost_type_id
+              );
+	END IF;
+	RETURN p_chargeable_days;
+	EXCEPTION WHEN OTHERS THEN
+		DBMS_OUTPUT.PUT_LINE('Exception in fn_get_chargeable_days '||SQLERRM);
+	RETURN p_chargeable_days;
+END fn_get_chargeable_days ;
+
+
+END pkg_inb_report_posting;

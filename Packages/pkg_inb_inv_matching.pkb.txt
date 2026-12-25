@@ -1,0 +1,3281 @@
+create or replace PACKAGE BODY pkg_inb_inv_matching
+IS
+/*-----------------------------------------------------------------------------
+	NAME:       fn_tolerance_check
+	PURPOSE:    In this function is used to check the tolerance of invoice cost
+				and calculated cost
+	REVISIONS:
+	VER            DATE                   AUTHOR             DESCRIPTION
+------------------------------------------------------------------------------
+	1.0        10/DEC/2015               Naresh           Created this Package.
+-----------------------------------------------------------------------------*/
+FUNCTION fn_tolerance_check
+(
+	pi_actual_inv_cost					IN	NUMBER,
+	pi_calculated_inv_cost				IN	NUMBER,
+	pi_shiptype_id						IN	NUMBER,
+	pi_carrier_id						IN	NUMBER,
+	pi_currency_id						IN 	NUMBER,
+	po_tolerance_val					OUT VARCHAR2
+) RETURN NUMBER
+IS
+		lv_proc_name			VARCHAR2(100):=gv_proc_name||'.FN_TOLERANCE_CHECK';
+		lv_err_msg				VARCHAR2(2000);
+		lv_neg_val				NUMBER;
+		lv_pos_val				NUMBER;
+		lv_value				NUMBER;
+		lv_sql_query			VARCHAR2(2000);
+BEGIN
+		--Tolerance Calculation for absolute and Percentage values against invoice cost and calculated cost
+		/*
+					Percentage					Absolute Value				Result
+					Neg		  Positive          Neg		  Positive        Neg	Positive
+					5%         6%                60        100
+			1000    50	       60                60        100             50      60
+
+					5%          6%				 30         100
+			1000    50          60				 30         100            30 		50
+
+			This Function will return
+			0  -- Value with in the tolerance
+			1  -- Out of Tolarence
+
+		*/
+		-- SELECT  ROUND(LEAST(ABS(0.01*negative_tolerance*pi_calculated_inv_cost),
+				-- ABS(negative_tolerance_abs)),2),
+				-- ROUND(LEAST(ABS(0.01*positive_tolerance*pi_calculated_inv_cost),
+				-- ABS(positive_tolerance_abs)),2)
+				-- INTO
+				-- lv_neg_val,
+				-- lv_pos_val
+		-- FROM    t_tolerance s
+		-- WHERE   s.shiptype_id		= pi_shiptype_id
+				-- AND s.carrier_id	= pi_carrier_id
+				-- AND s.active_status = pkg_common_util.v_y_status
+				-- AND s.warehouse_id IS NULL
+				-- AND s.inb_outb_id = pkg_common_util.g_inb_outb_id
+				-- AND s.currency_id = pi_currency_id
+				-- ;
+				--pi_calculated_inv_cost pi_shiptype_id
+
+		--<<WAVE2 Requirement >>----
+		lv_sql_query:='SELECT  ROUND(LEAST(ABS(0.01*negative_tolerance*:1),
+				ABS(negative_tolerance_abs)),2),
+				ROUND(LEAST(ABS(0.01*positive_tolerance*:2),
+				ABS(positive_tolerance_abs)),2)
+		FROM    t_tolerance s
+		WHERE   s.shiptype_id		= :3
+				AND s.carrier_id	= :4
+				AND s.active_status = :5
+				AND s.warehouse_id IS NULL
+				AND s.inb_outb_id = :6
+				AND s.currency_id = :7';
+
+		EXECUTE IMMEDIATE 	lv_sql_query INTO lv_neg_val,lv_pos_val USING pi_calculated_inv_cost,pi_calculated_inv_cost,pi_shiptype_id,pi_carrier_id,pkg_common_util.v_y_status,pkg_common_util.g_inb_outb_id,pi_currency_id;
+
+
+		--Considering which field has min value among percentage and absolute values
+		--It will return the value like -50/+60 USD , -50/+50 IND etc
+		/* IF pi_actual_inv_cost - lv_neg_val <= pi_calculated_inv_cost AND
+		   pi_actual_inv_cost + lv_pos_val >= pi_calculated_inv_cost */
+
+		--Now we are comparing deviation of invoice cost and calculated cost
+		/*
+			Invoiced cost   Calculated cost  Deviation  +value   -value  Condition
+			1000			1400				-400	  5		  1066     5 >= -400 AND -400>=-1066 ---True
+			1400			1000				 400      5       1066     5 >=  400 AND  400>=-1066 ---False
+			1400			EMPTY																	 ---False
+		*/
+		IF 	 lv_pos_val >= (pi_actual_inv_cost - pi_calculated_inv_cost)
+			 AND  (pi_actual_inv_cost - pi_calculated_inv_cost) >= -lv_neg_val
+		THEN
+			po_tolerance_val:='-'||lv_neg_val||'/+'||lv_pos_val;
+			RETURN 0;
+		ELSE
+			po_tolerance_val:='-'||lv_neg_val||'/+'||lv_pos_val;
+			RETURN 1;
+		END IF;
+
+		RETURN 0;
+EXCEPTION
+	WHEN OTHERS THEN
+		po_tolerance_val:=NULL;
+		RETURN 1;
+END FN_TOLERANCE_CHECK;
+
+/*-----------------------------------------------------------------------------
+	NAME:       fn_currency_symbol
+	PURPOSE:    This function is used to return currency symbol or description
+				based on parameter type
+				S--Symbol
+				D--Description
+	REVISIONS:
+	VER            DATE                   AUTHOR             DESCRIPTION
+------------------------------------------------------------------------------
+	1.0        10/DEC/2015               Naresh           Created this Package.
+-----------------------------------------------------------------------------*/
+FUNCTION fn_currency_symbol
+(
+	pi_currency_id				IN	NUMBER,
+	pi_type						IN	VARCHAR2 DEFAULT 'S' --SYMBOL D--Description
+) RETURN VARCHAR2
+IS
+		lv_currency_val		VARCHAR2(10);
+BEGIN
+	--This function will return value based on type . If pi_type is S then currency
+	--Symbol will return otherwise currency description will return
+	SELECT	DECODE(pi_type,'S',currency,currency_description) INTO lv_currency_val
+	FROM	t_currency
+	WHERE	currency_id = pi_currency_id;
+
+	RETURN lv_currency_val;
+
+EXCEPTION
+		WHEN OTHERS THEN
+			RETURN NULL;
+END fn_currency_symbol;
+
+/*-----------------------------------------------------------------------------
+	NAME:       fn_cost_types_matching_chk
+	PURPOSE:    This function is used to return 0 or 1 or 2
+				0 Means all cost types have auto approval status
+				1 Means some of cost types have manual approval status
+				2 Problem inside the function (Ultimately we are treated as manual approval
+	REVISIONS:
+	VER            DATE                   AUTHOR             DESCRIPTION
+------------------------------------------------------------------------------
+	1.0        10/DEC/2015               Naresh           Created this Package.
+-----------------------------------------------------------------------------*/
+FUNCTION fn_cost_types_matching_chk
+(
+		pi_shiptype_id					IN	t_inb_invoice.shiptype_id%TYPE,
+		pi_invoice_no					IN	t_inb_invoice.invoice_no%TYPE,
+		pi_carrier_id					IN	t_inb_invoice.carrier_id%TYPE,
+		pi_approval_costtype_check		IN  VARCHAR2 DEFAULT 'N',
+		pi_inv_id						IN  t_inb_invoice.inv_id%TYPE --CR98
+) RETURN NUMBER
+IS
+		lv_count						NUMBER;
+		lv_approval_count				NUMBER;
+BEGIN
+		/*
+			Below Query will return no of cost types having auto approval status.
+
+			Here we are checking all cost types of particular invoice of container line / BL line tables
+
+			--For particular ship type id we have 10 records (Both container and BL)
+			  Among them only 5 records have auto approval status.
+			  From Line items we have 4 cost types and checking against (cost match subquery). If 4 records have
+			  auto approval then we will consider all cost types related to particular invoice is eligible. If any one
+			  of the cost type has manual then it should not eligible for auto approval.
+
+			--If cost type is created but forgot to add in t_inb_cost_matching_approval table then also
+			  cost type check is failed because we dont know whether we should consider that cost type id as
+			  auto approval status or manual status
+
+			--RFC-202   (22-June-2020)
+			  Approval type is now maintained in T_SHIPTYPE_COSTTYPE_MAPPING table instead of T_INB_COST_MATCHING_APPROVAL table.
+			  This is to maintain different approval types for different tender periods.
+
+		*/
+
+		IF pi_approval_costtype_check ='N' THEN
+			--CR
+			SELECT COUNT(1) no_of_lines_items,
+				   COUNT(CASE WHEN cost_match.approval='Auto' THEN 1 END) no_lines_auto_approval
+				   INTO
+				   lv_count,
+				   lv_approval_count
+			FROM
+			(
+				SELECT DISTINCT s.cost_type_id, (select cost_type_code from t_costtype c where cost_type_id = s.cost_type_id) cost_type_code,'CTN' verification_data
+				FROM t_inb_inv_cont_line_item s
+				WHERE s.invoice_no  = pi_invoice_no
+					AND s.carrier_id = pi_carrier_id
+					AND s.inv_version = pkg_common_util.v_inb_inv_version_def
+					AND s.active_status = gv_y_flag
+					AND s.inv_id = pi_inv_id
+				UNION ALL
+				SELECT DISTINCT ss.cost_type_id, (select cost_type_code from t_costtype c where cost_type_id = ss.cost_type_id) cost_type_code,'BOL'
+				FROM t_inb_inv_bl_line_item ss
+				WHERE ss.invoice_no     = pi_invoice_no
+					  AND ss.carrier_id = pi_carrier_id
+					  AND ss.inv_version = pkg_common_util.v_inb_inv_version_def
+					  AND ss.active_status = gv_y_flag
+					  AND ss.inv_id = pi_inv_id
+				UNION ALL
+				SELECT DISTINCT ss.cost_type_id, (select cost_type_code from t_costtype c where cost_type_id = ss.cost_type_id) cost_type_code,'SO'
+				FROM t_inb_inv_so_line_item ss
+				WHERE ss.invoice_no     = pi_invoice_no
+					  AND ss.carrier_id = pi_carrier_id
+					  AND ss.inv_version = pkg_common_util.v_inb_inv_version_def
+					  AND ss.active_status = gv_y_flag
+					  AND ss.inv_id = pi_inv_id
+			) inv_lines,
+			(
+				SELECT scm.cont_bl_level,scm.cost_type_code,scm.approval
+				FROM  t_shiptype_costtype_mapping scm
+				WHERE active_status = pkg_common_util.v_y_status
+				AND scm.shiptype_code = (SELECT SHIPTYPE_CODE FROM T_SHIPTYPE WHERE SHIPTYPE_ID = pi_shiptype_id)
+				AND (SELECT NVL(SHIPMENT_DATE,pkg_common_util.v_start_date_new_ocean_tender) FROM T_INB_INVOICE WHERE INV_ID = pi_inv_id)
+					 BETWEEN scm.shpt_date_valid_from and scm.shpt_date_valid_to
+			) cost_match
+			WHERE inv_lines.cost_type_code = cost_match.cost_type_code(+)
+				  AND inv_lines.verification_data = cost_match.cont_bl_level(+);
+
+		ELSIF pi_approval_costtype_check = 'Y' THEN
+			SELECT COUNT(1) no_of_lines_items,
+				   COUNT(CASE WHEN cost_match.approval='Auto' THEN 1 END) no_lines_auto_approval
+				   INTO
+				   lv_count,
+				   lv_approval_count
+			FROM
+			(
+				SELECT DISTINCT s.cost_type_id, (select cost_type_code from t_costtype c where cost_type_id = s.cost_type_id) cost_type_code,'CTN' verification_data
+				FROM t_inb_inv_cont_line_item s
+				WHERE s.invoice_no  = pi_invoice_no
+					AND s.carrier_id = pi_carrier_id
+					AND s.inv_version = pkg_common_util.v_inb_inv_version_def
+					AND s.active_status = gv_y_flag
+					AND s.inv_id = pi_inv_id
+				UNION ALL
+				SELECT DISTINCT ss.cost_type_id, (select cost_type_code from t_costtype c where cost_type_id = ss.cost_type_id) cost_type_code,'BOL'
+				FROM t_inb_inv_bl_line_item ss
+				WHERE ss.invoice_no     = pi_invoice_no
+					  AND ss.carrier_id = pi_carrier_id
+					  AND ss.inv_version = pkg_common_util.v_inb_inv_version_def
+					  AND ss.active_status = gv_y_flag
+					  AND ss.inv_id = pi_inv_id
+				UNION ALL
+				SELECT DISTINCT ss.cost_type_id, (select cost_type_code from t_costtype c where cost_type_id = ss.cost_type_id) cost_type_code,'SO'
+				FROM t_inb_inv_so_line_item ss
+				WHERE ss.invoice_no     = pi_invoice_no
+					  AND ss.carrier_id = pi_carrier_id
+					  AND ss.inv_version = pkg_common_util.v_inb_inv_version_def
+					  AND ss.active_status = gv_y_flag
+					  AND ss.inv_id = pi_inv_id
+			) inv_lines,
+			(
+				SELECT scm.cont_bl_level,scm.cost_type_code,scm.approval
+				FROM  t_shiptype_costtype_mapping scm
+				WHERE active_status = pkg_common_util.v_y_status
+				AND scm.shiptype_code = (SELECT SHIPTYPE_CODE FROM T_SHIPTYPE WHERE SHIPTYPE_ID = pi_shiptype_id)
+				AND (SELECT NVL(SHIPMENT_DATE,pkg_common_util.v_start_date_new_ocean_tender) FROM T_INB_INVOICE WHERE INV_ID = pi_inv_id)
+					 BETWEEN scm.shpt_date_valid_from and scm.shpt_date_valid_to
+			) cost_match
+			WHERE inv_lines.cost_type_code = cost_match.cost_type_code(+)
+				  AND inv_lines.verification_data = cost_match.cont_bl_level(+)
+				  AND NOT EXISTS (
+				  SELECT cost_type_id,cost_type_desc
+				  FROM   t_costtype cc
+				  WHERE  cc.is_over_cal_and_validation='Y'
+						 AND cc.cost_type_id = inv_lines.cost_type_id);
+		ELSIF pi_approval_costtype_check = 'C' THEN
+			SELECT COUNT(1) INTO lv_count
+			FROM
+			(
+				SELECT 1
+				FROM t_inb_inv_cont_line_item s
+				WHERE s.invoice_no  = pi_invoice_no
+					AND s.carrier_id = pi_carrier_id
+					AND s.inv_version = pkg_common_util.v_inb_inv_version_def
+					AND s.active_status = gv_y_flag
+					AND s.inv_id = pi_inv_id
+					AND s.calculated_cost IS NULL
+				UNION ALL
+				SELECT 1
+				FROM t_inb_inv_bl_line_item ss
+				WHERE ss.invoice_no     = pi_invoice_no
+					  AND ss.carrier_id = pi_carrier_id
+					  AND ss.inv_version = pkg_common_util.v_inb_inv_version_def
+					  AND ss.active_status = gv_y_flag
+					  AND ss.inv_id = pi_inv_id
+					  AND ss.calculated_cost IS NULL
+				UNION ALL
+				SELECT 1
+				FROM t_inb_inv_so_line_item ss
+				WHERE ss.invoice_no     = pi_invoice_no
+					  AND ss.carrier_id = pi_carrier_id
+					  AND ss.inv_version = pkg_common_util.v_inb_inv_version_def
+					  AND ss.active_status = gv_y_flag
+					  AND ss.inv_id = pi_inv_id
+					  AND ss.calculated_cost IS NULL
+			);
+
+		END IF;
+
+		--Auto Approvals
+		IF pi_approval_costtype_check IN ('Y','N') THEN
+			IF lv_count = lv_approval_count THEN
+				RETURN 0;
+			ELSE
+			-- Manual Approvals
+				RETURN 1;
+			END IF;
+		ELSIF pi_approval_costtype_check='C' THEN
+			--No cost without calculated cost null
+			IF lv_count = 0 THEN
+				RETURN 0;
+			ELSE
+			-- Manual Approvals
+				RETURN 1;
+			END IF;
+		END IF;
+
+EXCEPTION
+		WHEN OTHERS THEN
+			RETURN 2;
+END fn_cost_types_matching_chk;
+
+/*-----------------------------------------------------------------------------
+	NAME:       sp_inb_inv_matching_main
+	PURPOSE:    In this procedure we are doing invoice cost matching process.
+				During Cost Matching process we are using some of parameters
+				and there respective values
+				  eg: lv_torelance_status T (With in the Tolerance)
+				                          N (No Tolerance checking)
+										  Y (Out of Tolerance)
+                      lv_approval_status  A (Auto Approval for all cost types)
+                                          M (Some of Cost types are Manual Mode)
+	REVISIONS:
+	VER            DATE                   AUTHOR             DESCRIPTION
+------------------------------------------------------------------------------
+	1.0        10/DEC/2015               Naresh           Created this Package.
+-----------------------------------------------------------------------------*/
+PROCEDURE sp_inb_inv_matching_main
+(
+	pi_job_id							IN 	NUMBER
+)
+IS
+	lv_proc_name				VARCHAR2(100):='SP_INB_INV_MATCHING_MAIN';
+	lv_no_of_rec_proces     	NUMBER:= 0;
+	lv_event_id             	NUMBER:= sq_event_id.NEXTVAL;
+	lv_last_modified_by 		VARCHAR2(100):= gv_proc_name;
+	lv_process_id 				NUMBER:= pi_job_id ;
+	lv_err_msg					VARCHAR2(2000);
+	lv_count					NUMBER;
+	lt_bulk_matching_rec  		lntt_inv_match_rec;
+	--Status Updation Purpose
+	lt_bulk_matching_rec1  		lntt_inv_match_rec;
+	--Notification Purpose
+	lt_bulk_matching_rec2		lntt_inv_match_rec;
+
+	--Saving Bulk Collect Exceptions
+	le_dml_errors 				EXCEPTION;
+    PRAGMA exception_init(le_dml_errors, -24381);
+	lv_error_count				NUMBER;
+
+	TYPE lr_failed_invoice IS RECORD
+	(
+		lr_invoice_no			varchar2(40),
+		lr_carrier_id			number,
+		lr_inv_id				number
+	);
+
+	TYPE lt_failed_invoice IS TABLE OF lr_failed_invoice;
+
+	lntt_failed_invoice lt_failed_invoice:=lt_failed_invoice();
+	lv_failed_count		NUMBER:=0;
+	lv_error_idx		NUMBER;
+
+	--CR61.1 start
+	v_linked_invs_processed	boolean := FALSE;
+	lnkd_inv_nos 			type_array_varchar;
+	lnkd_inv_nos_approved	type_array_varchar;
+	lnkd_inv_nos_assg_disp	type_array_varchar;
+	v_linked_inv_status 	NUMBER;
+	v_rec_count				NUMBER := 0;
+	v_link_inv_count		NUMBER := 0;
+	v_linked_inv_query_string	VARCHAR2(1000);
+	v_lnkd_inv_notes_string	VARCHAR2(1000) := '';
+	--CR61.1 end
+    l_invoice_status VARCHAR2(100);
+BEGIN
+	pkg_common_util.pr_event_log
+	(
+		p_event_id           => lv_event_id,
+		p_process_id         => lv_process_id,
+		p_proc_name          => lv_proc_name,
+		p_no_of_rec_proce    => lv_no_of_rec_proces,
+		p_status             => pkg_common_util.v_status_start,
+		p_process_name       => gv_proc_name,
+		p_last_modified_by   => lv_last_modified_by
+	);
+
+	EXECUTE IMMEDIATE 'TRUNCATE TABLE t_global_inv_cost_match_temp';
+
+	EXECUTE IMMEDIATE 'ALTER SESSION ENABLE PARALLEL DML';
+     dbms_output.put_line('Job_id :');
+     dbms_output.put_line('Job_id :'||pi_job_id);
+	--Getting the data from TABLE Function using pipelined concept
+	BEGIN
+		INSERT INTO t_global_inv_cost_match_temp
+		(
+		lr_invoice_no, lr_carrier_id, lr_currency_id, lr_invoiced_cost, lr_master_bl_no,
+				lr_shiptype_id, lr_incoterm_id, lr_shipment_date, lr_invoice_status, lr_calculated_cost,
+				lr_error_status, lr_notification_msg, lr_notification_category,
+				lr_market_user_grp_id,lr_inv_id, lr_rowid,
+				lr_error_message,lr_notes,lr_validation_notes
+		)
+		SELECT /*+parallel(5)*/	lr_invoice_no, lr_carrier_id, lr_currency_id, lr_invoiced_cost, lr_master_bl_no,
+				lr_shiptype_id, lr_incoterm_id, lr_shipment_date, lr_invoice_status, lr_calculated_cost,
+				lr_error_status, lr_notification_msg, lr_notification_category,
+				lr_market_user_grp_id, lr_inv_id, lr_rowid,
+				lr_error_message,lr_notes,lr_validation_notes
+		FROM TABLE
+			 (
+			   pkg_inb_inv_matching.fn_inb_pipelined
+			   (
+				 CURSOR
+				 (SELECT  invoice_no,carrier_id,currency_id,invoiced_cost,
+						master_bl_no,NVL(shiptype_id,pkg_common_util.v_not_applicable_shiptype),incoterm_id,
+						shipment_date,invoice_status,calculated_cost,error_status,
+						NULL,NULL,market_user_grp_id, inv_id,rowid,
+						NULL error_message,
+						NULL notes,
+						NULL validation_notes
+				FROM    t_inb_invoice
+				WHERE   status  = pkg_common_util.v_inb_inv_cost_calc_completed
+						AND active_status = pkg_common_util.v_y_status
+						AND inv_credit_note_indicator =pkg_common_util.v_inv_indicator
+						AND inv_version = pkg_common_util.v_inb_inv_version_def
+						AND job_id = pi_job_id
+						--PRB0053005 Excluding the invoices which are not having PDF from revalidation
+						AND invoice_file_name IS NOT NULL AND invoice_file_path IS NOT NULL
+				)
+			   )
+			);
+
+	EXCEPTION
+		WHEN OTHERS THEN
+			ROLLBACK;
+			lv_err_msg:=SQLCODE||' '||SUBSTR(SQLERRM,1,1500);
+			pkg_common_util.pr_error_log
+			(
+				p_event_id        => lv_event_id,
+				p_error_type      => pkg_common_util.v_technical_error,
+				p_error_process   => pkg_common_util.v_err_process_cstsp,
+				p_log_level       => pkg_common_util.v_error_5,
+				p_log_message     => lv_err_msg,
+				p_created_by      => gv_proc_name||'.'||lv_proc_name
+			);
+	END ;
+	COMMIT;
+
+	--Move the data from Global Temporary Table into Table type collection object (For Invoice Status Updation Purpose)
+	SELECT 	lr_invoice_no, lr_carrier_id, lr_currency_id, lr_invoiced_cost, lr_master_bl_no,
+			lr_shiptype_id, lr_incoterm_id, lr_shipment_date, lr_invoice_status, lr_calculated_cost,
+			lr_error_status, lr_notification_msg, lr_notification_category,lr_market_user_grp_id,
+			lr_inv_id,lr_rowid,lr_error_message,lr_notes,lr_validation_notes
+	BULK COLLECT INTO lt_bulk_matching_rec
+	FROM t_global_inv_cost_match_temp;
+	--Invoice Status Status Update
+	/*
+		We are updating the status based on previous status (i.e. Cost Calculation State) to Invoice Matching Completed Status
+		Notes Column: We are update this column based on message 'Auto-approved as deviation is within tolerance limit '
+					  otherwise keep it as it is.
+		Status      : It is marked as Invoice Matching completed
+		Error Message: We are appending this messages only(Assigned for manual approval due to deviation in total cost/One or more fees are not eligible for auto approval)
+        match_status : 1000 --Invoice is not Matched
+		               1001 --Invoice Matched
+					   1002 --Invoice is Matched with Tolerance
+	*/
+	--CR98
+	BEGIN
+		FORALL i IN 1..lt_bulk_matching_rec.COUNT SAVE EXCEPTIONS
+		UPDATE t_inb_invoice
+		SET	   invoice_status = lt_bulk_matching_rec(i).lr_invoice_status,
+			   --notes          = lt_bulk_matching_rec(i).lr_notes||notes,
+			   status         = pkg_common_util.v_inb_inv_matching_completed,
+			   error_message  = RTRIM(LTRIM(error_message||'|'||lt_bulk_matching_rec(i).lr_error_message,'|'),'|'),
+			   match_status	  = CASE WHEN 	lt_bulk_matching_rec(i).lr_invoiced_cost=lt_bulk_matching_rec(i).lr_calculated_cost THEN 1001
+									 WHEN   lt_bulk_matching_rec(i).lr_invoiced_cost!=lt_bulk_matching_rec(i).lr_calculated_cost
+											AND INSTR(lt_bulk_matching_rec(i).lr_notification_msg,gv_notification_tolerance)>0 THEN 1002 ELSE 1000 END,
+			   last_modified_by =gv_proc_name,
+			   modification_date = SYSDATE,
+			   validation_notes  = RTRIM(LTRIM(validation_notes||'|'||lt_bulk_matching_rec(i).lr_notes||'|'||lt_bulk_matching_rec(i).lr_validation_notes,'|'),'|')
+		WHERE  rowid = lt_bulk_matching_rec(i).lr_rowid
+		       AND inv_id = lt_bulk_matching_rec(i).lr_inv_id;
+		/*
+		FORALL i IN 1..lt_bulk_matching_rec.COUNT SAVE EXCEPTIONS
+		UPDATE t_inb_invoice
+		SET	   invoice_status = lt_bulk_matching_rec(i).lr_invoice_status,
+			   notes          = CASE WHEN INSTR(lt_bulk_matching_rec(i).lr_notification_msg,gv_notification_tolerance)>0 THEN lt_bulk_matching_rec(i).lr_notification_msg
+									 WHEN INSTR(lt_bulk_matching_rec(i).lr_notification_msg,gv_override_costtypes_match)>0 THEN lt_bulk_matching_rec(i).lr_notification_msg
+									 WHEN INSTR(lt_bulk_matching_rec(i).lr_notification_msg,'Rate not found for OnCarriage with both final destination and MOT') >0 THEN lt_bulk_matching_rec(i).lr_notification_msg
+									 WHEN INSTR(lt_bulk_matching_rec(i).lr_notification_msg,'Already invoiced with approved invoices') >0 THEN lt_bulk_matching_rec(i).lr_notification_msg
+									 ELSE notes END,
+			   status         = pkg_common_util.v_inb_inv_matching_completed,
+			   error_message  = CASE WHEN lt_bulk_matching_rec(i).lr_notification_msg IN (gv_notification_cost_type_diff)
+			                              OR INSTR(lt_bulk_matching_rec(i).lr_notification_msg,gv_max_invoice_override)>0
+										  THEN RTRIM(LTRIM(error_message||'|'||lt_bulk_matching_rec(i).lr_notification_msg,'|'),'|') ELSE error_message END,
+			   match_status	  = CASE WHEN 	lt_bulk_matching_rec(i).lr_invoiced_cost=lt_bulk_matching_rec(i).lr_calculated_cost THEN 1001
+									 WHEN   lt_bulk_matching_rec(i).lr_invoiced_cost!=lt_bulk_matching_rec(i).lr_calculated_cost
+											AND INSTR(lt_bulk_matching_rec(i).lr_notification_msg,gv_notification_tolerance)>0 THEN 1002 ELSE 1000 END,
+			   last_modified_by =gv_proc_name,
+			   modification_date = SYSDATE,
+			   validation_notes  = CASE WHEN lt_bulk_matching_rec(i).lr_notification_msg = gv_notification_assign_manual THEN RTRIM(LTRIM(validation_notes||'|'||gv_notification_assign_manual,'|'),'|') ELSE validation_notes END
+		WHERE  rowid = lt_bulk_matching_rec(i).lr_rowid
+		       AND inv_id = lt_bulk_matching_rec(i).lr_inv_id;
+		*/
+			  -- invoice_no     = lt_bulk_matching_rec(i).lr_invoice_no
+			  -- AND carrier_id  = lt_bulk_matching_rec(i).lr_carrier_id
+			  -- AND status      = pkg_common_util.v_inb_inv_cost_calc_completed
+			  -- AND active_status = pkg_common_util.v_y_status
+			  -- AND job_id = pi_job_id;
+		COMMIT;
+    EXCEPTION
+		WHEN le_dml_errors THEN
+			 lv_error_count := SQL%BULK_EXCEPTIONS.COUNT;
+			 lv_failed_count:=lntt_failed_invoice.COUNT;
+
+			 FOR i IN 1..lv_error_count
+			 LOOP
+					lv_failed_count:=lv_failed_count+1;
+					lntt_failed_invoice.EXTEND;
+					lv_error_idx:=SQL%BULK_EXCEPTIONS(i).error_index;
+					lntt_failed_invoice(lv_failed_count).lr_invoice_no := lt_bulk_matching_rec(lv_error_idx).lr_invoice_no;
+					lntt_failed_invoice(lv_failed_count).lr_carrier_id := lt_bulk_matching_rec(lv_error_idx).lr_carrier_id;
+					lntt_failed_invoice(lv_failed_count).lr_inv_id 	   := lt_bulk_matching_rec(lv_error_idx).lr_inv_id;
+
+					lv_err_msg:='Problem During Match Verification Invoice No:'||lntt_failed_invoice(lv_failed_count).lr_invoice_no||
+					            ' Carrier Id:'||lntt_failed_invoice(lv_failed_count).lr_carrier_id ||
+								' Inv Id:'||lntt_failed_invoice(lv_failed_count).lr_inv_id ||
+								' Error Message: ' || SQLERRM(-SQL%BULK_EXCEPTIONS(i).error_code);
+					 pkg_common_util.pr_error_log
+					(
+						p_event_id        => lv_event_id,
+						p_error_type      => pkg_common_util.v_technical_error,
+						p_error_process   => pkg_common_util.v_inb_inv_verf_error_process,
+						p_log_level       => pkg_common_util.v_error_5,
+						p_log_message     => lv_err_msg,
+						p_created_by      => gv_proc_name||'.'||lv_proc_name
+					);
+			 END LOOP;
+    END;
+
+	--CR61.1 Start
+	BEGIN
+	FOR i IN 1..lt_bulk_matching_rec.COUNT LOOP
+		SELECT COUNT(*) INTO v_link_inv_count
+		FROM T_INB_INVOICE_LINKING
+		WHERE ACTIVE_STATUS = pkg_common_util.v_y_status
+		AND (SOURCE_INV_ID = lt_bulk_matching_rec(i).lr_inv_id OR LINKED_INV_ID = lt_bulk_matching_rec(i).lr_inv_id) ;
+
+		IF v_link_inv_count > 0 THEN
+			v_link_inv_status_rec	:= lntt_link_inv_status_rec();
+            v_rec_count				:= 0; --GLC-215
+			v_linked_invs_processed := FALSE;
+			v_lnkd_inv_notes_string	:= '';
+			--CR98
+			v_linked_inv_query_string := 'SELECT INVOICE_NO,CARRIER_ID,INV_ID FROM T_INB_INVOICE inv
+			WHERE inv.INVOICE_STATUS IN (:1,:2,:3,:4)
+			AND inv.ACTIVE_STATUS = ''Y''
+			AND inv.INV_VERSION = 1
+			AND inv.INV_CREDIT_NOTE_INDICATOR = ''00''
+			AND inv.IS_CANCELLED_CN IS NULL
+			AND inv.INV_ID IN (SELECT SOURCE_INV_ID FROM T_INB_INVOICE_LINKING l WHERE l.LINKED_INV_ID = :5 AND ACTIVE_STATUS = ''Y''
+								UNION
+							   SELECT LINKED_INV_ID FROM T_INB_INVOICE_LINKING l WHERE l.SOURCE_INV_ID = :6 AND ACTIVE_STATUS = ''Y''
+							   )';
+
+			EXECUTE IMMEDIATE v_linked_inv_query_string
+			BULK COLLECT INTO lnkd_inv_nos_approved
+			USING pkg_common_util.v_auto_approved_status, pkg_common_util.v_invoice_approved, -1, -1,
+					lt_bulk_matching_rec(i).lr_inv_id, lt_bulk_matching_rec(i).lr_inv_id;
+
+			--DBMS_OUTPUT.PUT_LINE('Scenario-1: No. of linked invoices with Approved/Auto-approved status: '||lnkd_inv_nos_approved.COUNT);
+
+			IF lnkd_inv_nos_approved.COUNT > 0 THEN
+				EXECUTE IMMEDIATE v_linked_inv_query_string
+				BULK COLLECT INTO lnkd_inv_nos_assg_disp
+				USING pkg_common_util.v_assigned_status, pkg_common_util.v_disputed_carrier, pkg_common_util.v_disputed_internal, -1,
+						lt_bulk_matching_rec(i).lr_inv_id, lt_bulk_matching_rec(i).lr_inv_id;
+
+				DBMS_OUTPUT.PUT_LINE('Scenario-1: No. of linked invoices with Assigned/Disputed status: '||lnkd_inv_nos_assg_disp.COUNT);
+
+				FOR idx in 1 .. lnkd_inv_nos_approved.COUNT LOOP
+					v_lnkd_inv_notes_string := v_lnkd_inv_notes_string || ' ' || lnkd_inv_nos_approved(idx).lr_invoice_no || ',';
+				END LOOP;
+				v_lnkd_inv_notes_string := RTRIM(v_lnkd_inv_notes_string, ',');
+				v_lnkd_inv_notes_string := 'Already invoiced with approved invoices ' || v_lnkd_inv_notes_string;
+
+				IF lnkd_inv_nos_assg_disp.COUNT > 0 THEN
+					FOR idx in 1 .. lnkd_inv_nos_assg_disp.COUNT LOOP
+						v_link_inv_status_rec.EXTEND;
+						v_rec_count := v_rec_count + 1;
+						v_link_inv_status_rec(v_rec_count).lr_invoice_no	 :=	lnkd_inv_nos_assg_disp(idx).lr_invoice_no;
+						v_link_inv_status_rec(v_rec_count).lr_invoice_status :=	pkg_common_util.v_cn_auto_requested_status;
+						v_link_inv_status_rec(v_rec_count).lr_invoice_notes	 :=	v_lnkd_inv_notes_string;
+						v_link_inv_status_rec(v_rec_count).lr_inv_id	 	 :=	lnkd_inv_nos_assg_disp(idx).lr_inv_id;
+
+						pkg_load_inbound_invoices.sp_notification_rec_insertion
+						(
+							pi_invoice_no				=> lnkd_inv_nos_assg_disp(idx).lr_invoice_no,
+							pi_carrier_id				=> lt_bulk_matching_rec(i).lr_carrier_id,
+							pi_notification_category	=> pkg_common_util.v_inb_inv_cn_auto_requested,
+							pi_notification_reason		=> v_lnkd_inv_notes_string,
+							pi_market_user_id			=> pkg_load_inbound_invoices.fn_get_carrier_assigned_roleid(lt_bulk_matching_rec(i).lr_carrier_id)
+						);
+					END LOOP;
+				END IF;
+                DBMS_OUTPUT.PUT_LINE('v_cn_auto_requested_status-1');
+				v_link_inv_status_rec.EXTEND;
+				v_rec_count := v_rec_count + 1;
+				v_link_inv_status_rec(v_rec_count).lr_invoice_no	 :=	lt_bulk_matching_rec(i).lr_invoice_no;
+				v_link_inv_status_rec(v_rec_count).lr_invoice_status :=	pkg_common_util.v_cn_auto_requested_status;
+				v_link_inv_status_rec(v_rec_count).lr_invoice_notes	 :=	v_lnkd_inv_notes_string;
+				v_link_inv_status_rec(v_rec_count).lr_inv_id	 	 :=	lt_bulk_matching_rec(i).lr_inv_id;
+				v_linked_invs_processed	:= TRUE;
+
+				pkg_load_inbound_invoices.sp_notification_rec_insertion
+				(
+					pi_invoice_no				=> lt_bulk_matching_rec(i).lr_invoice_no,
+					pi_carrier_id				=> lt_bulk_matching_rec(i).lr_carrier_id,
+					pi_notification_category	=> pkg_common_util.v_inb_inv_cn_auto_requested,
+					pi_notification_reason		=> v_lnkd_inv_notes_string,
+					pi_market_user_id			=> pkg_load_inbound_invoices.fn_get_carrier_assigned_roleid(lt_bulk_matching_rec(i).lr_carrier_id)
+				);
+			END IF;
+
+			IF v_linked_invs_processed = FALSE THEN
+				EXECUTE IMMEDIATE v_linked_inv_query_string
+				BULK COLLECT INTO lnkd_inv_nos
+				USING pkg_common_util.v_cn_requested_status, pkg_common_util.v_cn_auto_requested_status, -1, -1,
+						lt_bulk_matching_rec(i).lr_inv_id, lt_bulk_matching_rec(i).lr_inv_id;
+
+				DBMS_OUTPUT.PUT_LINE('Scenario-2:: No. of linked invoices with CN (Auto) Requested status is: '||lnkd_inv_nos.COUNT);
+
+				IF lnkd_inv_nos.COUNT > 0 THEN
+
+					FOR idx in 1 .. lnkd_inv_nos.COUNT LOOP
+						v_lnkd_inv_notes_string := v_lnkd_inv_notes_string || ' ' || lnkd_inv_nos(idx).lr_invoice_no || ',';
+					END LOOP;
+					v_lnkd_inv_notes_string := RTRIM(v_lnkd_inv_notes_string, ',');
+					v_lnkd_inv_notes_string := ' Existing invoices ' || v_lnkd_inv_notes_string || ' in CN Requested status';
+
+					v_link_inv_status_rec.EXTEND;
+					v_rec_count := v_rec_count + 1;
+					v_link_inv_status_rec(v_rec_count).lr_invoice_no	 :=	lt_bulk_matching_rec(i).lr_invoice_no;
+					v_link_inv_status_rec(v_rec_count).lr_invoice_status :=	pkg_common_util.v_assigned_status;
+					--v_link_inv_status_rec(v_rec_count).lr_invoice_notes	 :=	lv_final_status || '|' || v_lnkd_inv_notes_string;
+					v_link_inv_status_rec(v_rec_count).lr_invoice_notes	 :=	v_lnkd_inv_notes_string;   /*PRB0048750*/
+					v_link_inv_status_rec(v_rec_count).lr_market_user_grp_id :=	5;
+					v_link_inv_status_rec(v_rec_count).lr_inv_id 		 :=	lt_bulk_matching_rec(i).lr_inv_id;
+					v_linked_invs_processed := TRUE;
+
+				END IF;
+			END IF;
+
+			IF v_linked_invs_processed = FALSE THEN
+				IF lt_bulk_matching_rec(i).lr_invoice_status = pkg_common_util.v_auto_approved_status THEN   --Processed and Correct
+					DBMS_OUTPUT.PUT_LINE('Scenario-3a:: This invoice '||lt_bulk_matching_rec(i).lr_invoice_no ||' is processed and correct');
+					EXECUTE IMMEDIATE v_linked_inv_query_string
+					BULK COLLECT INTO lnkd_inv_nos_assg_disp
+					USING pkg_common_util.v_assigned_status, pkg_common_util.v_disputed_carrier, pkg_common_util.v_disputed_internal, -1,
+						lt_bulk_matching_rec(i).lr_inv_id, lt_bulk_matching_rec(i).lr_inv_id;
+					DBMS_OUTPUT.PUT_LINE('Scenario-3a:: No. of linked invoices in Assigned/Disputed status are: '||lnkd_inv_nos_assg_disp.COUNT);
+					FOR idx IN 1 .. lnkd_inv_nos_assg_disp.COUNT LOOP
+						v_link_inv_status_rec.EXTEND;
+						v_rec_count := v_rec_count + 1;
+						v_link_inv_status_rec(v_rec_count).lr_invoice_no	 :=	lnkd_inv_nos_assg_disp(idx).lr_invoice_no;
+						v_link_inv_status_rec(v_rec_count).lr_invoice_status :=	pkg_common_util.v_cn_auto_requested_status;
+						v_link_inv_status_rec(v_rec_count).lr_invoice_notes	 :=	' Already invoiced with linked approved invoice: '|| lt_bulk_matching_rec(i).lr_invoice_no ;
+						v_link_inv_status_rec(v_rec_count).lr_inv_id	 	 :=	lnkd_inv_nos_assg_disp(idx).lr_inv_id;
+
+						pkg_load_inbound_invoices.sp_notification_rec_insertion
+						(
+							pi_invoice_no				=> lnkd_inv_nos_assg_disp(idx).lr_invoice_no,
+							pi_carrier_id				=> lt_bulk_matching_rec(i).lr_carrier_id,
+							pi_notification_category	=> pkg_common_util.v_inb_inv_cn_auto_requested,
+							pi_notification_reason		=> 'Already invoiced with approved invoice: '|| lt_bulk_matching_rec(i).lr_invoice_no,
+							pi_market_user_id			=> pkg_load_inbound_invoices.fn_get_carrier_assigned_roleid(lt_bulk_matching_rec(i).lr_carrier_id)
+						);
+					END LOOP;
+
+					EXECUTE IMMEDIATE v_linked_inv_query_string
+					BULK COLLECT INTO lnkd_inv_nos
+					USING pkg_common_util.v_reject_invoice, -1, -1, -1,
+						lt_bulk_matching_rec(i).lr_inv_id, lt_bulk_matching_rec(i).lr_inv_id;
+
+					DBMS_OUTPUT.PUT_LINE('Scenario-3:: No. of linked invoices in Reject status are: '||lnkd_inv_nos.COUNT);
+
+					FOR idx IN 1 .. lnkd_inv_nos.COUNT LOOP
+						v_link_inv_status_rec.EXTEND;
+						v_rec_count := v_rec_count + 1;
+						v_link_inv_status_rec(v_rec_count).lr_invoice_no	 :=	lnkd_inv_nos(idx).lr_invoice_no;
+						v_link_inv_status_rec(v_rec_count).lr_invoice_status :=	pkg_common_util.v_reject_invoice;
+						v_link_inv_status_rec(v_rec_count).lr_invoice_notes	 :=	' Already invoiced with: '|| lt_bulk_matching_rec(i).lr_invoice_no ;
+						v_link_inv_status_rec(v_rec_count).lr_inv_id	 	 :=	lnkd_inv_nos(idx).lr_inv_id;
+					END LOOP;
+
+				ELSE	--Processed and Incorrect
+					--DBMS_OUTPUT.PUT_LINE('Scenario-3b:: Processed and incorrect');
+					EXECUTE IMMEDIATE v_linked_inv_query_string
+					BULK COLLECT INTO lnkd_inv_nos
+					USING pkg_common_util.v_assigned_status, pkg_common_util.v_disputed_internal, pkg_common_util.v_disputed_carrier,
+					pkg_common_util.v_reject_invoice, lt_bulk_matching_rec(i).lr_inv_id, lt_bulk_matching_rec(i).lr_inv_id;
+					--DBMS_OUTPUT.PUT_LINE('Scenario-3b:: No. of linked invoices in Assigned/Disputed/Reject are : '||lnkd_inv_nos.COUNT);
+					IF lnkd_inv_nos.COUNT >0 THEN
+						FOR idx in 1 .. lnkd_inv_nos.COUNT LOOP
+							v_lnkd_inv_notes_string := v_lnkd_inv_notes_string || ' ' || lnkd_inv_nos(idx).lr_invoice_no || ',';
+						END LOOP;
+						v_lnkd_inv_notes_string := RTRIM(v_lnkd_inv_notes_string, ',');
+						v_lnkd_inv_notes_string := 'Already invoiced with existing invoice(s): ' || v_lnkd_inv_notes_string;
+
+						v_link_inv_status_rec.EXTEND;
+						v_rec_count := v_rec_count + 1;
+						v_link_inv_status_rec(v_rec_count).lr_invoice_no	 :=	lt_bulk_matching_rec(i).lr_invoice_no;
+						v_link_inv_status_rec(v_rec_count).lr_invoice_status :=	pkg_common_util.v_assigned_status;
+						--v_link_inv_status_rec(v_rec_count).lr_invoice_notes	 :=	lv_final_status || '|' || v_lnkd_inv_notes_string;
+						v_link_inv_status_rec(v_rec_count).lr_invoice_notes	 :=	v_lnkd_inv_notes_string;
+						v_link_inv_status_rec(v_rec_count).lr_inv_id	     :=	lt_bulk_matching_rec(i).lr_inv_id;
+					END IF;
+				END IF;
+			END IF;
+
+			FORALL idx IN 1..v_link_inv_status_rec.COUNT SAVE EXCEPTIONS
+			UPDATE T_INB_INVOICE
+			SET INVOICE_STATUS = v_link_inv_status_rec(idx).lr_invoice_status,
+						 VALIDATION_NOTES = VALIDATION_NOTES || ' | '|| RTRIM(LTRIM(v_link_inv_status_rec(idx).lr_invoice_notes,'|'),'|'),
+			MARKET_USER_GRP_ID = CASE WHEN v_link_inv_status_rec(idx).lr_market_user_grp_id IS NULL THEN MARKET_USER_GRP_ID ELSE v_link_inv_status_rec(idx).lr_market_user_grp_id END
+			WHERE inv_id = v_link_inv_status_rec(idx).lr_inv_id
+			AND INVOICE_NO = v_link_inv_status_rec(idx).lr_invoice_no
+			AND ACTIVE_STATUS = pkg_common_util.v_y_status
+			AND INV_VERSION = pkg_common_util.v_inb_inv_version_def;
+			COMMIT;
+		END IF;
+
+	END LOOP;
+
+	EXCEPTION
+			WHEN le_dml_errors THEN
+			 lv_error_count := SQL%BULK_EXCEPTIONS.COUNT;
+			 lv_failed_count:=lntt_failed_invoice.COUNT;
+
+			 FOR i IN 1..lv_error_count
+			 LOOP
+					lv_failed_count:=lv_failed_count+1;
+					lntt_failed_invoice.EXTEND;
+					lv_error_idx:=SQL%BULK_EXCEPTIONS(i).error_index;
+					lntt_failed_invoice(lv_failed_count).lr_invoice_no := lt_bulk_matching_rec(lv_error_idx).lr_invoice_no;
+					lntt_failed_invoice(lv_failed_count).lr_carrier_id := lt_bulk_matching_rec(lv_error_idx).lr_carrier_id;
+					lntt_failed_invoice(lv_failed_count).lr_inv_id 	   := lt_bulk_matching_rec(lv_error_idx).lr_inv_id;
+
+					lv_err_msg:='Problem During updating status of linked invoices, Invoice No:'||lntt_failed_invoice(lv_failed_count).lr_invoice_no||
+								' Carrier Id:'||lntt_failed_invoice(lv_failed_count).lr_carrier_id ||
+								' Inv Id:'||lntt_failed_invoice(lv_failed_count).lr_inv_id ||
+								' Error Message: ' || SQLERRM(-SQL%BULK_EXCEPTIONS(i).error_code);
+					 pkg_common_util.pr_error_log
+					(
+						p_event_id        => lv_event_id,
+						p_error_type      => pkg_common_util.v_technical_error,
+						p_error_process   => pkg_common_util.v_inb_inv_verf_error_process,
+						p_log_level       => pkg_common_util.v_error_5,
+						p_log_message     => lv_err_msg,
+						p_created_by      => gv_proc_name||'.'||lv_proc_name
+					);
+				 END LOOP;
+	END;
+	--CR61.1 End
+
+   /*  CR 61.1   Commented the logic of marking invoices as Disputed
+   UPDATE t_inb_invoice inv
+         SET error_status = pkg_common_util.v_y_status,
+             error_message =
+                   LTRIM(error_message
+                || '|'
+                || 'Container or BL are already invoiced','|'),
+             invoice_status = pkg_common_util.v_invoice_disputed
+       WHERE     status = pkg_common_util.v_inb_inv_matching_completed
+             AND active_status = pkg_common_util.v_y_status
+             AND (   EXISTS
+                        (SELECT *
+                           FROM t_inb_inv_bl_line_item bl_item
+                          WHERE     bl_item.inv_id = inv.inv_id
+                               AND  bl_no_costtype_check = pkg_common_util.v_y_status)
+                  OR EXISTS
+                        (SELECT *
+                           FROM t_inb_inv_cont_line_item cont_item
+                          WHERE     cont_item.inv_id = inv.inv_id
+                                AND container_no_costtype_check = pkg_common_util.v_y_status)
+                  OR EXISTS
+                        (SELECT *
+                           FROM t_inb_inv_so_line_item cont_item
+                          WHERE     cont_item.inv_id = inv.inv_id
+                                AND so_no_costtype_check = pkg_common_util.v_y_status)
+								)
+			AND job_id = pi_job_id
+			AND inv_credit_note_indicator = pkg_common_util.v_inv_indicator;
+	COMMIT;
+	*/
+
+	--No of records is successfully processed records minus failed records
+	--lv_no_of_rec_proces:=lt_bulk_matching_rec.COUNT-lntt_failed_invoice.COUNT;
+	lv_no_of_rec_proces:=lt_bulk_matching_rec.COUNT;
+
+	--Deleting the failed invoices from global temporary tables
+	FORALL i IN 1..lntt_failed_invoice.COUNT
+	DELETE t_global_inv_cost_match_temp
+	WHERE lr_invoice_no = lntt_failed_invoice(i).lr_invoice_no
+	      AND lr_carrier_id = lntt_failed_invoice(i).lr_carrier_id
+		  AND lr_inv_id = lntt_failed_invoice(i).lr_inv_id;
+	COMMIT;
+
+	--Notification Messages Insertion Process
+	SELECT 	lr_invoice_no, lr_carrier_id, lr_currency_id, lr_invoiced_cost, lr_master_bl_no,
+			lr_shiptype_id, lr_incoterm_id, lr_shipment_date, lr_invoice_status, lr_calculated_cost,
+			lr_error_status, lr_notification_msg, lr_notification_category,lr_market_user_grp_id,
+			lr_inv_id,lr_rowid,lr_error_message,lr_notes,lr_validation_notes
+	BULK COLLECT INTO lt_bulk_matching_rec1
+	FROM  t_global_inv_cost_match_temp
+	WHERE lr_invoice_status!=pkg_common_util.v_auto_approved_status;
+
+	--Fss Notification Threshold Messages insertion Process --
+	--In this process we used calculated cost field as threshold value for FSS Notifications purpose
+	SELECT lr_invoice_no, lr_carrier_id, lr_currency_id, lr_invoiced_cost,
+	       lr_master_bl_no, lr_shiptype_id, lr_incoterm_id, lr_shipment_date,
+		   lr_invoice_status, tfnt.threshold, lr_error_status,
+		   pkg_common_util.v_inb_inv_fss_threshold, gv_fss_notification_msg,lr_market_user_grp_id,
+		   lr_inv_id,lr_rowid,lr_error_message,lr_notes,lr_validation_notes
+	BULK COLLECT INTO lt_bulk_matching_rec2
+	FROM  t_global_inv_cost_match_temp tgt,
+	      t_fss_notification_threshold tfnt
+	WHERE tfnt.currency_id = tgt.lr_currency_id
+		AND  tgt.lr_invoiced_cost >= threshold
+		AND  tgt.lr_invoice_status=pkg_common_util.v_auto_approved_status;
+
+	--Merging Two Nesting tables into one nested table having notification messages information
+    lt_bulk_matching_rec1:=lt_bulk_matching_rec1 MULTISET UNION ALL lt_bulk_matching_rec2;
+
+	lntt_failed_invoice:=NULL;
+
+	--Notification Insertion
+	BEGIN
+		FORALL i IN 1..lt_bulk_matching_rec1.COUNT SAVE EXCEPTIONS
+		INSERT INTO t_inb_notifications(
+			msg_id, notification_category, invoice_no, carrier,
+			created_date, notification_reason, email_flag,invoiced_cost, fss_threshold,market_user_grp_id)
+			VALUES(seq_inb_notifications.NEXTVAL,lt_bulk_matching_rec1(i).lr_notification_category,
+			   lt_bulk_matching_rec1(i).lr_invoice_no,fn_get_common_description(lt_bulk_matching_rec1(i).lr_carrier_id,'CARRIER'),
+			   sysdate,lt_bulk_matching_rec1(i).lr_notification_msg,pkg_common_util.v_n_status,
+			   CASE WHEN lt_bulk_matching_rec1(i).lr_notification_category=pkg_common_util.v_inb_inv_fss_threshold THEN
+			   lt_bulk_matching_rec1(i).lr_invoice_no END,
+			   CASE WHEN lt_bulk_matching_rec1(i).lr_notification_category=pkg_common_util.v_inb_inv_fss_threshold THEN
+			   lt_bulk_matching_rec1(i).lr_calculated_cost END,	lt_bulk_matching_rec1(i).lr_market_user_grp_id
+			   );
+		COMMIT;
+
+    EXCEPTION
+		WHEN le_dml_errors THEN
+			 lv_error_count := SQL%BULK_EXCEPTIONS.count;
+			 lv_failed_count:=lntt_failed_invoice.COUNT;
+
+			 FOR i IN 1..lv_error_count
+			 LOOP
+					lv_failed_count:=lv_failed_count+1;
+					lntt_failed_invoice.EXTEND;
+					lv_error_idx:=SQL%BULK_EXCEPTIONS(i).error_index;
+
+					lntt_failed_invoice(lv_failed_count).lr_invoice_no := lt_bulk_matching_rec1(lv_error_idx).lr_invoice_no;
+					lntt_failed_invoice(lv_failed_count).lr_carrier_id := lt_bulk_matching_rec1(lv_error_idx).lr_carrier_id;
+					lntt_failed_invoice(lv_failed_count).lr_inv_id 	   := lt_bulk_matching_rec1(lv_error_idx).lr_inv_id;
+
+					lv_err_msg:='Problem During Notification Message Invoice No:'||lntt_failed_invoice(lv_failed_count).lr_invoice_no||
+					            ' Carrier Id:'||lntt_failed_invoice(lv_failed_count).lr_carrier_id||
+								' Inv Id:'||lntt_failed_invoice(lv_failed_count).lr_inv_id||
+								' Notification Category:'||lt_bulk_matching_rec(lv_error_idx).lr_notification_category||
+								' Notification Reason:'||lt_bulk_matching_rec(lv_error_idx).lr_notification_msg||
+								' Error Message: ' || SQLERRM(-SQL%BULK_EXCEPTIONS(i).error_code);
+
+					pkg_common_util.pr_error_log
+					(
+						p_event_id        => lv_event_id,
+						p_error_type      => pkg_common_util.v_technical_error,
+						p_error_process   => pkg_common_util.v_inb_inv_verf_error_process,
+						p_log_level       => pkg_common_util.v_error_5,
+						p_log_message     => lv_err_msg,
+						p_created_by      => gv_proc_name||'.'||lv_proc_name
+					);
+			 END LOOP;
+    END;
+
+	--Notification to disputed invoices to market users
+	--//6.10.1 Send notification to Carriers
+	/*BEGIN
+		FOR disp IN (SELECT invoice_no,carrier_id,market_user_grp_id
+					 FROM   t_inb_invoice
+					 WHERE  job_id = pi_job_id
+							AND invoice_status = pkg_common_util.v_invoice_disputed
+					)
+		LOOP
+			BEGIN
+
+				pkg_load_inbound_invoices.sp_notification_rec_insertion
+				(
+					pi_invoice_no				=> disp.invoice_no,
+					pi_carrier_id				=> disp.carrier_id,
+					pi_notification_category	=> pkg_common_util.v_inb_inv_dispute_notify_cat,
+					pi_notification_reason		=> pkg_common_util.v_inb_inv_dispute_notify_msg,
+					pi_market_user_id			=> disp.market_user_grp_id
+				);
+
+			EXCEPTION
+				WHEN OTHERS THEN
+					NULL;
+			END;
+
+		END LOOP;
+
+	EXCEPTION
+		WHEN OTHERS THEN
+			NULL;
+	END;*/
+
+	--PO Missing data uploaded records of credit note invoices having been process is_cn_cancelled request check
+	--and update the status from 248,220,245 to 320
+	--<<WAVE2 Requirement >>----
+	UPDATE t_inb_invoice s
+	SET s.status = pkg_common_util.v_inb_inv_matching_completed,
+		s.job_id = pi_job_id
+	WHERE  s.inv_credit_note_indicator = 'ZZ'
+			AND s.status IN ( pkg_common_util.g_po_missing_uploaded,pkg_common_util.g_ion_upd_sts)
+			--PRB0053005 Excluding the invoices which are not having PDF from revalidation
+			AND invoice_file_name IS NOT NULL AND invoice_file_path IS NOT NULL;
+	COMMIT;
+    --dbms_output.put_line('Added : 2 '||pi_job_id);
+	--Moved this calling from cost split to invoice matching --(Problem ticket also raised for this)
+	pkg_cost_split_across_po.sp_credit_note_check(pi_job_id);
+
+	pkg_common_util.pr_event_log
+	(
+		p_event_id           => lv_event_id,
+		p_process_id         => lv_process_id,
+		p_proc_name          => lv_proc_name,
+		p_no_of_rec_proce    => lv_no_of_rec_proces,
+		p_status             => pkg_common_util.v_status_end,
+		p_process_name       => gv_proc_name,
+		p_last_modified_by   => lv_last_modified_by
+	);
+
+EXCEPTION
+	WHEN OTHERS THEN
+		pkg_common_util.pr_error_log
+		(
+			p_event_id        => lv_event_id,
+			p_error_type      => pkg_common_util.v_technical_error,
+			p_error_process   => pkg_common_util.v_inb_inv_verf_error_process,
+			p_log_level       => pkg_common_util.v_error_5,
+			p_log_message     => 'Error Message:'||substr(sqlerrm,1,1000),
+			p_created_by      => gv_proc_name||'.'||lv_proc_name
+		);
+END sp_inb_inv_matching_main;
+
+/*-----------------------------------------------------------------------------
+	NAME:       fn_inb_pipelined
+	PURPOSE:    This function is used to return one row at a time. Improves the
+				Performance of Query.
+					  lv_torelance_status T (With in the Tolerance)
+				                          N (No Tolerance checking)
+										  Y (Out of Tolerance)
+                      lv_approval_status  A (Auto Approval for all cost types)
+                                          M (Some of Cost types are Manual Mode)
+
+	REVISIONS:
+	VER            DATE                   AUTHOR             DESCRIPTION
+------------------------------------------------------------------------------
+	1.0        10/DEC/2015               Naresh           Created this Package.
+-----------------------------------------------------------------------------*/
+FUNCTION fn_inb_pipelined
+(
+	pr_invoice_det					IN	pkg_inb_inv_matching.gfc_inv_match_rec
+) RETURN gntt_inv_match_rec PIPELINED
+IS
+	lo_inv_match_rec go_inv_match_rec:=go_inv_match_rec(NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,
+														NULL,NULL,NULL);
+
+	lt_inv_match_rec_type   pkg_inb_inv_matching.lntt_inv_match_rec;
+	lv_approval_status		VARCHAR2(2);     --For Cost Approval Status
+	lv_final_status			VARCHAR2(1000);   --Final Note
+	lv_torelance_status		VARCHAR2(2);     -- Tolerance Status
+	lv_verification_status	VARCHAR2(2);     -- Verification Status
+	lv_invoice_status		VARCHAR2(2);
+	lv_fss_threshold_val	NUMBER;
+	lv_tolerance_val		VARCHAR2(100);
+	lv_status				NUMBER;
+	lv_override_approval	NUMBER;
+        lv_autoapproval_exp     NUMBER; --RFC 80
+	lv_override_message		VARCHAR2(1000);
+	lv_error_message 		VARCHAR2(1000);
+	lv_notes 				VARCHAR2(1000);
+	lv_validation_notes 	VARCHAR2(1000);
+
+
+	TYPE cont_line_itm_rec IS RECORD
+	(
+		lr_cont_line_itm    t_inb_inv_cont_line_item.cont_lne_itm_id%TYPE,
+		lr_container_no		t_inb_inv_cont_line_item.container_no%TYPE
+	);
+
+	TYPE lntt_cont_line_itm_rec IS TABLE OF cont_line_itm_rec;
+	lv_cont_line_itm_rec	lntt_cont_line_itm_rec;
+
+	lv_no_cost_check		NUMBER;
+
+BEGIN
+
+	LOOP
+		FETCH pr_invoice_det BULK COLLECT INTO lt_inv_match_rec_type LIMIT gv_limit;
+
+        dbms_output.put_line('Inside fn_inb_pipelined | Count : '|| lt_inv_match_rec_type.count);
+		FOR i IN 1..lt_inv_match_rec_type.COUNT
+		LOOP
+			BEGIN
+				lv_invoice_status:=NULL;
+				lv_tolerance_val:= NULL;
+				lv_approval_status   :='A';
+				lv_torelance_status  :='T';
+				lv_verification_status:=NVL(lt_inv_match_rec_type(i).lr_error_status,gv_n_flag);
+				lv_final_status := NULL;
+
+				lv_override_approval:=NULL;
+
+				lv_error_message 		:=NULL;
+				lv_notes 				:=NULL;
+				lv_validation_notes 	:=NULL;
+				lv_no_cost_check		:=NULL;
+
+                lv_autoapproval_exp :=NULL; --RFC 80
+                lv_autoapproval_exp :=fn_autoapproval_exp(pi_inv_id			=> lt_inv_match_rec_type(i).lr_inv_id);   --RFC 80
+
+				lv_override_approval:=fn_get_override_approval
+									(
+										pi_inv_id			=> lt_inv_match_rec_type(i).lr_inv_id,
+										pi_invoiced_cost	=> lt_inv_match_rec_type(i).lr_invoiced_cost,
+										pi_currency_id		=> lt_inv_match_rec_type(i).lr_currency_id,
+										pi_carrier_id		=> lt_inv_match_rec_type(i).lr_carrier_id,
+										pi_shiptype_id		=> lt_inv_match_rec_type(i).lr_shiptype_id,
+										pi_invoice_no		=> lt_inv_match_rec_type(i).lr_invoice_no,
+										po_notes_message	=> lv_override_message
+									);
+
+				dbms_output.put_line(lv_override_approval||' inside '||lv_override_message);
+				--Reaching CR6.25 Auto approval of know cost types
+				IF lv_override_approval = 0 THEN
+					lv_invoice_status:= pkg_common_util.v_auto_approved_status;
+					--lv_final_status  := lv_override_message;
+					lv_notes  := lv_override_message;
+
+				--Reaching CR6.25 Auto approval of know cost types but failed at configured over limit based on currency with amount
+				ELSIF lv_override_approval = 1 AND lv_override_message IS NOT NULL THEN
+					lv_invoice_status	:= pkg_common_util.v_assigned_status;
+					--lv_final_status  	:= lv_override_message;
+					lv_error_message	:= lv_override_message;
+				ELSE
+					--If Invoice cost matches with calculated cost then no need of doing tolerance checking
+					IF lt_inv_match_rec_type(i).lr_invoiced_cost !=lt_inv_match_rec_type(i).lr_calculated_cost THEN
+						--Tolerance Checking
+						/*
+							If the calculated cost and invoice cost is not matched then we will check tolerance check.
+
+							1) If the below function returns 0 then tolerance is within the given limits.
+							2) If the below function returns 1 then tolerance is out of bound. In this case we mark
+							   lv_torelance_status as 'Y'
+
+						*/
+
+						/*RFC-151 Tolerance check is not required at header level for MAEU FCL invoices*/
+						IF(lt_inv_match_rec_type(i).lr_carrier_id = 25 AND lt_inv_match_rec_type(i).lr_shiptype_id = 6 AND lt_inv_match_rec_type(i).lr_error_message LIKE '%Already invoiced with invoices:%') THEN
+							lv_torelance_status:='N';
+						ELSE
+							lv_status := fn_tolerance_check
+									(
+										pi_actual_inv_cost		=> lt_inv_match_rec_type(i).lr_invoiced_cost,
+										pi_calculated_inv_cost	=> lt_inv_match_rec_type(i).lr_calculated_cost,
+										pi_shiptype_id			=> lt_inv_match_rec_type(i).lr_shiptype_id,
+										pi_carrier_id			=> lt_inv_match_rec_type(i).lr_carrier_id,
+										pi_currency_id			=> lt_inv_match_rec_type(i).lr_currency_id,
+										po_tolerance_val		=> lv_tolerance_val
+									);
+
+							IF lv_status!=0 THEN
+								--- Not Met Tolerance Criteria
+								lv_torelance_status:='Y';
+							END IF;
+
+
+							--Getting Tolerance value with currency symbol
+							lv_tolerance_val:=lv_tolerance_val||' '||fn_currency_symbol(lt_inv_match_rec_type(i).lr_currency_id);
+						END IF;
+
+					ELSE
+						--Tolerance Check is not required
+						lv_torelance_status:='N';
+					END IF;
+
+					--dbms_output.put_line('hiddddd:'||lv_tolerance_val||'-'||lv_torelance_status);
+
+					--Costypes checking for approvals
+					/*
+						If the below function returns 0 then we will mark as approval status i.e 'A' auto approval
+						If the below function returns 1 or 2 then we will mark as Manual Approval i.e M
+					*/
+					lv_status:=fn_cost_types_matching_chk
+							   (
+									pi_shiptype_id		=> lt_inv_match_rec_type(i).lr_shiptype_id,
+									pi_invoice_no		=> lt_inv_match_rec_type(i).lr_invoice_no,
+									pi_carrier_id		=> lt_inv_match_rec_type(i).lr_carrier_id,
+									pi_approval_costtype_check => 'N',
+									pi_inv_id		    => lt_inv_match_rec_type(i).lr_inv_id
+							   );
+
+					IF lv_status!=0 THEN
+						--Manual Approval
+						lv_approval_status:='M';
+					END IF;
+                    dbms_output.put_line('->lv_status:'||lv_status||'-'||lv_approval_status);
+					--No rate found cases
+					lv_status:=fn_cost_types_matching_chk
+							   (
+									pi_shiptype_id		=> lt_inv_match_rec_type(i).lr_shiptype_id,
+									pi_invoice_no		=> lt_inv_match_rec_type(i).lr_invoice_no,
+									pi_carrier_id		=> lt_inv_match_rec_type(i).lr_carrier_id,
+									pi_approval_costtype_check => 'C',
+									pi_inv_id		    => lt_inv_match_rec_type(i).lr_inv_id
+							   );
+
+					IF lv_status!=0 THEN
+						--No rate cost types existed
+						lv_no_cost_check:=1;
+					END IF;
+					/*
+					Cost type Eligible for auto approval?	Verification Errors?	Total invoice cost within Tolerance?	Status
+								No								NA						NA									Assigned
+								Yes								Yes						NA									Assigned
+								Yes								No						Yes								 Auto-approved
+								Yes								No						No									Assigned
+					*/
+                     dbms_output.put_line('->lv_status:'||lv_status||'-'||lv_no_cost_check);
+					IF lv_approval_status = gv_m_flag  THEN
+                        IF  lv_autoapproval_exp=0 AND lv_verification_status =gv_n_flag THEN --RFC 80
+                          lv_invoice_status:= pkg_common_util.v_auto_approved_status;
+                        ELSE
+						lv_invoice_status:= pkg_common_util.v_assigned_status;
+						--lv_final_status  := gv_notification_cost_type_diff;
+						lv_error_message  := gv_notification_cost_type_diff;
+
+                        END IF;
+
+					ELSIF lv_approval_status = gv_a_flag AND (lt_inv_match_rec_type(i).lr_calculated_cost IS NULL OR lv_no_cost_check=1) THEN
+						lv_invoice_status:= pkg_common_util.v_assigned_status;
+						--lv_final_status  := gv_notification_cost_type_diff;
+						lv_error_message  := gv_rates_missed;
+
+					ELSIF lt_inv_match_rec_type(i).lr_error_status = gv_y_flag AND lv_approval_status = gv_a_flag THEN
+						lv_invoice_status:= pkg_common_util.v_assigned_status;
+						--lv_final_status	 := gv_notification_no_match;
+						lv_error_message	 := gv_notification_no_match;
+
+					ELSIF lv_approval_status = gv_a_flag AND lt_inv_match_rec_type(i).lr_error_status = gv_n_flag AND lv_torelance_status = gv_n_flag THEN
+						lv_invoice_status:= pkg_common_util.v_auto_approved_status;
+						--lv_final_status  := gv_notification_approved;
+						lv_notes  			:= NULL;--gv_notification_approved;
+
+					ELSIF lv_approval_status = gv_a_flag AND lt_inv_match_rec_type(i).lr_error_status = gv_n_flag AND lv_torelance_status = gv_t_flag THEN
+						lv_invoice_status:= pkg_common_util.v_auto_approved_status;
+						--lv_final_status  := gv_notification_tolerance||lv_tolerance_val;
+						lv_notes  		 := gv_notification_tolerance||lv_tolerance_val;
+
+					ELSIF lv_approval_status = gv_m_flag AND lt_inv_match_rec_type(i).lr_error_status = gv_n_flag AND lv_torelance_status = gv_n_flag THEN
+						lv_invoice_status:= pkg_common_util.v_assigned_status;
+						--lv_final_status  := gv_notification_cost_type_diff;
+						lv_error_message  := gv_notification_cost_type_diff;
+
+					ELSIF lv_approval_status = gv_a_flag AND lt_inv_match_rec_type(i).lr_error_status = gv_n_flag AND lv_torelance_status = gv_y_flag THEN
+						--CR 125
+						--lv_invoice_status:= pkg_common_util.v_assigned_status;
+                        --DBMS_OUTPUT.PUT_LINE('Deviation Case Confirmed');
+						lv_invoice_status:= pkg_common_util.v_cn_auto_requested_status;
+						--lv_final_status	 := gv_notification_assign_manual;
+						lv_validation_notes	 := gv_notification_assign_manual;
+
+					ELSIF lt_inv_match_rec_type(i).lr_error_status = gv_y_flag AND lv_torelance_status IN (gv_n_flag,gv_t_flag) THEN
+						lv_invoice_status:= pkg_common_util.v_assigned_status;
+						--lv_final_status	 := gv_notification_no_match;
+						lv_error_message	 := gv_notification_no_match;
+					END IF;
+				END IF;
+
+				--CR 103 starts
+				--CR98
+				SELECT CONT_LNE_ITM_ID,CONTAINER_NO BULK COLLECT INTO lv_cont_line_itm_rec FROM T_INB_INV_CONT_LINE_ITEM
+				WHERE inv_id = lt_inv_match_rec_type(i).lr_inv_id
+				AND INVOICE_NO = lt_inv_match_rec_type(i).lr_invoice_no AND COST_TYPE_ID = 20
+				AND ERROR_MESSAGE = 'Rate not found for OnCarriage with both final destination and transport mode';
+
+				IF(lv_cont_line_itm_rec.COUNT > 0) THEN
+					/*
+					IF(INSTR(lv_final_status,gv_notification_tolerance)>0 OR INSTR(lv_final_status,gv_override_costtypes_match)>0) THEN
+						lv_final_status	 := lv_final_status || '. Rate not found for OnCarriage with both final destination and MOT for container number(s) ';
+					ELSE
+						lv_final_status := 'Rate not found for OnCarriage with both final destination and MOT for container number(s) ';
+					END IF;
+					*/
+					lv_notes	 := lv_notes || '. Rate not found for OnCarriage with both final destination and MOT for container number(s) ';
+
+					FOR idx IN 1 .. lv_cont_line_itm_rec.COUNT LOOP
+					UPDATE T_INB_INV_CONT_LINE_ITEM SET ERROR_STATUS = 'N', ERROR_MESSAGE = '' WHERE CONT_LNE_ITM_ID = lv_cont_line_itm_rec(idx).lr_cont_line_itm;
+					--lv_final_status	 := lv_final_status || lv_cont_line_itm_rec(idx).lr_container_no || ', ';
+					lv_notes	 := lv_notes || lv_cont_line_itm_rec(idx).lr_container_no || ', ';
+					END LOOP;
+					--lv_final_status	 := lv_final_status || ' but found valid entries with invoiced rate for each container.';
+					lv_notes	 := lv_notes || ' but found valid entries with invoiced rate for each container.';
+				END IF;
+				--CR 103 ends
+
+
+			EXCEPTION
+				WHEN OTHERS THEN
+					NULL;
+			END ;
+
+			lo_inv_match_rec.lr_invoice_no	 	:= lt_inv_match_rec_type(i).lr_invoice_no;
+			lo_inv_match_rec.lr_carrier_id		:= lt_inv_match_rec_type(i).lr_carrier_id;
+			lo_inv_match_rec.lr_currency_id		:= lt_inv_match_rec_type(i).lr_currency_id;
+			lo_inv_match_rec.lr_invoiced_cost	:= lt_inv_match_rec_type(i).lr_invoiced_cost;
+			lo_inv_match_rec.lr_master_bl_no	:= lt_inv_match_rec_type(i).lr_master_bl_no;
+			lo_inv_match_rec.lr_shiptype_id		:= lt_inv_match_rec_type(i).lr_shiptype_id;
+			lo_inv_match_rec.lr_incoterm_id		:= lt_inv_match_rec_type(i).lr_incoterm_id;
+			lo_inv_match_rec.lr_shipment_date	:= lt_inv_match_rec_type(i).lr_shipment_date;
+			lo_inv_match_rec.lr_invoice_status	:= lv_invoice_status;
+			lo_inv_match_rec.lr_calculated_cost	:= lt_inv_match_rec_type(i).lr_calculated_cost;
+			--lo_inv_match_rec.lr_error_status	:= CASE WHEN pkg_common_util.v_auto_approved_status=lv_invoice_status THEN 'N' ELSE 'Y' END;
+			--lo_inv_match_rec.lr_notification_msg:= lv_final_status;
+			lo_inv_match_rec.lr_notification_msg:= SUBSTR(lv_error_message||' '||lv_notes||' '||lv_validation_notes,1,1000);
+			lo_inv_match_rec.lr_notification_category:=CASE WHEN lv_invoice_status!=pkg_common_util.v_auto_approved_status THEN pkg_common_util.v_inb_inv_matching_failed END;
+			lo_inv_match_rec.lr_market_user_grp_id:=lt_inv_match_rec_type(i).lr_market_user_grp_id;
+			lo_inv_match_rec.lr_inv_id           :=lt_inv_match_rec_type(i).lr_inv_id;
+			lo_inv_match_rec.lr_rowid            :=lt_inv_match_rec_type(i).lr_rowid;
+
+			lo_inv_match_rec.lr_error_message    :=REPLACE(lv_error_message,gv_notification_no_match,'');
+			lo_inv_match_rec.lr_notes            :=lv_notes;
+			lo_inv_match_rec.lr_validation_notes :=lv_validation_notes;
+			PIPE ROW(lo_inv_match_rec);
+
+		END LOOP;
+
+		EXIT WHEN pr_invoice_det%NOTFOUND;
+
+	END LOOP;
+
+    CLOSE pr_invoice_det;
+
+    RETURN ;
+
+EXCEPTION
+	WHEN OTHERS THEN
+		dbms_output.put_line('Erorr:'||sqlerrm);
+		NULL;
+END fn_inb_pipelined;
+
+FUNCTION fn_get_override_approval
+(
+	pi_inv_id						IN NUMBER,
+	pi_invoiced_cost				IN NUMBER,
+	pi_currency_id					IN NUMBER,
+	pi_carrier_id					IN NUMBER,
+	pi_shiptype_id					IN NUMBER,
+	pi_invoice_no					IN VARCHAR2,
+	po_notes_message				OUT VARCHAR2
+) RETURN NUMBER
+IS
+	lv_override_approval				NUMBER;
+	lv_max_invoice_over_cost			NUMBER;
+	lv_cost_approval_cnt				NUMBER;
+	lv_over_cal_message					VARCHAR2(1000);
+	lv_invoice_cost						NUMBER;
+	lv_calculated_cost					NUMBER;
+	lv_cost_over_matching_cnt			NUMBER;
+	lv_status							NUMBER;
+	lv_tolerance_val					VARCHAR2(1000);
+BEGIN
+	--Max invoice cost
+	SELECT  max_invoice_value_for_override INTO lv_max_invoice_over_cost
+	FROM	t_currency
+	WHERE 	currency_id = pi_currency_id;
+
+	--Invoice line items distinct cost types count and if all cost types are over calculation approval then no need to do any validations
+	SELECT CASE WHEN COUNT(line_cost.cost_type_id)=COUNT(CASE WHEN line_cost.cost_type_id=cost_over_approv.cost_type_id THEN 1 END) THEN 0 ELSE 1 END,
+		   TO_CHAR(LISTAGG(cost_type_desc,',') WITHIN GROUP(ORDER BY cost_type_desc)),
+		   SUM(CASE WHEN line_cost.cost_type_id=cost_over_approv.cost_type_id THEN 0 ELSE invoiced_cost END) invoiced_cost,
+		   SUM(CASE WHEN line_cost.cost_type_id=cost_over_approv.cost_type_id THEN 0 ELSE NVL(calculated_cost,0) END) calculated_cost,
+		   COUNT(CASE WHEN line_cost.cost_type_id=cost_over_approv.cost_type_id THEN 1 END) matching_cost_over_approval
+	INTO lv_cost_approval_cnt,lv_over_cal_message,lv_invoice_cost,lv_calculated_cost,lv_cost_over_matching_cnt
+	FROM
+	(
+		SELECT cost_type_id,invoiced_cost,calculated_cost FROM t_inb_inv_bl_line_item WHERE inv_id=pi_inv_id
+		UNION ALL
+		SELECT cost_type_id,invoiced_cost,calculated_cost FROM t_inb_inv_cont_line_item WHERE inv_id=pi_inv_id
+		UNION ALL
+		SELECT cost_type_id,invoiced_cost,calculated_cost FROM t_inb_inv_so_line_item WHERE inv_id=pi_inv_id
+	) line_cost,
+	(
+		SELECT cost_type_id,cost_type_desc
+		FROM   t_costtype
+		WHERE  is_over_cal_and_validation='Y'
+	) cost_over_approv
+	WHERE line_cost.cost_type_id=cost_over_approv.cost_type_id(+);
+
+	IF lv_cost_over_matching_cnt = 0 THEN
+		--No matching approval cost types exist
+		RETURN 1;
+	END IF;
+
+	--dbms_output.put_line(lv_cost_approval_cnt||' '||lv_max_invoice_over_cost||' '||pi_invoiced_cost);
+	--No need to do invoice matching and cost type approval and directly assign if its satisfy
+	IF lv_max_invoice_over_cost IS NOT NULL AND lv_cost_approval_cnt=0 THEN
+		IF pi_invoiced_cost >= lv_max_invoice_over_cost THEN
+			po_notes_message:='<'||lv_over_cal_message||'> is configured for Override Approval but the invoice amount <'||pi_invoiced_cost||'> exceeds the Override Threshold <'||lv_max_invoice_over_cost||'>';
+			RETURN 1;
+		END IF;
+	END IF;
+
+	IF lv_cost_approval_cnt = 0 THEN
+		po_notes_message:='Cost Type <'||lv_over_cal_message||'> is configured to override verification and approval process';
+		RETURN 0;
+	ELSE
+		--Check remaining non approval cost type check...
+		lv_status:=fn_cost_types_matching_chk
+				   (
+						pi_shiptype_id		=> pi_shiptype_id,
+						pi_invoice_no		=> pi_invoice_no,
+						pi_carrier_id		=> pi_carrier_id,
+						pi_approval_costtype_check => 'Y',
+						pi_inv_id			=> pi_inv_id
+				   );
+
+		IF 	lv_status = 1 THEN
+			RETURN 1;
+		END IF;
+
+		lv_status := fn_tolerance_check
+					(
+						pi_actual_inv_cost		=> lv_invoice_cost,
+						pi_calculated_inv_cost	=> lv_calculated_cost,
+						pi_shiptype_id			=> pi_shiptype_id,
+						pi_carrier_id			=> pi_carrier_id,
+						pi_currency_id			=> pi_currency_id,
+						po_tolerance_val		=> lv_tolerance_val
+					);
+
+		IF 	lv_status = 1 THEN
+			RETURN 1;
+		END IF;
+
+		IF lv_max_invoice_over_cost IS NOT NULL THEN
+			IF pi_invoiced_cost >= lv_max_invoice_over_cost THEN
+				po_notes_message:='<'||lv_over_cal_message||'> is configured for Override Approval but the invoice amount <'||pi_invoiced_cost||'> exceeds the Override Threshold <'||lv_max_invoice_over_cost||'>';
+				RETURN 1;
+			END IF;
+		END IF;
+
+		po_notes_message:='Cost Type <'||lv_over_cal_message||'> is configured to override verification and approval process';
+		RETURN 0;
+
+	END IF;
+
+	RETURN 1;
+
+EXCEPTION
+	WHEN OTHERS THEN
+		dbms_output.put_line('Error:'||sqlerrm);
+		RETURN 1;
+END fn_get_override_approval;
+
+
+FUNCTION fn_autoapproval_exp
+(
+  pi_inv_id  IN  t_inb_invoice.inv_id%TYPE
+) RETURN NUMBER
+IS
+   v_count_exp NUMBER;
+   v_dest_ctry_prsnt NUMBER;
+BEGIN
+
+SELECT COUNT(*) INTO v_dest_ctry_prsnt
+FROM t_inb_invoice t_inv, t_inb_cost_destctry t_master
+WHERE t_inv.inv_id = pi_inv_id
+AND INSTR(','||t_master.country||',' , ','||(select country_code from t_country where country_id=t_inv.dest_ctry_id)|| ',')>0;
+
+IF v_dest_ctry_prsnt >0
+THEN
+     SELECT  COUNT(*) INTO v_count_exp
+FROM t_inb_invoice t_inv,
+( SELECT  bl_line.cost_type_id cost_type_id FROM t_inb_inv_bl_line_item bl_line
+            WHERE error_message LIKE '%No calculation Logic exists%'
+            AND bl_line.inv_version=1
+            AND  bl_line.INV_id =pi_inv_id
+            UNION
+            SELECT  cont_line.cost_type_id cost_type_id FROM t_inb_inv_cont_line_item cont_line
+            WHERE error_message LIKE '%No calculation Logic exists%'
+            AND cont_line.inv_version=1
+            AND cont_line.INV_id =pi_inv_id
+            UNION
+            SELECT so_line.cost_type_id cost_type_id FROM t_inb_inv_so_line_item so_line
+            WHERE error_message LIKE '%No calculation Logic exists%'
+            AND so_line.inv_version=1
+            AND so_line.INV_id =pi_inv_id
+            ) line
+WHERE t_inv.inv_version=1
+AND t_inv.active_status='Y'
+AND t_inv.INV_id =pi_inv_id
+AND  NOT EXISTS (
+	 (SELECT 1 FROM t_inb_cost_destctry t_master
+	 WHERE INSTR(','||t_master.country||',' , ','||(select country_code from t_country where country_id=t_inv.dest_ctry_id)|| ',')>0
+	 AND line.cost_type_id=t_master.cost_type_id)
+);
+
+  IF v_count_exp > 0
+  THEN  RETURN 1;
+
+  ELSE
+  RETURN 0;
+
+  END IF;
+
+ELSE RETURN 1;
+
+END IF;
+  EXCEPTION
+                                WHEN OTHERS THEN
+                                dbms_output.put_line('Error:'||sqlerrm);
+                                                RETURN 1;
+
+END fn_autoapproval_exp;
+
+
+/* CR66+69 starts*/
+PROCEDURE pr_invoice_validation
+(
+	p_job_id							IN 	NUMBER
+)
+IS
+	TYPE InvoiceStatusRecType IS RECORD
+	(
+		lr_inv_id				t_inb_invoice.inv_id%TYPE,
+		lr_invoice_no			t_inb_invoice.invoice_no%TYPE,
+		lr_invoice_status		t_inb_invoice.invoice_status%TYPE,
+		lr_invoice_notes		t_inb_invoice.notes%TYPE,
+		lr_error_status			t_inb_invoice.error_status%TYPE,
+		lr_error_message		t_inb_invoice.error_message%TYPE,
+		lr_market_user_grp_id	t_inb_invoice.market_user_grp_id%TYPE,
+		lr_cn_indicator			t_inb_invoice.inv_credit_note_indicator%TYPE
+
+	);
+
+	TYPE InvoiceStatusRecType_tab IS TABLE OF InvoiceStatusRecType;
+	InvoiceStatusRec	InvoiceStatusRecType_tab;
+
+	TYPE InvoiceCostType_Rec IS RECORD
+	(
+		lr_inv_id				t_inb_invoice.inv_id%TYPE,
+		lr_invoice_no			t_inb_invoice.invoice_no%TYPE,
+		lr_cost_type_id			t_inb_inv_cont_line_item.cost_type_id%TYPE,
+		lr_cost_type_code		t_costtype.cost_type_code%TYPE,
+		lr_ship_type_id			t_inb_invoice.shiptype_id%TYPE,
+		lr_ship_type_code		t_shiptype.shiptype_code%TYPE,
+		lr_ship_mode_id			t_inb_invoice.ship_mode_id%TYPE,
+		lr_carrier_id			t_inb_invoice.carrier_id%TYPE,
+		lr_currency_id			t_inb_inv_cont_line_item.currency_id%TYPE,
+		lr_rates_id				t_inb_inv_cont_line_item.rates_id%TYPE,
+		lr_notes				t_inb_invoice.notes%TYPE,
+		lr_inv_so_id			t_inb_inv_so.inv_so_id%TYPE   /* PRB0047687 */
+	);
+
+	TYPE InvoiceCostTypeRec_tab IS TABLE OF InvoiceCostType_Rec;
+	InvoiceCostTypeRec	InvoiceCostTypeRec_tab;
+
+
+	TYPE InvoiceNotification_Rec IS RECORD
+	(
+		lr_invoice_no			t_inb_invoice.invoice_no%TYPE,
+		lr_carrier_id			t_inb_invoice.carrier_id%TYPE,
+		lr_invoice_status		t_inb_invoice.invoice_status%TYPE,
+		lr_notes				t_inb_invoice.validation_notes%TYPE,
+		lr_error_message		t_inb_invoice.error_message%TYPE,
+		lr_market_user_grp_id	t_inb_invoice.market_user_grp_id%TYPE
+	);
+
+	TYPE InvoiceNotification_tab IS TABLE OF InvoiceNotification_Rec;
+	InvoiceNotificationRec	InvoiceNotification_tab;
+
+	--CR98
+	--TYPE InvoiceList_tab IS TABLE OF VARCHAR2(100);
+	TYPE InvoiceList_tab_rec IS RECORD
+	(
+		lr_invoice_no			t_inb_invoice.invoice_no%TYPE,
+		lr_carrier_id			t_inb_invoice.carrier_id%TYPE,
+		lr_inv_id				t_inb_invoice.inv_id%TYPE
+	);
+
+	TYPE InvoiceList_tab IS TABLE OF InvoiceList_tab_rec;
+	InvoiceList			InvoiceList_tab;
+
+	v_rec_count				NUMBER := 0;
+	v_inv_rec_count			NUMBER := 0;
+	v_count					NUMBER;
+	v_edi_code				VARCHAR2(200);
+	v_incoterm_err_msg 		VARCHAR2(80) := 'is not valid for the incoterm';
+	v_lane_not_contracted_msg	VARCHAR2(80) := 'Lane/MOT';
+	v_service_type_err_msg  VARCHAR2(100):='B/L fee at Destination';
+	v_validity_period_msg		VARCHAR2(80) := 'validity period';
+	v_oncarr_inv_not_found		VARCHAR2(50) := 'OnCarriage invoice not found';
+	v_currency_mismatch_msg	VARCHAR2(80) := 'invoice currency';
+	v_already_inv_msg		VARCHAR2(80) := 'Already invoiced with invoices:';
+	v_index					NUMBER;
+	v_edi_invalid_string	VARCHAR2(40) := ';INVALID EDICODES:';
+	v_edi_invalid_code		VARCHAR2(1000);
+	v_pol_port_code			VARCHAR2(50);
+	v_pod_port_code			VARCHAR2(50);
+	v_mcc_port_code			VARCHAR2(50);
+	v_fd_port_code			VARCHAR2(50);
+	v_lane_ports_string		VARCHAR2(150);
+	v_currency_code			VARCHAR2(50);
+	v_invoice_found			BOOLEAN := FALSE;
+	v_invoice_status		NUMBER;
+	v_tolerance_value		VARCHAR2(300);
+	v_tolerance_status		NUMBER;
+	v_status_for_validation	NUMBER := pkg_common_util.v_inb_inv_cost_calc_completed;
+	v_dest_country			VARCHAR2(10);
+
+	lv_event_id             	NUMBER:= sq_event_id.NEXTVAL;
+	lv_process_id 				NUMBER:= p_job_id ;
+	lv_proc_name				VARCHAR2(100):='PR_INVOICE_VALIDATION';
+	lv_last_modified_by 		VARCHAR2(100):= gv_proc_name;
+
+	lv_is_exp_cost				NUMBER;
+	lv_costtype_dspt_intrnl     VARCHAR2(200);--RFC 150
+	v_det_err_msg              VARCHAR2(2000); --Cal cost NULL check
+    inv_container_type         VARCHAR2(50);
+    rate_container_type         VARCHAR2(50);
+    v_inv_msg_error		        VARCHAR2(80);
+    v_invoice_status_temp            NUMBER;
+
+BEGIN
+
+	pkg_common_util.pr_event_log
+	(
+		p_event_id           => lv_event_id,
+		p_process_id         => lv_process_id,
+		p_proc_name          => lv_proc_name,
+		p_no_of_rec_proce    => 0,
+		p_status             => pkg_common_util.v_status_start,
+		p_process_name       => gv_proc_name,
+		p_last_modified_by   => lv_last_modified_by
+	);
+
+	InvoiceStatusRec	:= InvoiceStatusRecType_tab();
+	InvoiceList			:= InvoiceList_tab();
+
+    dbms_output.put_line('IN pr_invoice_validation');
+    --RFC 150
+	--Finding configured cost types which should be updated to Disputed Internal in case rate is not found for them due to validity period
+    SELECT key_value INTO lv_costtype_dspt_intrnl
+    FROM t_fia_config WHERE key_category='COSTTYPES_FOR_DISPUTED_INTERNAL';
+
+	--Moving This validation notes null to Cost calculation Package..... for handling CR115 Error messages
+	/*
+
+	UPDATE T_INB_INVOICE
+	SET VALIDATION_NOTES = NULL
+	WHERE ACTIVE_STATUS = pkg_common_util.v_y_status AND INV_VERSION = pkg_common_util.v_inb_inv_version_def AND JOB_ID = p_job_id;
+
+	COMMIT;
+	*/
+
+	-----------------------------------------------------------------------------------------------------------
+	/* 1) Scenario-21 starts */
+	/* If reference invoice for CN is not available in FIP, assign the invoice to FIP Inbound group */
+
+	BEGIN
+    dbms_output.put_line('Started');
+		EXECUTE IMMEDIATE 'SELECT cn.INV_ID, cn.INVOICE_NO, NULL, NULL, NULL , NULL, NULL, NULL, NULL, NULL, NULL, NULL
+							FROM T_INB_INVOICE cn
+							WHERE ACTIVE_STATUS = :1 AND INV_VERSION = :2 AND INV_CREDIT_NOTE_INDICATOR = :3
+							AND JOB_ID = :4
+							AND NOT EXISTS (SELECT 1 FROM T_INB_INVOICE inv where inv.INVOICE_NO = cn.REFERENCE_INVOICE_NO
+											and inv.active_status = :5 and inv.inv_version = :6
+											and inv.INV_CREDIT_NOTE_INDICATOR = :7)
+							AND INVOICE_FILE_PATH IS NOT NULL
+							AND INVOICE_FILE_NAME IS NOT NULL'
+		BULK COLLECT INTO InvoiceCostTypeRec
+		USING pkg_common_util.v_y_status, pkg_common_util.v_inb_inv_version_def, pkg_common_util.v_credit_note_indicator,
+			  p_job_id, pkg_common_util.v_y_status, pkg_common_util.v_inb_inv_version_def, pkg_common_util.v_inv_indicator;
+
+		FOR idx in 1 .. InvoiceCostTypeRec.COUNT LOOP
+			InvoiceStatusRec.EXTEND;
+			v_rec_count := v_rec_count + 1;
+			InvoiceStatusRec(v_rec_count).lr_inv_id	 		:=	InvoiceCostTypeRec(idx).lr_inv_id;
+			InvoiceStatusRec(v_rec_count).lr_invoice_no	 	:=	InvoiceCostTypeRec(idx).lr_invoice_no;
+			InvoiceStatusRec(v_rec_count).lr_invoice_status :=	pkg_common_util.v_disputed_internal;
+			InvoiceStatusRec(v_rec_count).lr_error_status :=	pkg_common_util.v_y_status;
+			InvoiceStatusRec(v_rec_count).lr_error_message	:=	'Reference Invoice mentioned in Credit Note is not available in FIP';
+			InvoiceStatusRec(v_rec_count).lr_market_user_grp_id	 :=	108;
+			InvoiceStatusRec(v_rec_count).lr_cn_indicator	 :=	pkg_common_util.v_y_status;
+		END LOOP;
+	EXCEPTION WHEN OTHERS THEN
+		DBMS_OUTPUT.PUT_LINE('Exception in scenario-21'||dbms_utility.format_error_backtrace);
+		NULL;
+	END;
+	/* 1) Scenario-21 ends */
+	-----------------------------------------------------------------------------------------------------------
+	/* 3) Scenarios-12----  ON HOLD*/
+	-----------------------------------------------------------------------------------------------------------
+	/* Scenario-6 starts */
+	/* cost type invalid*/
+	BEGIN
+		EXECUTE IMMEDIATE 'SELECT inv.INV_ID, inv.INVOICE_NO, NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,inv.NOTES, NULL
+							FROM T_INB_INVOICE inv WHERE
+							inv.INV_CREDIT_NOTE_INDICATOR = :1 and inv.JOB_ID =:2 and inv.ACTIVE_STATUS = :3
+							AND NOTES LIKE  ''%;INVALID EDICODES:%''
+							AND inv.STATUS = :4
+							AND inv.INVOICE_FILE_PATH IS NOT NULL
+							AND inv.INVOICE_FILE_NAME IS NOT NULL'
+		BULK COLLECT INTO InvoiceCostTypeRec
+		USING 	pkg_common_util.v_inv_indicator, p_job_id, pkg_common_util.v_y_status, v_status_for_validation;
+
+		FOR idx in 1 .. InvoiceCostTypeRec.COUNT LOOP
+			v_index 			:= INSTR (InvoiceCostTypeRec(idx).lr_notes, v_edi_invalid_string);
+			v_edi_invalid_code 	:= SUBSTR(InvoiceCostTypeRec(idx).lr_notes, v_index + length(v_edi_invalid_string));
+			v_edi_invalid_code 	:= SUBSTR(v_edi_invalid_code, 1, INSTR(v_edi_invalid_code, ';') - 1 );
+
+			InvoiceStatusRec.EXTEND;
+			v_rec_count := v_rec_count + 1;
+			InvoiceStatusRec(v_rec_count).lr_inv_id	 		:=	InvoiceCostTypeRec(idx).lr_inv_id;
+			InvoiceStatusRec(v_rec_count).lr_invoice_no	 	:=	InvoiceCostTypeRec(idx).lr_invoice_no;
+			InvoiceStatusRec(v_rec_count).lr_invoice_status :=	pkg_common_util.v_cn_auto_requested_status;
+			InvoiceStatusRec(v_rec_count).lr_invoice_notes	:=	v_edi_invalid_code || ' - cost type not contracted';
+		END LOOP;
+	EXCEPTION WHEN OTHERS THEN
+		DBMS_OUTPUT.PUT_LINE('Exception in scenario-6' ||SQLERRM);
+		NULL;
+	END;
+	/* Scenario-6 ends */
+
+
+	-----------------------------------------------------------------------------------------------------------
+	/*Scenario-11 starts*/
+	/*POL UNLOCODE invalid  */
+	BEGIN
+		EXECUTE IMMEDIATE 'SELECT inv.INV_ID, inv.INVOICE_NO,NULL, NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL, NULL
+							FROM T_INB_INVOICE inv WHERE
+							inv.INV_CREDIT_NOTE_INDICATOR = :1 and JOB_ID = :2
+							AND inv.ACTIVE_STATUS = :3
+							AND EXISTS (SELECT 1 FROM T_LOCATION_CODE l where l.LOCATION_ID = INV.ORIGIN_PORT_ID and l.IS_INVALID_CODE = :4)
+							AND inv.STATUS = :5
+							AND inv.INVOICE_FILE_PATH IS NOT NULL
+							AND inv.INVOICE_FILE_NAME IS NOT NULL'
+		BULK COLLECT INTO InvoiceCostTypeRec
+		USING pkg_common_util.v_inv_indicator, p_job_id, pkg_common_util.v_y_status, pkg_common_util.v_y_status, v_status_for_validation;
+
+		FOR idx in 1 .. InvoiceCostTypeRec.COUNT LOOP
+			BEGIN
+				SELECT l.LOCATION_CODE INTO v_pol_port_code
+				FROM T_LOCATION_CODE l, T_INB_INVOICE inv
+				WHERE l.LOCATION_ID = inv.ORIGIN_PORT_ID
+				AND inv.INV_ID = InvoiceCostTypeRec(idx).lr_inv_id;
+			EXCEPTION WHEN OTHERS THEN
+				NULL;
+			END;
+
+			InvoiceStatusRec.EXTEND;
+			v_rec_count := v_rec_count + 1;
+			InvoiceStatusRec(v_rec_count).lr_inv_id	 		:=	InvoiceCostTypeRec(idx).lr_inv_id;
+			InvoiceStatusRec(v_rec_count).lr_invoice_no	 	:=	InvoiceCostTypeRec(idx).lr_invoice_no;
+			InvoiceStatusRec(v_rec_count).lr_invoice_status :=	pkg_common_util.v_cn_auto_requested_status;
+			InvoiceStatusRec(v_rec_count).lr_invoice_notes	:=	v_pol_port_code || ' - POL UNLOCODE invalid';
+		END LOOP;
+	EXCEPTION WHEN OTHERS THEN
+		DBMS_OUTPUT.PUT_LINE('Exception in scenario-11');
+		NULL;
+	END;
+	/*Scenario-11 ends*/
+
+	-----------------------------------------------------------------------------------------------------------
+	/*Scenario-12 starts*/
+	/*MCC hub UNLOCODE invalid*/
+	BEGIN
+		EXECUTE IMMEDIATE 'SELECT inv.INV_ID, inv.INVOICE_NO,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL, NULL
+							FROM T_INB_INVOICE inv WHERE
+							inv.INV_CREDIT_NOTE_INDICATOR = :1 and JOB_ID = :2
+							AND inv.ACTIVE_STATUS = :3
+							AND EXISTS (SELECT 1 FROM T_LOCATION_CODE l where l.LOCATION_ID = INV.MCC_HUB_ID and l.IS_INVALID_CODE = :4)
+							AND inv.STATUS = :5
+							AND inv.INVOICE_FILE_PATH IS NOT NULL
+							AND inv.INVOICE_FILE_NAME IS NOT NULL'
+		BULK COLLECT INTO InvoiceCostTypeRec
+		USING pkg_common_util.v_inv_indicator, p_job_id, pkg_common_util.v_y_status, pkg_common_util.v_y_status, v_status_for_validation;
+
+		FOR idx in 1 .. InvoiceCostTypeRec.COUNT LOOP
+			BEGIN
+				SELECT l.LOCATION_CODE INTO v_mcc_port_code
+				FROM T_LOCATION_CODE l, T_INB_INVOICE inv
+				WHERE l.LOCATION_ID = inv.MCC_HUB_ID
+				AND inv.INV_ID = InvoiceCostTypeRec(idx).lr_inv_id;
+			EXCEPTION WHEN OTHERS THEN
+				NULL;
+			END;
+			InvoiceStatusRec.EXTEND;
+			v_rec_count := v_rec_count + 1;
+			InvoiceStatusRec(v_rec_count).lr_inv_id	 		:=	InvoiceCostTypeRec(idx).lr_inv_id;
+			InvoiceStatusRec(v_rec_count).lr_invoice_no	 	:=	InvoiceCostTypeRec(idx).lr_invoice_no;
+			InvoiceStatusRec(v_rec_count).lr_invoice_status :=	pkg_common_util.v_cn_auto_requested_status;
+			InvoiceStatusRec(v_rec_count).lr_invoice_notes	:=	v_mcc_port_code || ' -  MCC Hub UNLOCODE invalid';
+		END LOOP;
+	EXCEPTION WHEN OTHERS THEN
+		DBMS_OUTPUT.PUT_LINE('Exception in scenario-12');
+		NULL;
+	END;
+	/*Scenario-12 ends*/
+
+	-----------------------------------------------------------------------------------------------------------
+
+	/*Scenario-13 starts*/
+	/*POD UNLOCODE invalid  */
+	BEGIN
+		EXECUTE IMMEDIATE 'SELECT inv.INV_ID, inv.INVOICE_NO,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL, NULL, NULL
+							FROM T_INB_INVOICE inv WHERE
+							inv.INV_CREDIT_NOTE_INDICATOR = :1 and JOB_ID = :2
+							AND inv.ACTIVE_STATUS = :3
+							AND EXISTS (SELECT 1 FROM T_LOCATION_CODE l where l.LOCATION_ID = inv.DEST_PORT_ID and l.IS_INVALID_CODE = :4)
+							AND inv.STATUS = :5
+							AND inv.INVOICE_FILE_PATH IS NOT NULL
+							AND inv.INVOICE_FILE_NAME IS NOT NULL'
+		BULK COLLECT INTO InvoiceCostTypeRec
+		USING pkg_common_util.v_inv_indicator, p_job_id, pkg_common_util.v_y_status, pkg_common_util.v_y_status, v_status_for_validation;
+
+		FOR idx in 1 .. InvoiceCostTypeRec.COUNT LOOP
+			BEGIN
+				SELECT l.LOCATION_CODE INTO v_pod_port_code
+				FROM T_LOCATION_CODE l, T_INB_INVOICE inv
+				WHERE l.LOCATION_ID = inv.DEST_PORT_ID
+				AND inv.INV_ID = InvoiceCostTypeRec(idx).lr_inv_id;
+			EXCEPTION WHEN OTHERS THEN
+				NULL;
+			END;
+
+			InvoiceStatusRec.EXTEND;
+			v_rec_count := v_rec_count + 1;
+			InvoiceStatusRec(v_rec_count).lr_inv_id	 		:=	InvoiceCostTypeRec(idx).lr_inv_id;
+			InvoiceStatusRec(v_rec_count).lr_invoice_no	 	:=	InvoiceCostTypeRec(idx).lr_invoice_no;
+			InvoiceStatusRec(v_rec_count).lr_invoice_status :=	pkg_common_util.v_cn_auto_requested_status;
+			InvoiceStatusRec(v_rec_count).lr_invoice_notes	:=	v_pod_port_code || ' - POD UNLOCODE invalid';
+		END LOOP;
+	EXCEPTION WHEN OTHERS THEN
+		DBMS_OUTPUT.PUT_LINE('Exception in scenario-13');
+		NULL;
+	END;
+	/*Scenario-13 ends*/
+	-----------------------------------------------------------------------------------------------------------
+	/*Scenario-14 starts*/
+	/*final destination UNLOCODE invalid*/
+	BEGIN
+		EXECUTE IMMEDIATE 'SELECT inv.INV_ID, inv.INVOICE_NO,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL, NULL
+							FROM T_INB_INVOICE inv WHERE
+							inv.INV_CREDIT_NOTE_INDICATOR = :1 and JOB_ID = :2
+							AND inv.ACTIVE_STATUS = :3
+							AND EXISTS (SELECT 1 FROM T_LOCATION_CODE l where l.LOCATION_ID = inv.FINAL_DEST_CITY_ID and l.IS_INVALID_CODE = :4)
+							AND inv.STATUS = :5
+							AND inv.INVOICE_FILE_PATH IS NOT NULL
+							AND inv.INVOICE_FILE_NAME IS NOT NULL'
+		BULK COLLECT INTO InvoiceCostTypeRec
+		USING pkg_common_util.v_inv_indicator, p_job_id, pkg_common_util.v_y_status, pkg_common_util.v_y_status, v_status_for_validation;
+
+		FOR idx in 1 .. InvoiceCostTypeRec.COUNT LOOP
+			BEGIN
+				SELECT l.LOCATION_CODE INTO v_fd_port_code
+				FROM T_LOCATION_CODE l, T_INB_INVOICE inv
+				WHERE l.LOCATION_ID = inv.FINAL_DEST_CITY_ID
+				AND inv.INV_ID = InvoiceCostTypeRec(idx).lr_inv_id;
+			EXCEPTION WHEN OTHERS THEN
+				NULL;
+			END;
+
+			InvoiceStatusRec.EXTEND;
+			v_rec_count := v_rec_count + 1;
+			InvoiceStatusRec(v_rec_count).lr_inv_id	 		:=	InvoiceCostTypeRec(idx).lr_inv_id;
+			InvoiceStatusRec(v_rec_count).lr_invoice_no	 	:=	InvoiceCostTypeRec(idx).lr_invoice_no;
+			InvoiceStatusRec(v_rec_count).lr_invoice_status :=	pkg_common_util.v_cn_auto_requested_status;
+			InvoiceStatusRec(v_rec_count).lr_invoice_notes	:=	v_fd_port_code || ' - Final destination UNLOCODE invalid';
+		END LOOP;
+	EXCEPTION WHEN OTHERS THEN
+		DBMS_OUTPUT.PUT_LINE('Exception in scenario-14');
+		NULL;
+	END;
+
+	--RFC 252 B/L fee destination check with service type CFS/CY
+    BEGIN
+    FOR idx IN (
+    SELECT inv.INV_ID, inv.INVOICE_NO, bl.COST_TYPE_ID, inv.SHIPTYPE_ID, inv.SHIP_MODE_ID, inv.SHIPMENT_DATE, NULL AS INV_SO_ID, NULL AS CONTAINER_NO, bl.BL_NO, NULL AS SO_NO
+								from T_INB_INVOICE inv, T_INB_INV_BL_LINE_ITEM bl
+								where inv.INV_ID = bl.INV_ID and inv.ACTIVE_STATUS = pkg_common_util.v_y_status and bl.ACTIVE_STATUS = pkg_common_util.v_y_status
+								and inv.INV_VERSION = pkg_common_util.v_inb_inv_version_def and bl.INV_VERSION = pkg_common_util.v_inb_inv_version_def
+								and inv.JOB_ID = p_job_id
+								and bl.ERROR_MESSAGE IS NOT NULL and bl.ERROR_MESSAGE LIKE  '%'||v_service_type_err_msg||'%'
+								AND inv.INV_CREDIT_NOTE_INDICATOR = pkg_common_util.v_inv_indicator
+								AND inv.STATUS = v_status_for_validation
+								AND inv.INVOICE_FILE_PATH IS NOT NULL
+								AND inv.INVOICE_FILE_NAME IS NOT NULL
+    )LOOP
+            InvoiceStatusRec.EXTEND;
+			v_rec_count := v_rec_count + 1;
+			InvoiceStatusRec(v_rec_count).lr_inv_id	 		:=	idx.INV_ID;
+			InvoiceStatusRec(v_rec_count).lr_invoice_no	 	:=	idx.INVOICE_NO;
+			InvoiceStatusRec(v_rec_count).lr_invoice_status :=	pkg_common_util.v_cn_auto_requested_status;
+			InvoiceStatusRec(v_rec_count).lr_invoice_notes	:=	'Service type not available for cost type 1144 - B/L fee at Destination';
+
+    END LOOP;
+	END;
+	/*Scenario-14 ends*/
+	-----------------------------------------------------------------------------------------------------------
+	/*Scenario-10 starts*/
+	/*combination of POL / POD / MCC hub / final destination UNLOCODE not set up in FIP*/
+	--CR 137
+    --PRB0054816 --Include Container/BL/SO number in validation notes
+	BEGIN
+				FOR idx IN (    SELECT inv.INV_ID, inv.INVOICE_NO, cont.COST_TYPE_ID,inv.SHIPTYPE_ID, inv.SHIP_MODE_ID, inv.SHIPMENT_DATE, NULL AS INV_SO_ID, cont.CONTAINER_NO, NULL AS BL_NO, NULL AS SO_NO
+								from T_INB_INVOICE inv, T_INB_INV_CONT_LINE_ITEM cont
+								where inv.INV_ID = cont.INV_ID and inv.ACTIVE_STATUS = pkg_common_util.v_y_status and cont.ACTIVE_STATUS = pkg_common_util.v_y_status
+								and inv.INV_VERSION = pkg_common_util.v_inb_inv_version_def and cont.INV_VERSION = pkg_common_util.v_inb_inv_version_def
+								and inv.JOB_ID = p_job_id
+								and cont.ERROR_MESSAGE IS NOT NULL and cont.ERROR_MESSAGE LIKE  '%'||v_lane_not_contracted_msg||'%'
+								AND inv.INV_CREDIT_NOTE_INDICATOR = pkg_common_util.v_inv_indicator
+								AND inv.STATUS = v_status_for_validation
+								AND inv.INVOICE_FILE_PATH IS NOT NULL
+								AND inv.INVOICE_FILE_NAME IS NOT NULL
+								UNION ALL
+								SELECT inv.INV_ID, inv.INVOICE_NO, bl.COST_TYPE_ID, inv.SHIPTYPE_ID, inv.SHIP_MODE_ID, inv.SHIPMENT_DATE, NULL AS INV_SO_ID, NULL AS CONTAINER_NO, bl.BL_NO, NULL AS SO_NO
+								from T_INB_INVOICE inv, T_INB_INV_BL_LINE_ITEM bl
+								where inv.INV_ID = bl.INV_ID and inv.ACTIVE_STATUS = pkg_common_util.v_y_status and bl.ACTIVE_STATUS = pkg_common_util.v_y_status
+								and inv.INV_VERSION = pkg_common_util.v_inb_inv_version_def and bl.INV_VERSION = pkg_common_util.v_inb_inv_version_def
+								and inv.JOB_ID = p_job_id
+								and bl.ERROR_MESSAGE IS NOT NULL and bl.ERROR_MESSAGE LIKE  '%'||v_lane_not_contracted_msg||'%'
+								AND inv.INV_CREDIT_NOTE_INDICATOR = pkg_common_util.v_inv_indicator
+								AND inv.STATUS = v_status_for_validation
+								AND inv.INVOICE_FILE_PATH IS NOT NULL
+								AND inv.INVOICE_FILE_NAME IS NOT NULL
+								UNION ALL
+								SELECT inv.INV_ID, inv.INVOICE_NO, so.COST_TYPE_ID, inv.SHIPTYPE_ID, inv.SHIP_MODE_ID, inv.SHIPMENT_DATE, so.INV_SO_ID, NULL AS CONTAINER_NO, NULL AS BL_NO, so.SO_NO
+								from T_INB_INVOICE inv, T_INB_INV_SO_LINE_ITEM so
+								where inv.INV_ID = so.INV_ID and inv.ACTIVE_STATUS = pkg_common_util.v_y_status and so.ACTIVE_STATUS = pkg_common_util.v_y_status
+								and inv.INV_VERSION = pkg_common_util.v_inb_inv_version_def and so.INV_VERSION = pkg_common_util.v_inb_inv_version_def
+								and inv.JOB_ID = p_job_id
+								and so.ERROR_MESSAGE IS NOT NULL and so.ERROR_MESSAGE LIKE  '%'||v_lane_not_contracted_msg||'%'
+								AND inv.INV_CREDIT_NOTE_INDICATOR = pkg_common_util.v_inv_indicator
+								AND inv.STATUS = v_status_for_validation
+								AND inv.INVOICE_FILE_PATH IS NOT NULL
+								AND inv.INVOICE_FILE_NAME IS NOT NULL
+							) LOOP
+			v_dest_country := NULL;
+			v_pol_port_code := NULL;
+			v_pod_port_code := NULL;
+			v_fd_port_code := NULL;
+			lv_is_exp_cost := NULL;
+			--Country
+			IF idx.COST_TYPE_ID IN (18,19,21,22,23) AND idx.SHIPMENT_DATE < pkg_common_util.v_start_date_new_ocean_tender THEN
+				BEGIN
+					SELECT country_code INTO v_dest_country
+					FROM  t_country cc,t_inb_invoice inv
+					WHERE inv.inv_id =idx.INV_ID
+						  AND inv.dest_ctry_id = cc.country_id;
+				EXCEPTION
+					WHEN OTHERS THEN
+						NULL;
+				END;
+			END IF;
+
+			BEGIN
+				SELECT l.LOCATION_CODE INTO v_pol_port_code
+				FROM T_LOCATION_CODE l, T_INB_INVOICE inv
+				WHERE l.LOCATION_ID = inv.ORIGIN_PORT_ID
+				AND inv.INV_ID = idx.INV_ID;
+			EXCEPTION WHEN OTHERS THEN
+				NULL;
+			END;
+
+			BEGIN
+				SELECT l.LOCATION_CODE INTO v_pod_port_code
+				FROM T_LOCATION_CODE l, T_INB_INVOICE inv
+				WHERE l.LOCATION_ID = inv.DEST_PORT_ID
+				AND inv.INV_ID = idx.INV_ID;
+			EXCEPTION WHEN OTHERS THEN
+				NULL;
+			END;
+
+			BEGIN
+				SELECT l.LOCATION_CODE INTO v_fd_port_code
+				FROM T_LOCATION_CODE l, T_INB_INVOICE inv
+				WHERE l.LOCATION_ID = inv.FINAL_DEST_CITY_ID
+				AND inv.INV_ID = idx.INV_ID;
+			EXCEPTION WHEN OTHERS THEN
+				NULL;
+			END;
+
+			--PRB0047687 fix start
+			IF idx.SHIP_MODE_ID = pkg_common_util.v_truck_shipmode_2 AND v_pol_port_code IS NULL AND v_pod_port_code IS NULL THEN
+				BEGIN
+					SELECT (SELECT LOCATION_CODE FROM T_LOCATION_CODE l WHERE l.LOCATION_ID = so.origin_port_id),
+					(SELECT LOCATION_CODE FROM T_LOCATION_CODE l WHERE l.LOCATION_ID = so.destination_port_id)
+					INTO v_pol_port_code, v_pod_port_code
+					FROM T_INB_INV_SO so
+					WHERE so.ACTIVE_STATUS = pkg_common_util.v_y_status AND so.INV_VERSION = pkg_common_util.v_inb_inv_version_def
+					AND so.INV_SO_ID = idx.INV_SO_ID;
+				EXCEPTION WHEN OTHERS THEN
+					NULL;
+			END;
+			END IF;
+			--PRB0047687 fix end
+             dbms_output.put_line('--> idx.SHIPTYPE_ID '||'-'||idx.SHIPTYPE_ID);
+                      dbms_output.put_line('--> idx.COST_TYPE_ID '||'-'||idx.COST_TYPE_ID);
+                      dbms_output.put_line('--> idx.shipment_date '||'-'||idx.shipment_date);
+			--Populating calculation logic exists exceptional charges error message as well and not assigned to CN Auto requested
+			BEGIN
+				SELECT 1 INTO lv_is_exp_cost
+				FROM t_costtype cc,T_SHIPTYPE_COSTTYPE_MAPPING cshp,t_shiptype ship
+				WHERE cc.cost_type_code=cshp.cost_type_code
+					  AND cshp.shiptype_code=ship.shiptype_code
+					  AND NVL(cshp.is_exp_or_no_cal_costtype,'N')='Y'
+					  AND ship.shiptype_id = NVL(idx.SHIPTYPE_ID,11)
+					  AND cc.cost_type_id   = idx.COST_TYPE_ID
+					  AND idx.shipment_date BETWEEN cshp.shpt_date_valid_from and cshp.shpt_date_valid_to
+					  AND ROWNUM=1 ;
+
+
+
+			EXCEPTION
+				WHEN OTHERS THEN
+					NULL;
+			END;
+
+			v_lane_ports_string := '(' || v_pol_port_code || '-' || v_pod_port_code || '-' || v_fd_port_code
+									|| CASE WHEN v_dest_country IS NOT NULL THEN '-'||v_dest_country END|| ')';
+
+
+			v_edi_code := fn_get_edi_cost_code
+							(
+								p_cost_type_id		=> idx.COST_TYPE_ID,
+								p_shiptype_id		=> NVL(idx.SHIPTYPE_ID,0)
+							);
+
+
+			InvoiceStatusRec.EXTEND;
+			v_rec_count := v_rec_count + 1;
+			InvoiceStatusRec(v_rec_count).lr_inv_id	 		:=	idx.INV_ID;
+			InvoiceStatusRec(v_rec_count).lr_invoice_no	 	:=	idx.INVOICE_NO;
+			InvoiceStatusRec(v_rec_count).lr_invoice_status :=	CASE WHEN idx.COST_TYPE_ID = 12 THEN pkg_common_util.v_assigned_status
+                                                                     WHEN lv_is_exp_cost=1 THEN -1 ELSE pkg_common_util.v_cn_auto_requested_status END;
+			InvoiceStatusRec(v_rec_count).lr_invoice_notes	:=	CASE WHEN idx.COST_TYPE_ID = 20 AND idx.SHIPTYPE_ID = 6
+																		THEN v_edi_code || ' - MOT not contracted ' || v_lane_ports_string || CASE WHEN idx.CONTAINER_NO IS NOT NULL THEN ' for Container: ' || idx.CONTAINER_NO
+																																				   WHEN idx.BL_NO IS NOT NULL THEN ' for BL: ' || idx.BL_NO
+																																				   WHEN idx.SO_NO IS NOT NULL THEN ' for SO: ' || idx.SO_NO
+																																			  END
+																	 ELSE v_edi_code || ' - lane not contracted ' || v_lane_ports_string || CASE WHEN idx.CONTAINER_NO IS NOT NULL THEN ' for Container: ' || idx.CONTAINER_NO
+																																				   WHEN idx.BL_NO IS NOT NULL THEN ' for BL: ' || idx.BL_NO
+																																				   WHEN idx.SO_NO IS NOT NULL THEN ' for SO: ' || idx.SO_NO
+																																			  END
+																END;
+
+            --RFC 258
+            IF idx.COST_TYPE_ID = 12 THEN
+                gv_origin_storage_check := 0;
+                InvoiceStatusRec(v_rec_count).lr_error_message	:= 'One or more cost type is not applicable for Auto approval' ;
+            END IF;
+
+            dbms_output.put_line('--> lv_is_exp_cost '||'-'||lv_is_exp_cost);
+            dbms_output.put_line('--> InvoiceStatusRec(v_rec_count).lr_invoice_status '||' - '||InvoiceStatusRec(v_rec_count).lr_invoice_status);
+			dbms_output.put_line('After : '||InvoiceStatusRec(v_rec_count).lr_invoice_notes||'-'||lv_is_exp_cost);
+		END LOOP;
+	EXCEPTION WHEN OTHERS THEN
+		DBMS_OUTPUT.PUT_LINE('Exception in scenario-10');
+		NULL;
+	END;
+	/*Scenario-10 ends*/
+	-----------------------------------------------------------------------------------------------------------
+
+	/* Scenario-9 starts */
+	/* when invoice contains cost type Inland Trucking, factory code must be the valid one */
+	BEGIN
+		EXECUTE IMMEDIATE 'SELECT inv.INV_ID, inv.INVOICE_NO, cont.COST_TYPE_ID, NULL, inv.SHIPTYPE_ID, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+							FROM T_INB_INVOICE inv, T_INB_INV_CONT_LINE_ITEM cont
+							WHERE inv.INV_ID = cont.INV_ID AND inv.ACTIVE_STATUS = :1 AND inv.INV_VERSION = :2
+							AND cont.ACTIVE_STATUS = :3 AND cont.INV_VERSION = :4
+							AND cont.COST_TYPE_ID = :5
+							AND inv.JOB_ID = :6
+							AND inv.INV_CREDIT_NOTE_INDICATOR = :7
+							AND NOT EXISTS (SELECT 1 FROM T_FACTORY fac WHERE fac.FACTORY_ID = inv.FACTORY_ID )
+							AND inv.STATUS = :8
+							AND inv.INVOICE_FILE_PATH IS NOT NULL
+							AND inv.INVOICE_FILE_NAME IS NOT NULL							'
+		BULK COLLECT INTO InvoiceCostTypeRec
+		USING pkg_common_util.v_y_status, pkg_common_util.v_inb_inv_version_def, pkg_common_util.v_y_status,
+			  pkg_common_util.v_inb_inv_version_def, 1, p_job_id, pkg_common_util.v_inv_indicator, v_status_for_validation			  ;
+
+		FOR idx in 1 .. InvoiceCostTypeRec.COUNT LOOP
+			v_edi_code := fn_get_edi_cost_code
+				(
+					p_cost_type_id		=> InvoiceCostTypeRec(idx).lr_cost_type_id,
+					p_shiptype_id			=> NVL(InvoiceCostTypeRec(idx).lr_ship_type_id,0)
+				);
+			InvoiceStatusRec.EXTEND;
+			v_rec_count := v_rec_count + 1;
+			InvoiceStatusRec(v_rec_count).lr_inv_id	 		:=	InvoiceCostTypeRec(idx).lr_inv_id;
+			InvoiceStatusRec(v_rec_count).lr_invoice_no	 	:=	InvoiceCostTypeRec(idx).lr_invoice_no;
+			InvoiceStatusRec(v_rec_count).lr_invoice_status :=	pkg_common_util.v_disputed_internal;
+			InvoiceStatusRec(v_rec_count).lr_error_status :=	pkg_common_util.v_y_status;
+			InvoiceStatusRec(v_rec_count).lr_error_message :=	v_edi_code || ' - factory code not recognized';
+			InvoiceStatusRec(v_rec_count).lr_market_user_grp_id	 :=	108;
+		END LOOP;
+	EXCEPTION WHEN OTHERS THEN
+		DBMS_OUTPUT.PUT_LINE('Exception in scenario-9');
+		NULL;
+	END;
+	/* Scenario-9 ends */
+	-----------------------------------------------------------------------------------------------------------
+	/* Scenario-2 starts */
+	/* cost type invoiced by incorrect invoicing party  */
+	BEGIN
+		EXECUTE IMMEDIATE 'SELECT INV.INV_ID, INV.INVOICE_NO, CONT.COST_TYPE_ID, NULL, INV.SHIPTYPE_ID, null, NULL,inv.CARRIER_ID , NULL, NULL, NULL, NULL
+							FROM T_INB_INVOICE INV, T_INB_INV_CONT_LINE_ITEM CONT
+							WHERE INV.INV_ID = CONT.INV_ID
+							AND INV.ACTIVE_STATUS = :1 AND INV.INV_VERSION = :2 AND CONT.ACTIVE_STATUS = :3 AND CONT.INV_VERSION = :4
+							AND INV.SHIP_MODE_ID = :5
+							AND INV.JOB_ID = :6
+							AND INV.INV_CREDIT_NOTE_INDICATOR = :7
+							AND inv.STATUS = :8
+							AND inv.INVOICE_FILE_PATH IS NOT NULL
+							AND inv.INVOICE_FILE_NAME IS NOT NULL
+							UNION
+							SELECT INV.INV_ID, INV.INVOICE_NO, BL.COST_TYPE_ID, NULL, INV.SHIPTYPE_ID, null, NULL, inv.CARRIER_ID, NULL, NULL, NULL, NULL
+							FROM T_INB_INVOICE INV, T_INB_INV_BL_LINE_ITEM BL
+							WHERE INV.INV_ID = BL.INV_ID
+							AND INV.ACTIVE_STATUS = :9 AND INV.INV_VERSION = :10 AND BL.ACTIVE_STATUS = :11 AND BL.INV_VERSION = :12
+							AND INV.SHIP_MODE_ID = :13
+							AND INV.JOB_ID = :14 AND INV.INV_CREDIT_NOTE_INDICATOR = :15
+							AND inv.STATUS = :16
+							AND inv.INVOICE_FILE_PATH IS NOT NULL
+							AND inv.INVOICE_FILE_NAME IS NOT NULL'
+		BULK COLLECT INTO InvoiceCostTypeRec
+		USING 	pkg_common_util.v_y_status, pkg_common_util.v_inb_inv_version_def, pkg_common_util.v_y_status,
+				pkg_common_util.v_inb_inv_version_def, pkg_common_util.v_ocean_shipmode_1, p_job_id, pkg_common_util.v_inv_indicator, v_status_for_validation,
+				pkg_common_util.v_y_status, pkg_common_util.v_inb_inv_version_def, pkg_common_util.v_y_status,
+				pkg_common_util.v_inb_inv_version_def, pkg_common_util.v_ocean_shipmode_1, p_job_id, pkg_common_util.v_inv_indicator, v_status_for_validation;
+
+		FOR idx in 1 .. InvoiceCostTypeRec.COUNT LOOP
+			SELECT COUNT(1) INTO v_count
+			FROM T_CARRIER_COSTTYPE_MAP
+			WHERE COST_TYPE_ID = InvoiceCostTypeRec(idx).lr_cost_type_id AND ACTIVE_STATUS = pkg_common_util.v_y_status;
+
+			IF v_count > 0 THEN
+				SELECT COUNT(1) INTO v_count
+				FROM T_CARRIER_COSTTYPE_MAP
+				WHERE COST_TYPE_ID = InvoiceCostTypeRec(idx).lr_cost_type_id
+				AND CARRIER_ID = InvoiceCostTypeRec(idx).lr_carrier_id AND ACTIVE_STATUS = pkg_common_util.v_y_status;
+
+
+				IF v_count = 0 THEN
+
+					v_edi_code := fn_get_edi_cost_code
+								(
+									p_cost_type_id		=> InvoiceCostTypeRec(idx).lr_cost_type_id,
+									p_shiptype_id			=> NVL(InvoiceCostTypeRec(idx).lr_ship_type_id,0)
+								);
+
+					InvoiceStatusRec.EXTEND;
+					v_rec_count := v_rec_count + 1;
+					InvoiceStatusRec(v_rec_count).lr_inv_id	 		:=	InvoiceCostTypeRec(idx).lr_inv_id;
+					InvoiceStatusRec(v_rec_count).lr_invoice_no	 	:=	InvoiceCostTypeRec(idx).lr_invoice_no;
+					InvoiceStatusRec(v_rec_count).lr_invoice_status :=	pkg_common_util.v_cn_auto_requested_status;
+					InvoiceStatusRec(v_rec_count).lr_invoice_notes	:=	v_edi_code || ' - Contract conflict 3PL/carrier';
+				END IF;
+			END IF;
+		END LOOP;
+	EXCEPTION WHEN OTHERS THEN
+		DBMS_OUTPUT.PUT_LINE('Exception in scenario-2'||dbms_utility.format_error_backtrace||sqlerrm);
+		NULL;
+	END;
+	/* Scenario-2 ends */
+
+
+	-----------------------------------------------------------------------------------------------------------
+
+
+	/*Scenario-5 starts */
+	/* cost type not applicable for incoterm */
+	BEGIN
+		EXECUTE IMMEDIATE 'SELECT inv.INV_ID, inv.INVOICE_NO, cont.COST_TYPE_ID, NULL, inv.SHIPTYPE_ID, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+							FROM T_INB_INVOICE inv, T_INB_INV_CONT_LINE_ITEM cont
+							WHERE inv.INV_ID = cont.INV_ID AND inv.ACTIVE_STATUS = :1 AND cont.ACTIVE_STATUS= :2
+							AND inv.INV_VERSION = :3 AND cont.INV_VERSION = :4
+							AND cont.error_message like :5
+							AND inv.JOB_ID = :6 AND inv.INV_CREDIT_NOTE_INDICATOR = :7
+							AND inv.INVOICE_FILE_PATH IS NOT NULL
+							AND inv.INVOICE_FILE_NAME IS NOT NULL
+							UNION ALL
+							SELECT inv.INV_ID, inv.INVOICE_NO, cont.COST_TYPE_ID, NULL, inv.SHIPTYPE_ID, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+							FROM T_INB_INVOICE inv, T_INB_INV_BL_LINE_ITEM cont
+							WHERE inv.INV_ID = cont.INV_ID AND inv.ACTIVE_STATUS = :8 AND cont.ACTIVE_STATUS= :9
+							AND inv.INV_VERSION = :10 AND cont.INV_VERSION = :11
+							AND cont.error_message like :12
+							AND inv.JOB_ID = :13 AND inv.INV_CREDIT_NOTE_INDICATOR = :14
+							AND inv.INVOICE_FILE_PATH IS NOT NULL
+							AND inv.INVOICE_FILE_NAME IS NOT NULL
+							UNION ALL
+							SELECT inv.INV_ID, inv.INVOICE_NO, cont.COST_TYPE_ID, NULL, inv.SHIPTYPE_ID, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+							FROM T_INB_INVOICE inv, T_INB_INV_SO_LINE_ITEM cont
+							WHERE inv.INV_ID = cont.INV_ID AND inv.ACTIVE_STATUS = :15 AND cont.ACTIVE_STATUS= :16
+							AND inv.INV_VERSION = :17 AND cont.INV_VERSION = :18
+							AND cont.error_message like :19
+							AND inv.JOB_ID = :20 AND inv.INV_CREDIT_NOTE_INDICATOR = :21
+							AND inv.INVOICE_FILE_PATH IS NOT NULL
+							AND inv.INVOICE_FILE_NAME IS NOT NULL'
+		BULK COLLECT INTO InvoiceCostTypeRec
+		USING 	pkg_common_util.v_y_status, pkg_common_util.v_y_status, pkg_common_util.v_inb_inv_version_def, pkg_common_util.v_inb_inv_version_def,
+				'%'||v_incoterm_err_msg||'%', p_job_id, pkg_common_util.v_inv_indicator,
+				pkg_common_util.v_y_status, pkg_common_util.v_y_status, pkg_common_util.v_inb_inv_version_def, pkg_common_util.v_inb_inv_version_def,
+				'%'||v_incoterm_err_msg||'%', p_job_id, pkg_common_util.v_inv_indicator,
+				pkg_common_util.v_y_status, pkg_common_util.v_y_status, pkg_common_util.v_inb_inv_version_def, pkg_common_util.v_inb_inv_version_def,
+				'%'||v_incoterm_err_msg||'%', p_job_id, pkg_common_util.v_inv_indicator;
+
+		FOR idx in 1 .. InvoiceCostTypeRec.COUNT LOOP
+
+			v_edi_code := fn_get_edi_cost_code
+							(
+								p_cost_type_id		=> InvoiceCostTypeRec(idx).lr_cost_type_id,
+								p_shiptype_id			=> NVL(InvoiceCostTypeRec(idx).lr_ship_type_id,0)
+							);
+
+			InvoiceStatusRec.EXTEND;
+			v_rec_count := v_rec_count + 1;
+			InvoiceStatusRec(v_rec_count).lr_inv_id	 		:=	InvoiceCostTypeRec(idx).lr_inv_id;
+			InvoiceStatusRec(v_rec_count).lr_invoice_no	 	:=	InvoiceCostTypeRec(idx).lr_invoice_no;
+			InvoiceStatusRec(v_rec_count).lr_invoice_status :=	pkg_common_util.v_cn_auto_requested_status;
+			InvoiceStatusRec(v_rec_count).lr_invoice_notes	:=	v_edi_code || ' - cost type not applicable for incoterm';
+		END LOOP;
+	EXCEPTION WHEN OTHERS THEN
+		DBMS_OUTPUT.PUT_LINE('Exception in scenario-5');
+		NULL;
+	END;
+	/*Scenario-5 ends */
+	-----------------------------------------------------------------------------------------------------------
+
+
+	/* 2) Scenario-3 starts */
+	/* cost type not applicable for service type  */
+	BEGIN
+    dbms_output.put_line('Checking shiptype');
+		EXECUTE IMMEDIATE 'SELECT inv.INV_ID, inv.INVOICE_NO, cont.COST_TYPE_ID, cst.COST_TYPE_CODE, nvl(cont.SHIPTYPE_ID,inv.SHIPTYPE_ID), shp.SHIPTYPE_CODE, NULL, NULL, NULL, NULL, NULL, NULL
+							FROM T_INB_INVOICE inv, T_INB_INV_CONT_LINE_ITEM cont, T_COSTTYPE cst, T_SHIPTYPE shp
+							WHERE inv.INV_ID = cont.INV_ID
+                            AND cont.COST_TYPE_ID = cst.COST_TYPE_ID
+                            AND shp.SHIPTYPE_ID = nvl(CONT.SHIPTYPE_ID,INV.SHIPTYPE_ID)
+							AND inv.active_status = :1 AND inv.inv_version = :2  AND inv.INV_CREDIT_NOTE_INDICATOR = :3
+							AND NOT EXISTS (SELECT 1 FROM T_SHIPTYPE_COSTTYPE_MAPPING scm
+                                            WHERE SCM.SHIPTYPE_CODE = shp.SHIPTYPE_CODE
+                                            AND shp.shiptype_id = nvl(cont.shiptype_id, inv.shiptype_id)
+											AND SCM.COST_TYPE_CODE = cst.cost_type_code and scm.active_status = :4
+											AND inv.shipment_date BETWEEN scm.shpt_date_valid_from and scm.shpt_date_valid_to)
+							AND inv.JOB_ID = :5
+							AND inv.STATUS = :6
+							AND inv.INVOICE_FILE_PATH IS NOT NULL
+							AND inv.INVOICE_FILE_NAME IS NOT NULL
+							UNION
+							SELECT inv.INV_ID, inv.INVOICE_NO, bl.COST_TYPE_ID, cst.COST_TYPE_CODE, nvl(bl.SHIPTYPE_ID,inv.SHIPTYPE_ID), shp.SHIPTYPE_CODE, NULL, NULL, NULL, NULL, NULL, NULL
+							FROM T_INB_INVOICE inv, T_INB_INV_BL_LINE_ITEM bl, T_COSTTYPE cst, T_SHIPTYPE shp
+							where inv.INV_ID = bl.INV_ID
+                            AND bl.COST_TYPE_ID = cst.COST_TYPE_ID
+                            AND shp.SHIPTYPE_ID = nvl(bl.SHIPTYPE_ID,INV.SHIPTYPE_ID)
+							AND inv.active_status = :7 AND inv.inv_version = :8  AND inv.INV_CREDIT_NOTE_INDICATOR = :9
+							AND NOT EXISTS (SELECT 1 FROM T_SHIPTYPE_COSTTYPE_MAPPING scm
+                                            WHERE SCM.SHIPTYPE_CODE = shp.SHIPTYPE_CODE
+                                            AND shp.shiptype_id = nvl(bl.shiptype_id, inv.shiptype_id)
+											AND SCM.COST_TYPE_CODE = cst.cost_type_code and scm.active_status = :10
+											AND inv.shipment_date BETWEEN scm.shpt_date_valid_from and scm.shpt_date_valid_to)
+							AND inv.JOB_ID = :11
+							AND inv.STATUS = :12
+							AND inv.INVOICE_FILE_PATH IS NOT NULL
+							AND inv.INVOICE_FILE_NAME IS NOT NULL
+							UNION
+							SELECT inv.INV_ID, inv.INVOICE_NO, so.COST_TYPE_ID, cst.COST_TYPE_CODE, inv.SHIPTYPE_ID, shp.SHIPTYPE_CODE, NULL, NULL, NULL, NULL, NULL, NULL
+							FROM T_INB_INVOICE inv, T_INB_INV_SO_LINE_ITEM so, T_COSTTYPE cst, T_SHIPTYPE shp, T_INB_INV_SO soh
+							WHERE inv.INV_ID = so.INV_ID
+                            AND inv.inv_id = soh.inv_id
+                            AND so.COST_TYPE_ID = cst.COST_TYPE_ID
+                            AND shp.SHIPTYPE_ID = nvl(so.SHIPTYPE_ID,INV.SHIPTYPE_ID)
+							AND inv.active_status = :13 AND inv.inv_version = :14  AND inv.INV_CREDIT_NOTE_INDICATOR = :15
+							AND NOT EXISTS (SELECT 1 FROM T_SHIPTYPE_COSTTYPE_MAPPING scm
+                                            WHERE SCM.SHIPTYPE_CODE = shp.SHIPTYPE_CODE
+                                            AND shp.shiptype_id = nvl(so.shiptype_id, inv.shiptype_id)
+											AND SCM.COST_TYPE_CODE = cst.cost_type_code and scm.active_status = :16
+											AND soh.fcr_date BETWEEN scm.shpt_date_valid_from and scm.shpt_date_valid_to)
+							AND inv.JOB_ID = :17
+							AND inv.STATUS = :18
+							AND inv.INVOICE_FILE_PATH IS NOT NULL
+							AND inv.INVOICE_FILE_NAME IS NOT NULL'
+		BULK COLLECT INTO  InvoiceCostTypeRec
+		USING	pkg_common_util.v_y_status, pkg_common_util.v_inb_inv_version_def, pkg_common_util.v_inv_indicator, pkg_common_util.v_y_status, p_job_id, v_status_for_validation,
+				pkg_common_util.v_y_status, pkg_common_util.v_inb_inv_version_def, pkg_common_util.v_inv_indicator, pkg_common_util.v_y_status, p_job_id, v_status_for_validation,
+				pkg_common_util.v_y_status, pkg_common_util.v_inb_inv_version_def, pkg_common_util.v_inv_indicator, pkg_common_util.v_y_status, p_job_id, v_status_for_validation;
+
+		FOR idx in 1 .. InvoiceCostTypeRec.COUNT LOOP
+				v_edi_code := fn_get_edi_cost_code
+								(
+									p_cost_type_id		=> InvoiceCostTypeRec(idx).lr_cost_type_id,
+									p_shiptype_id			=> NVL(InvoiceCostTypeRec(idx).lr_ship_type_id,0)
+								);
+
+			InvoiceStatusRec.EXTEND;
+			v_rec_count := v_rec_count + 1;
+			InvoiceStatusRec(v_rec_count).lr_inv_id	 		:=	InvoiceCostTypeRec(idx).lr_inv_id;
+			InvoiceStatusRec(v_rec_count).lr_invoice_no	 	:=	InvoiceCostTypeRec(idx).lr_invoice_no;
+			InvoiceStatusRec(v_rec_count).lr_invoice_status :=	pkg_common_util.v_cn_auto_requested_status;
+			InvoiceStatusRec(v_rec_count).lr_invoice_notes	:=	v_edi_code || ' - cost type not applicable for load/service type ' || InvoiceCostTypeRec(idx).lr_ship_type_code;
+		END LOOP;
+	EXCEPTION WHEN OTHERS THEN
+		DBMS_OUTPUT.PUT_LINE('Exception in scenario-3'||dbms_utility.format_error_backtrace||sqlerrm);
+		NULL;
+	END;
+	/* 2) Scenario-3 ends */
+	-----------------------------------------------------------------------------------------------------------
+
+	/* Scenario-4-Ocean starts */
+	/* cost type invoiced on wrong charge level (BL vs cont.) */
+	BEGIN
+		EXECUTE IMMEDIATE 'SELECT INV.INV_ID, INV.INVOICE_NO, CONT.COST_TYPE_ID, CST.COST_TYPE_CODE, nvl(CONT.SHIPTYPE_ID,inv.SHIPTYPE_ID), NULL, NULL, NULL, NULL, NULL, NULL, NULL
+							FROM T_INB_INVOICE INV, T_INB_INV_CONT_LINE_ITEM CONT, T_COSTTYPE CST, T_SHIPTYPE_COSTTYPE_MAPPING SCM, T_SHIPTYPE SH
+							WHERE INV.INV_ID = CONT.INV_ID AND CONT.COST_TYPE_ID = CST.COST_TYPE_ID AND CST.COST_TYPE_CODE = SCM.COST_TYPE_CODE
+							--AND NVL(CONT.SHIPTYPE_ID,INV.SHIPTYPE_ID) = SH.SHIPTYPE_ID AND SH.SHIPTYPE_CODE = SCM.SHIPTYPE_CODE
+                            AND INV.SHIPTYPE_ID = SH.SHIPTYPE_ID AND SH.SHIPTYPE_CODE = SCM.SHIPTYPE_CODE
+							AND SCM.CONT_BL_LEVEL <> :1
+							AND INV.ACTIVE_STATUS = :2 AND CONT.ACTIVE_STATUS = :3 AND INV.INV_VERSION = :4 AND CONT.INV_VERSION = :5
+							AND INV.JOB_ID = :6	AND inv.INV_CREDIT_NOTE_INDICATOR = :7
+							AND INV.SHIP_MODE_ID = :8
+							AND INV.STATUS = :9
+							AND INV.SHIPMENT_DATE BETWEEN SCM.SHPT_DATE_VALID_FROM AND SCM.SHPT_DATE_VALID_TO
+							AND inv.INVOICE_FILE_PATH IS NOT NULL
+							AND inv.INVOICE_FILE_NAME IS NOT NULL
+							UNION ALL
+							SELECT INV.INV_ID, INV.INVOICE_NO, BL.COST_TYPE_ID, CST.COST_TYPE_CODE, nvl(BL.SHIPTYPE_ID,inv.SHIPTYPE_ID), NULL, NULL, NULL , NULL, NULL, NULL, NULL
+							FROM T_INB_INVOICE INV, T_INB_INV_BL_LINE_ITEM BL, T_COSTTYPE CST, T_SHIPTYPE_COSTTYPE_MAPPING SCM, T_SHIPTYPE SH
+							WHERE INV.INV_ID = BL.INV_ID AND BL.COST_TYPE_ID = CST.COST_TYPE_ID AND CST.COST_TYPE_CODE = SCM.COST_TYPE_CODE
+							AND NVL(BL.SHIPTYPE_ID,INV.SHIPTYPE_ID) = SH.SHIPTYPE_ID AND SH.SHIPTYPE_CODE = SCM.SHIPTYPE_CODE
+							AND SCM.CONT_BL_LEVEL <> :10
+							AND INV.ACTIVE_STATUS = :11 AND BL.ACTIVE_STATUS = :12 AND INV.INV_VERSION = :13 AND BL.INV_VERSION = :14
+							AND INV.JOB_ID = :15 AND inv.INV_CREDIT_NOTE_INDICATOR = :16
+							AND INV.SHIP_MODE_ID = :17
+							AND INV.STATUS = :18
+							AND INV.SHIPMENT_DATE BETWEEN SCM.SHPT_DATE_VALID_FROM AND SCM.SHPT_DATE_VALID_TO
+							AND inv.INVOICE_FILE_PATH IS NOT NULL
+							AND inv.INVOICE_FILE_NAME IS NOT NULL'
+		BULK COLLECT INTO InvoiceCostTypeRec
+		USING 	pkg_common_util.v_container_indicator, pkg_common_util.v_y_status, pkg_common_util.v_y_status,
+				pkg_common_util.v_inb_inv_version_def, pkg_common_util.v_inb_inv_version_def, p_job_id,
+				pkg_common_util.v_inv_indicator, pkg_common_util.v_ocean_shipmode_1,v_status_for_validation,
+				pkg_common_util.v_bl_indicator, pkg_common_util.v_y_status, pkg_common_util.v_y_status,
+				pkg_common_util.v_inb_inv_version_def, pkg_common_util.v_inb_inv_version_def, p_job_id,
+				pkg_common_util.v_inv_indicator, pkg_common_util.v_ocean_shipmode_1,v_status_for_validation;
+
+		FOR idx in 1 .. InvoiceCostTypeRec.COUNT LOOP
+			v_edi_code := fn_get_edi_cost_code
+							(
+								p_cost_type_id		=> InvoiceCostTypeRec(idx).lr_cost_type_id,
+								p_shiptype_id			=> NVL(InvoiceCostTypeRec(idx).lr_ship_type_id,0)
+							);
+
+			InvoiceStatusRec.EXTEND;
+			v_rec_count := v_rec_count + 1;
+			InvoiceStatusRec(v_rec_count).lr_inv_id	 		:=	InvoiceCostTypeRec(idx).lr_inv_id;
+			InvoiceStatusRec(v_rec_count).lr_invoice_no	 	:=	InvoiceCostTypeRec(idx).lr_invoice_no;
+			InvoiceStatusRec(v_rec_count).lr_invoice_status :=	pkg_common_util.v_cn_auto_requested_status;
+			InvoiceStatusRec(v_rec_count).lr_invoice_notes	:=	v_edi_code || ' - cost type invoiced on wrong charge level';
+		END LOOP;
+	EXCEPTION WHEN OTHERS THEN
+		DBMS_OUTPUT.PUT_LINE('Exception in scenario-4-Ocean');
+		NULL;
+	END;
+	/* Scenario-4-Ocean ends */
+	-----------------------------------------------------------------------------------------------------------
+
+	/* Scenario-4-Air/Truck starts */
+	/* cost type invoiced on wrong charge level (BL vs cont.) */
+	BEGIN
+		EXECUTE IMMEDIATE 'SELECT INV.INV_ID, INV.INVOICE_NO, BL.COST_TYPE_ID, CST.COST_TYPE_CODE, NULL, NULL, NULL, NULL , NULL, NULL, NULL, NULL
+							FROM T_INB_INVOICE INV, T_INB_INV_BL_LINE_ITEM BL, T_COSTTYPE CST, T_SHIPTYPE_COSTTYPE_MAPPING SCM
+							WHERE INV.INV_ID = BL.INV_ID AND BL.COST_TYPE_ID = CST.COST_TYPE_ID AND CST.COST_TYPE_CODE = SCM.COST_TYPE_CODE
+							AND SCM.CONT_BL_LEVEL <> :1
+							AND INV.ACTIVE_STATUS = :2 AND BL.ACTIVE_STATUS = :3 AND INV.INV_VERSION = :4 AND BL.INV_VERSION = :5
+							AND INV.JOB_ID = :6 AND inv.INV_CREDIT_NOTE_INDICATOR = :7
+							AND INV.SHIP_MODE_ID IN (:8,:9)
+							AND inv.STATUS = :10
+							AND INV.SHIPMENT_DATE BETWEEN SCM.SHPT_DATE_VALID_FROM AND SCM.SHPT_DATE_VALID_TO
+							AND inv.INVOICE_FILE_PATH IS NOT NULL
+							AND inv.INVOICE_FILE_NAME IS NOT NULL
+							UNION ALL
+							SELECT INV.INV_ID, INV.INVOICE_NO, SO.COST_TYPE_ID, CST.COST_TYPE_CODE, NULL, NULL, NULL, NULL , NULL, NULL, NULL, NULL
+							FROM T_INB_INVOICE INV, T_INB_INV_SO_LINE_ITEM SO, T_COSTTYPE CST, T_SHIPTYPE_COSTTYPE_MAPPING SCM
+							WHERE INV.INV_ID = SO.INV_ID AND SO.COST_TYPE_ID = CST.COST_TYPE_ID AND CST.COST_TYPE_CODE = SCM.COST_TYPE_CODE
+							AND SCM.CONT_BL_LEVEL <> :11
+							AND INV.ACTIVE_STATUS = :12 AND SO.ACTIVE_STATUS = :13 AND INV.INV_VERSION = :14 AND SO.INV_VERSION = :15
+							AND INV.JOB_ID = :16 AND inv.INV_CREDIT_NOTE_INDICATOR = :17
+							AND INV.SHIP_MODE_ID IN (:18,:19)
+							AND inv.STATUS = :20
+							AND INV.SHIPMENT_DATE BETWEEN SCM.SHPT_DATE_VALID_FROM AND SCM.SHPT_DATE_VALID_TO
+							AND inv.INVOICE_FILE_PATH IS NOT NULL
+							AND inv.INVOICE_FILE_NAME IS NOT NULL'
+		BULK COLLECT INTO InvoiceCostTypeRec
+		USING 	pkg_common_util.v_bl_indicator, pkg_common_util.v_y_status, pkg_common_util.v_y_status,
+				pkg_common_util.v_inb_inv_version_def, pkg_common_util.v_inb_inv_version_def, p_job_id,
+				pkg_common_util.v_inv_indicator, pkg_common_util.v_truck_shipmode_2, pkg_common_util.v_air_shipmode_3, v_status_for_validation,
+				pkg_common_util.v_so_indicator, pkg_common_util.v_y_status, pkg_common_util.v_y_status,
+				pkg_common_util.v_inb_inv_version_def, pkg_common_util.v_inb_inv_version_def, p_job_id,
+				pkg_common_util.v_inv_indicator, pkg_common_util.v_truck_shipmode_2, pkg_common_util.v_air_shipmode_3, v_status_for_validation;
+
+		FOR idx in 1 .. InvoiceCostTypeRec.COUNT LOOP
+			v_edi_code := fn_get_edi_cost_code
+							(
+								p_cost_type_id		=> InvoiceCostTypeRec(idx).lr_cost_type_id,
+								p_shiptype_id			=> NVL(InvoiceCostTypeRec(idx).lr_ship_type_id, 0)
+							);
+
+			InvoiceStatusRec.EXTEND;
+			v_rec_count := v_rec_count + 1;
+			InvoiceStatusRec(v_rec_count).lr_inv_id	 		:=	InvoiceCostTypeRec(idx).lr_inv_id;
+			InvoiceStatusRec(v_rec_count).lr_invoice_no	 	:=	InvoiceCostTypeRec(idx).lr_invoice_no;
+			InvoiceStatusRec(v_rec_count).lr_invoice_status :=	pkg_common_util.v_cn_auto_requested_status;
+			InvoiceStatusRec(v_rec_count).lr_invoice_notes	:=	v_edi_code || ' - cost type invoiced on wrong charge level';
+		END LOOP;
+	EXCEPTION WHEN OTHERS THEN
+		DBMS_OUTPUT.PUT_LINE('Exception in scenario-4-Air/Truck');
+		NULL;
+	END;
+	/* Scenario-4-Air/Truck ends */
+	-----------------------------------------------------------------------------------------------------------
+
+	/*  Scenario-19 starts*/
+	/*  invoiced rate not found in FIP b/c rate field empty */
+	BEGIN
+		EXECUTE IMMEDIATE 'SELECT INV.INV_ID, INV.INVOICE_NO, cont.COST_TYPE_ID, NULL, inv.SHIPTYPE_ID, NULL, NULL, NULL, NULL, CONT.RATES_ID, NULL, NULL
+							FROM T_INB_INVOICE INV, T_INB_INV_CONT_LINE_ITEM CONT
+							WHERE INV.INV_ID = CONT.INV_ID
+							AND INV.ACTIVE_STATUS = :1 AND INV.INV_VERSION = :2 AND CONT.ACTIVE_STATUS = :3 AND CONT.INV_VERSION = :4
+							AND CONT.CALCULATED_COST IS NULL AND CONT.RATES_ID IS NOT NULL
+							AND INV.JOB_ID = :5 AND inv.INV_CREDIT_NOTE_INDICATOR = :6
+							AND INV.STATUS = :7
+							AND inv.INVOICE_FILE_PATH IS NOT NULL
+							AND inv.INVOICE_FILE_NAME IS NOT NULL
+							UNION
+							SELECT INV.INV_ID, INV.INVOICE_NO, BL.COST_TYPE_ID, NULL, inv.SHIPTYPE_ID, NULL, NULL, NULL, NULL, BL.RATES_ID, NULL, NULL
+							FROM T_INB_INVOICE INV, T_INB_INV_BL_LINE_ITEM BL
+							WHERE INV.INV_ID = BL.INV_ID
+							AND INV.ACTIVE_STATUS = :8 AND INV.INV_VERSION = :9 AND BL.ACTIVE_STATUS = :10 AND BL.INV_VERSION = :11
+							AND BL.CALCULATED_COST IS NULL AND BL.RATES_ID IS NOT NULL
+							AND INV.JOB_ID = :12 AND inv.INV_CREDIT_NOTE_INDICATOR = :13
+							AND INV.STATUS = :14
+							AND inv.INVOICE_FILE_PATH IS NOT NULL
+							AND inv.INVOICE_FILE_NAME IS NOT NULL
+							UNION
+							SELECT INV.INV_ID, INV.INVOICE_NO, SO.COST_TYPE_ID, NULL, inv.SHIPTYPE_ID, NULL, NULL, NULL, NULL, SO.RATES_ID, NULL, NULL
+							FROM T_INB_INVOICE INV, T_INB_INV_SO_LINE_ITEM SO
+							WHERE INV.INV_ID = SO.INV_ID
+							AND INV.ACTIVE_STATUS = :15 AND INV.INV_VERSION = :16 AND SO.ACTIVE_STATUS = :17 AND SO.INV_VERSION = :18
+							AND SO.CALCULATED_COST IS NULL AND SO.RATES_ID IS NOT NULL
+							AND INV.JOB_ID = :19 AND inv.INV_CREDIT_NOTE_INDICATOR = :20
+							AND INV.STATUS = :21
+							AND inv.INVOICE_FILE_PATH IS NOT NULL
+							AND inv.INVOICE_FILE_NAME IS NOT NULL'
+		BULK COLLECT INTO InvoiceCostTypeRec
+		USING pkg_common_util.v_y_status, pkg_common_util.v_inb_inv_version_def, pkg_common_util.v_y_status, pkg_common_util.v_inb_inv_version_def, p_job_id, pkg_common_util.v_inv_indicator, v_status_for_validation,
+			  pkg_common_util.v_y_status, pkg_common_util.v_inb_inv_version_def, pkg_common_util.v_y_status, pkg_common_util.v_inb_inv_version_def, p_job_id, pkg_common_util.v_inv_indicator, v_status_for_validation,
+			  pkg_common_util.v_y_status, pkg_common_util.v_inb_inv_version_def, pkg_common_util.v_y_status, pkg_common_util.v_inb_inv_version_def, p_job_id, pkg_common_util.v_inv_indicator, v_status_for_validation;
+
+		FOR idx in 1 .. InvoiceCostTypeRec.COUNT LOOP
+			SELECT COUNT(1) INTO v_count
+			FROM T_INB_RATES_DETAILS rd
+			WHERE RATES_ID = InvoiceCostTypeRec(idx).lr_rates_id AND UNIT_RATE IS NULL;
+
+			IF v_count > 0 THEN
+
+				v_edi_code := fn_get_edi_cost_code
+								(
+									p_cost_type_id		=> InvoiceCostTypeRec(idx).lr_cost_type_id,
+									p_shiptype_id			=> NVL(InvoiceCostTypeRec(idx).lr_ship_type_id,0)
+								);
+
+				InvoiceStatusRec.EXTEND;
+				v_rec_count := v_rec_count + 1;
+				InvoiceStatusRec(v_rec_count).lr_inv_id	 		:=	InvoiceCostTypeRec(idx).lr_inv_id;
+				InvoiceStatusRec(v_rec_count).lr_invoice_no	 	:=	InvoiceCostTypeRec(idx).lr_invoice_no;
+				InvoiceStatusRec(v_rec_count).lr_invoice_status :=	pkg_common_util.v_disputed_internal;
+				InvoiceStatusRec(v_rec_count).lr_error_status 	:=	pkg_common_util.v_y_status;
+				InvoiceStatusRec(v_rec_count).lr_error_message 	:=	v_edi_code || ' - rate field empty';
+				InvoiceStatusRec(v_rec_count).lr_market_user_grp_id :=	108;
+			END IF;
+
+		END LOOP;
+	EXCEPTION WHEN OTHERS THEN
+		DBMS_OUTPUT.PUT_LINE('Exception in scenario-19  ' || SQLERRM);
+		NULL;
+	END;
+	/*  Scenario-19 ends*/
+	-----------------------------------------------------------------------------------------------------------
+	/*Scenario-20 starts*/
+	/*invoiced rate not found for validity period in FIP*/
+	--CR 137
+    --PRB0054816 --Include Container/BL/SO number in validation notes
+	BEGIN
+		FOR idx in (SELECT inv.INV_ID, inv.INVOICE_NO, cont.COST_TYPE_ID,inv.SHIPTYPE_ID, inv.shipment_date, cont.CONTAINER_NO, NULL AS BL_NO, NULL AS SO_NO
+							from T_INB_INVOICE inv, T_INB_INV_CONT_LINE_ITEM cont
+							where inv.INV_ID = cont.INV_ID and inv.ACTIVE_STATUS = pkg_common_util.v_y_status and cont.ACTIVE_STATUS = pkg_common_util.v_y_status
+							and inv.INV_VERSION = pkg_common_util.v_inb_inv_version_def and cont.INV_VERSION = pkg_common_util.v_inb_inv_version_def
+							and inv.JOB_ID = p_job_id
+							and cont.ERROR_MESSAGE LIKE '%'||v_validity_period_msg||'%'
+							and cont.ERROR_MESSAGE IS NOT NULL
+							AND inv.INV_CREDIT_NOTE_INDICATOR = pkg_common_util.v_inv_indicator
+							AND inv.STATUS = v_status_for_validation
+							AND inv.INVOICE_FILE_PATH IS NOT NULL
+							AND inv.INVOICE_FILE_NAME IS NOT NULL
+							UNION ALL
+							SELECT inv.INV_ID, inv.INVOICE_NO, cont.COST_TYPE_ID, inv.SHIPTYPE_ID, inv.shipment_date, NULL AS CONTAINER_NO,cont.BL_NO, NULL AS SO_NO
+							from T_INB_INVOICE inv, T_INB_INV_BL_LINE_ITEM cont
+							where inv.INV_ID = cont.INV_ID and inv.ACTIVE_STATUS = pkg_common_util.v_y_status and cont.ACTIVE_STATUS = pkg_common_util.v_y_status
+							and inv.INV_VERSION = pkg_common_util.v_inb_inv_version_def and cont.INV_VERSION = pkg_common_util.v_inb_inv_version_def
+							and inv.JOB_ID = p_job_id
+							and cont.ERROR_MESSAGE LIKE '%'||v_validity_period_msg||'%'
+							and cont.ERROR_MESSAGE IS NOT NULL
+							AND inv.INV_CREDIT_NOTE_INDICATOR = pkg_common_util.v_inv_indicator
+							AND inv.STATUS = v_status_for_validation
+							AND inv.INVOICE_FILE_PATH IS NOT NULL
+							AND inv.INVOICE_FILE_NAME IS NOT NULL
+							UNION ALL
+							SELECT inv.INV_ID, inv.INVOICE_NO, cont.COST_TYPE_ID, inv.SHIPTYPE_ID, inv.shipment_date, NULL AS CONTAINER_NO, NULL AS BL_NO, cont.SO_NO
+							from T_INB_INVOICE inv, T_INB_INV_SO_LINE_ITEM cont
+							where inv.INV_ID = cont.INV_ID and inv.ACTIVE_STATUS = pkg_common_util.v_y_status and cont.ACTIVE_STATUS = pkg_common_util.v_y_status
+							and inv.INV_VERSION = pkg_common_util.v_inb_inv_version_def and cont.INV_VERSION = pkg_common_util.v_inb_inv_version_def
+							and inv.JOB_ID = p_job_id
+							and cont.ERROR_MESSAGE LIKE '%'||v_validity_period_msg||'%'
+							and cont.ERROR_MESSAGE IS NOT NULL
+							AND inv.INV_CREDIT_NOTE_INDICATOR = pkg_common_util.v_inv_indicator
+							AND inv.STATUS = v_status_for_validation
+							AND inv.INVOICE_FILE_PATH IS NOT NULL
+							AND inv.INVOICE_FILE_NAME IS NOT NULL
+			)LOOP
+			lv_is_exp_cost:=NULL;
+			v_edi_code := fn_get_edi_cost_code
+						(
+							p_cost_type_id		=> idx.COST_TYPE_ID,
+							p_shiptype_id		=> NVL(idx.SHIPTYPE_ID,0)
+						);
+
+
+			BEGIN
+				SELECT 1 INTO lv_is_exp_cost
+				FROM t_costtype cc,T_SHIPTYPE_COSTTYPE_MAPPING cshp,t_shiptype ship
+				WHERE cc.cost_type_code=cshp.cost_type_code
+					  AND cshp.shiptype_code=ship.shiptype_code
+					  AND cshp.is_exp_or_no_cal_costtype='Y'
+					  AND ship.shiptype_id = NVL(idx.SHIPTYPE_ID,11)
+					  AND cc.cost_type_id   = idx.COST_TYPE_ID
+					  AND idx.shipment_date BETWEEN cshp.shpt_date_valid_from and cshp.shpt_date_valid_to
+					  AND ROWNUM=1 ;
+
+			EXCEPTION
+				WHEN OTHERS THEN
+					NULL;
+			END;
+
+            IF INSTR(','||lv_costtype_dspt_intrnl||',' , ','||v_edi_code|| ',')>0
+            THEN
+			InvoiceStatusRec.EXTEND;
+			v_rec_count := v_rec_count + 1;
+			InvoiceStatusRec(v_rec_count).lr_inv_id	 		:=	idx.INV_ID;
+			InvoiceStatusRec(v_rec_count).lr_invoice_no	 	:=	idx.invoice_no;
+			InvoiceStatusRec(v_rec_count).lr_invoice_status :=	CASE WHEN  lv_is_exp_cost=1 THEN -2
+                                                                     ELSE pkg_common_util.v_disputed_internal END; --RFC 150
+			InvoiceStatusRec(v_rec_count).lr_error_status 	:=	pkg_common_util.v_y_status;
+			InvoiceStatusRec(v_rec_count).lr_error_message 	:=	v_edi_code || ' - rate not found for validity period for ' ||
+																CASE WHEN idx.CONTAINER_NO IS NOT NULL THEN 'Container: ' || idx.CONTAINER_NO
+																	 WHEN idx.BL_NO IS NOT NULL THEN 'BL: ' || idx.BL_NO
+																	 WHEN idx.SO_NO IS NOT NULL THEN 'SO: ' || idx.SO_NO
+																	 END;
+			InvoiceStatusRec(v_rec_count).lr_market_user_grp_id	 :=	108;
+
+            ELSE
+            InvoiceStatusRec.EXTEND;
+			v_rec_count := v_rec_count + 1;
+			InvoiceStatusRec(v_rec_count).lr_inv_id	 		:=	idx.INV_ID;
+			InvoiceStatusRec(v_rec_count).lr_invoice_no	 	:=	idx.invoice_no;
+			InvoiceStatusRec(v_rec_count).lr_invoice_status :=	pkg_common_util.v_cn_auto_requested_status;
+			InvoiceStatusRec(v_rec_count).lr_invoice_notes	:=	v_edi_code || ' - rate not found for validity period for ' ||
+																CASE WHEN idx.CONTAINER_NO IS NOT NULL THEN 'Container: ' || idx.CONTAINER_NO
+																	 WHEN idx.BL_NO IS NOT NULL THEN 'BL: ' || idx.BL_NO
+																	 WHEN idx.SO_NO IS NOT NULL THEN 'SO: ' || idx.SO_NO
+																	 END;
+
+            END IF;
+
+		END LOOP;
+	EXCEPTION WHEN OTHERS THEN
+     dbms_output.put_line('Error :'||dbms_utility.format_error_backtrace||sqlerrm);
+	END;
+	/*Scenario-20 ends*/
+	-----------------------------------------------------------------------------------------------------------
+	/* Scenario-16-Ocean starts */
+	/* wrong invoice currency from carrier */
+	BEGIN
+		EXECUTE IMMEDIATE 'SELECT DISTINCT INV.INV_ID, INV.INVOICE_NO, NULL, NULL, NULL, NULL, NULL, NULL, INV.CURRENCY_ID, NULL , NULL, NULL
+							FROM T_INB_INVOICE INV, T_INB_INV_CONT_LINE_ITEM CONT
+							WHERE INV.INV_ID = CONT.INV_ID
+							AND INV.ACTIVE_STATUS = :1 AND INV.INV_VERSION = :2 AND CONT.ACTIVE_STATUS = :3 AND CONT.INV_VERSION = :4
+							AND CONT.CALCULATED_COST IS NULL AND CONT.RATES_ID IS NOT NULL
+							AND INV.SHIP_MODE_ID = :5 AND INV.INV_CREDIT_NOTE_INDICATOR = :6
+							AND INV.JOB_ID = :7
+							AND EXISTS (SELECT 1 FROM T_INB_RATES_DETAILS rd WHERE rd.RATES_ID = cont.RATES_ID and rd.CURRENCY_ID <> INV.CURRENCY_ID )
+							AND inv.STATUS = :8
+							AND inv.INVOICE_FILE_PATH IS NOT NULL
+							AND inv.INVOICE_FILE_NAME IS NOT NULL
+							UNION
+							SELECT DISTINCT INV.INV_ID, INV.INVOICE_NO, NULL, NULL, NULL, NULL, NULL, NULL, INV.CURRENCY_ID, NULL , NULL, NULL
+							FROM T_INB_INVOICE INV, T_INB_INV_BL_LINE_ITEM BL
+							WHERE INV.INV_ID = BL.INV_ID
+							AND INV.ACTIVE_STATUS = :9 AND INV.INV_VERSION = :10 AND BL.ACTIVE_STATUS = :11 AND BL.INV_VERSION = :12
+							AND BL.CALCULATED_COST IS NULL AND BL.RATES_ID IS NOT NULL
+							AND INV.SHIP_MODE_ID = :13 AND INV.INV_CREDIT_NOTE_INDICATOR = :14
+							AND INV.JOB_ID = :15
+							AND EXISTS (SELECT 1 FROM T_INB_RATES_DETAILS rd WHERE rd.RATES_ID = BL.RATES_ID and rd.CURRENCY_ID <> INV.CURRENCY_ID )
+							AND inv.STATUS = :16
+							AND inv.INVOICE_FILE_PATH IS NOT NULL
+							AND inv.INVOICE_FILE_NAME IS NOT NULL'
+		BULK COLLECT INTO InvoiceCostTypeRec
+		USING 	pkg_common_util.v_y_status, pkg_common_util.v_inb_inv_version_def, pkg_common_util.v_y_status, pkg_common_util.v_inb_inv_version_def,
+		pkg_common_util.v_ocean_shipmode_1, pkg_common_util.v_inv_indicator, p_job_id, v_status_for_validation,
+				pkg_common_util.v_y_status, pkg_common_util.v_inb_inv_version_def, pkg_common_util.v_y_status, pkg_common_util.v_inb_inv_version_def,
+		pkg_common_util.v_ocean_shipmode_1, pkg_common_util.v_inv_indicator, p_job_id, v_status_for_validation;
+
+		FOR idx in 1 .. InvoiceCostTypeRec.COUNT LOOP
+				SELECT CURRENCY INTO v_currency_code
+				FROM T_CURRENCY c WHERE CURRENCY_ID = InvoiceCostTypeRec(idx).lr_currency_id;
+
+				InvoiceStatusRec.EXTEND;
+				v_rec_count := v_rec_count + 1;
+				InvoiceStatusRec(v_rec_count).lr_inv_id	 		:=	InvoiceCostTypeRec(idx).lr_inv_id;
+				InvoiceStatusRec(v_rec_count).lr_invoice_no	 	:=	InvoiceCostTypeRec(idx).lr_invoice_no;
+				InvoiceStatusRec(v_rec_count).lr_invoice_status :=	pkg_common_util.v_cn_auto_requested_status;
+				InvoiceStatusRec(v_rec_count).lr_invoice_notes	:=	v_currency_code || ' - currency invalid';
+
+		END LOOP;
+	EXCEPTION WHEN OTHERS THEN
+		DBMS_OUTPUT.PUT_LINE('Exception in scenario-16-Ocean');
+		NULL;
+	END;
+
+	/* Scenario-16-Ocean ends */
+	-----------------------------------------------------------------------------------------------------------
+
+	/*Scenario-16-Air/Truck starts */
+	/* wrong invoice currency from carrier */
+
+	BEGIN
+		EXECUTE IMMEDIATE 'SELECT DISTINCT INV.INV_ID, INV.INVOICE_NO, NULL, NULL, NULL, NULL, NULL, NULL, INV.CURRENCY_ID, NULL , NULL, NULL
+							FROM T_INB_INVOICE INV, T_INB_INV_BL_LINE_ITEM BL
+							WHERE INV.INV_ID = BL.INV_ID
+							AND INV.ACTIVE_STATUS = :1 AND INV.INV_VERSION = :2 AND BL.ACTIVE_STATUS = :3 AND BL.INV_VERSION = :4
+							AND BL.CALCULATED_COST IS NULL AND BL.RATES_ID IS NULL
+							AND BL.ERROR_MESSAGE LIKE :5
+							AND INV.SHIP_MODE_ID IN (:6,:7) AND INV.INV_CREDIT_NOTE_INDICATOR = :8
+							AND INV.JOB_ID = :9
+							AND INV.STATUS = :10
+							AND inv.INVOICE_FILE_PATH IS NOT NULL
+							AND inv.INVOICE_FILE_NAME IS NOT NULL
+							UNION ALL
+							SELECT DISTINCT INV.INV_ID, INV.INVOICE_NO, NULL, NULL, NULL, NULL, NULL, NULL, INV.CURRENCY_ID, NULL , NULL, NULL
+							FROM T_INB_INVOICE INV, T_INB_INV_SO_LINE_ITEM SO
+							WHERE INV.INV_ID = SO.INV_ID
+							AND INV.ACTIVE_STATUS = :11 AND INV.INV_VERSION = :12 AND SO.ACTIVE_STATUS = :13 AND SO.INV_VERSION = :14
+							AND SO.CALCULATED_COST IS NULL AND SO.RATES_ID IS NULL
+							AND SO.ERROR_MESSAGE LIKE :15
+							AND INV.SHIP_MODE_ID IN (:16,:17) AND INV.INV_CREDIT_NOTE_INDICATOR = :18
+							AND INV.JOB_ID = :19
+							AND INV.STATUS = :20
+							AND inv.INVOICE_FILE_PATH IS NOT NULL
+							AND inv.INVOICE_FILE_NAME IS NOT NULL'
+		BULK COLLECT INTO InvoiceCostTypeRec
+		USING 	pkg_common_util.v_y_status, pkg_common_util.v_inb_inv_version_def, pkg_common_util.v_y_status, pkg_common_util.v_inb_inv_version_def,
+				'%'||v_currency_mismatch_msg||'%', pkg_common_util.v_truck_shipmode_2, pkg_common_util.v_air_shipmode_3,
+				pkg_common_util.v_inv_indicator, p_job_id, v_status_for_validation,
+				pkg_common_util.v_y_status, pkg_common_util.v_inb_inv_version_def, pkg_common_util.v_y_status, pkg_common_util.v_inb_inv_version_def,
+				'%'||v_currency_mismatch_msg||'%', pkg_common_util.v_truck_shipmode_2, pkg_common_util.v_air_shipmode_3,
+				pkg_common_util.v_inv_indicator, p_job_id, v_status_for_validation;
+
+		FOR idx in 1 .. InvoiceCostTypeRec.COUNT LOOP
+				SELECT CURRENCY INTO v_currency_code
+				FROM T_CURRENCY c WHERE CURRENCY_ID = InvoiceCostTypeRec(idx).lr_currency_id;
+
+				InvoiceStatusRec.EXTEND;
+				v_rec_count := v_rec_count + 1;
+				InvoiceStatusRec(v_rec_count).lr_inv_id	 		:=	InvoiceCostTypeRec(idx).lr_inv_id;
+				InvoiceStatusRec(v_rec_count).lr_invoice_no	 	:=	InvoiceCostTypeRec(idx).lr_invoice_no;
+				InvoiceStatusRec(v_rec_count).lr_invoice_status :=	pkg_common_util.v_cn_auto_requested_status;
+				InvoiceStatusRec(v_rec_count).lr_invoice_notes	:=	v_currency_code || ' - currency invalid';
+		END LOOP;
+	EXCEPTION WHEN OTHERS THEN
+		DBMS_OUTPUT.PUT_LINE('Exception in scenario-16-Air/Truck');
+		NULL;
+	END;
+
+	/*Scenario-16-Air/Truck ends*/
+	-----------------------------------------------------------------------------------------------------------
+
+	/* Scenario-18 starts*/
+	/* invoiced rate not matching with FIP master data */
+	BEGIN
+		FOR idx IN (
+			SELECT inv.inv_id, inv.invoice_no, inv.shiptype_id, inv.currency_id, inv.carrier_id, lines.invoiced_cost, lines.calculated_cost, lines.cost_type_id,lines.error_message
+			FROM   t_inb_invoice inv,
+			(
+				SELECT inv_id,invoiced_cost,calculated_cost,cost_type_id,error_message
+				FROM  t_inb_inv_cont_line_item
+				WHERE inv_version= pkg_common_util.v_inb_inv_version_def AND calculated_cost IS NOT NULL
+					  AND invoiced_cost <> calculated_cost
+					  AND active_status=pkg_common_util.v_y_status
+					  AND job_id=p_job_id
+				UNION ALL
+				SELECT inv_id,invoiced_cost,calculated_cost,cost_type_id,error_message
+				FROM  t_inb_inv_BL_line_item
+				WHERE inv_version= pkg_common_util.v_inb_inv_version_def AND calculated_cost IS NOT NULL
+					  AND invoiced_cost <> calculated_cost
+					  AND active_status=pkg_common_util.v_y_status
+					  AND job_id=p_job_id
+				UNION ALL
+				SELECT inv_id,invoiced_cost,calculated_cost,cost_type_id,error_message
+				FROM  t_inb_inv_so_line_item
+				WHERE inv_version= pkg_common_util.v_inb_inv_version_def AND calculated_cost IS NOT NULL
+					  AND invoiced_cost <> calculated_cost
+					  AND active_status=pkg_common_util.v_y_status
+					AND job_id=p_job_id
+			) lines
+			WHERE inv.inv_id=lines.inv_id
+				   AND inv.inv_credit_note_indicator= pkg_common_util.v_inv_indicator
+				   AND inv.job_id=p_job_id
+				   AND inv.active_status=pkg_common_util.v_y_status
+				   AND inv.inv_version= pkg_common_util.v_inb_inv_version_def
+				   AND inv.status = v_status_for_validation
+				   AND inv.invoice_file_path IS NOT NULL
+				   AND inv.invoice_file_name IS NOT NULL
+				   AND EXISTS (
+							SELECT 1
+							FROM t_costtype cc,T_SHIPTYPE_COSTTYPE_MAPPING cshp,t_shiptype ship
+							WHERE cc.cost_type_code=cshp.cost_type_code
+								  AND cshp.shiptype_code=ship.shiptype_code
+								  AND cshp.is_exp_or_no_cal_costtype IS NULL
+								  AND lines.cost_type_id = cc.cost_type_id
+								  AND NVL(inv.shiptype_id,11) = ship.shiptype_id
+								  AND inv.shipment_date BETWEEN cshp.shpt_date_valid_from and cshp.shpt_date_valid_to
+						)
+					AND (NVL(lines.error_message,'*') NOT LIKE '%'||v_already_inv_msg||'%'))
+                    --NOT (inv.carrier_id = 25 and inv.shiptype_id = 6)  --RFC-151 MAEU, FCL - Line item level deviation check already happened in cost calculation		)
+		LOOP
+			BEGIN
+				v_tolerance_value := NULL;
+				v_tolerance_status := NULL;
+				v_edi_code := NULL;
+
+				v_tolerance_status := fn_tolerance_check
+										(
+											pi_actual_inv_cost		=> idx.invoiced_cost,
+											pi_calculated_inv_cost	=> idx.calculated_cost,
+											pi_shiptype_id			=> NVL(idx.shiptype_id, pkg_common_util.v_not_applicable_shiptype),
+											pi_carrier_id			=> idx.carrier_id,
+											pi_currency_id			=> idx.currency_id,
+											po_tolerance_val		=> v_tolerance_value
+										);
+
+				IF v_tolerance_status != 0 THEN
+					v_edi_code := fn_get_edi_cost_code
+									(
+										p_cost_type_id		=> idx.cost_type_id,
+										p_shiptype_id		=> NVL(idx.shiptype_id,0)
+									);
+
+					InvoiceStatusRec.EXTEND;
+					v_rec_count := v_rec_count + 1;
+					InvoiceStatusRec(v_rec_count).lr_inv_id	 		:=	idx.inv_id;
+					InvoiceStatusRec(v_rec_count).lr_invoice_no	 	:=	idx.invoice_no;
+					InvoiceStatusRec(v_rec_count).lr_invoice_status :=	pkg_common_util.v_cn_auto_requested_status;
+					InvoiceStatusRec(v_rec_count).lr_invoice_notes	:=	v_edi_code || ' - rate not matching contract';
+				END IF;
+			EXCEPTION WHEN OTHERS THEN
+				NULL;
+			END;
+		END LOOP;
+	EXCEPTION WHEN OTHERS THEN
+		DBMS_OUTPUT.PUT_LINE('Exception in scenario-18');
+		NULL;
+	END;
+	/*Scenario-18 ends*/
+	-----------------------------------------------------------------------------------------------------------
+
+	---CR115
+	BEGIN
+		For idx IN (
+					SELECT inv_id,invoice_no FROM t_inb_invoice inv
+					WHERE active_status = pkg_common_util.v_y_status
+						  AND inv_version = pkg_common_util.v_inb_inv_version_def
+						  AND job_id = p_job_id
+						  AND status = v_status_for_validation
+						  AND inv.inv_credit_note_indicator= pkg_common_util.v_inv_indicator
+						  AND (validation_notes LIKE '%Invalid VAT Taxcode%' OR validation_notes LIKE '%VAT Code <%' OR validation_notes LIKE '%VAT percentage mismatch:%'
+							   OR validation_notes LIKE '%Calculate VAT Percentage%'
+							   OR validation_notes LIKE '%Deviation in Total Cost%'
+							   OR validation_notes LIKE '%Deviation in net Amount with Tax%')
+					)
+		LOOP
+			BEGIN
+				InvoiceStatusRec.EXTEND;
+				v_rec_count := v_rec_count + 1;
+				InvoiceStatusRec(v_rec_count).lr_inv_id	 		:=	idx.inv_id;
+				InvoiceStatusRec(v_rec_count).lr_invoice_no	 	:=	idx.invoice_no;
+				InvoiceStatusRec(v_rec_count).lr_invoice_status :=	pkg_common_util.v_cn_auto_requested_status;
+				InvoiceStatusRec(v_rec_count).lr_invoice_notes	:=	NULL;
+			EXCEPTION
+				WHEN OTHERS THEN
+					NULL;
+			END;
+		END LOOP;
+	EXCEPTION
+		WHEN OTHERS THEN
+			pkg_common_util.pr_error_log
+			(
+				p_event_id        => lv_event_id,
+				p_error_type      => pkg_common_util.v_technical_error,
+				p_error_process   => pkg_common_util.v_inb_inv_verf_error_process,
+				p_log_level       => pkg_common_util.v_error_5,
+				p_log_message     => 'Error Message at CR115 block:'||substr(sqlerrm,1,1000),
+				p_created_by      => gv_proc_name||'.'||lv_proc_name
+			);
+	END;
+	-----------------------------------------------------------------------------------------------------------
+
+	--PRB0047802
+	--Rate exists but calculation was not happended invoices are marked as Disputed internal.....
+    --Status CN Auto requested and Lane not contracted error message update when rate is not found for the container type
+	BEGIN
+		For idx IN (
+					SELECT inv.inv_id,inv.invoice_no, inv.shiptype_id, line_item.rates_id, line_item.bl_no, line_item.container_no, line_item.so_no, line_item.rate_qualifier, line_item.cost_type_id
+					FROM t_inb_invoice inv,
+                    (select inv_id,invoice_no,rates_id, bl_no, null container_no,null so_no,rate_qualifier, cost_type_id from t_inb_inv_bl_line_item bl
+                      where  bl.rates_id IS NOT NULL AND bl.calculated_cost IS NULL
+                      union
+                      select inv_id,invoice_no,rates_id,null, container_no, null,rate_qualifier, cost_type_id from t_inb_inv_cont_line_item cont
+                      where  cont.rates_id IS NOT NULL AND cont.calculated_cost IS null
+                      union
+                      select inv_id,invoice_no,rates_id, null, null, so_no,rate_qualifier, cost_type_id from t_inb_inv_so_line_item so
+                      where  so.rates_id IS NOT NULL AND so.calculated_cost IS NULL) line_item
+					WHERE inv.inv_id = line_item.inv_id
+                          AND inv.active_status = pkg_common_util.v_y_status
+						  AND inv.inv_version = pkg_common_util.v_inb_inv_version_def
+						  AND job_id = p_job_id
+						  AND inv.status = v_status_for_validation
+						  AND inv.inv_credit_note_indicator= pkg_common_util.v_inv_indicator
+					)
+		LOOP
+			BEGIN
+
+            /*    For j IN (
+                        SELECT inv.inv_id,inv.invoice_no, inv.shiptype_id, line_item.rates_id, line_item.bl_no, line_item.container_no, line_item.so_no, line_item.rate_qualifier, line_item.cost_type_id
+                        FROM t_inb_invoice inv,
+                        (select inv_id,invoice_no,rates_id, bl_no, null container_no,null so_no,rate_qualifier, cost_type_id from t_inb_inv_bl_line_item bl
+                          union
+                          select inv_id,invoice_no,rates_id,null, container_no, null,rate_qualifier, cost_type_id from t_inb_inv_cont_line_item cont
+                          union
+                          select inv_id,invoice_no,rates_id, null, null, so_no,rate_qualifier, cost_type_id from t_inb_inv_so_line_item so) line_item
+                        WHERE inv.inv_id = line_item.inv_id
+                              AND inv.active_status = pkg_common_util.v_y_status
+                              AND inv.inv_version = pkg_common_util.v_inb_inv_version_def
+                              AND job_id = p_job_id
+                              AND inv.status = v_status_for_validation
+                              AND inv.inv_credit_note_indicator= pkg_common_util.v_inv_indicator
+                        )
+                LOOP
+
+                        DBMS_OUTPUT.PUT_LINE('INV ID : '||j.inv_id||', cost_type_id : '||j.cost_type_id);
+
+                END LOOP;   */
+
+
+             v_pol_port_code :=NULL;
+             v_pod_port_code :=NULL;
+             v_fd_port_code :=NULL;
+
+             v_edi_code := fn_get_edi_cost_code(
+								p_cost_type_id		=> idx.COST_TYPE_ID,
+								p_shiptype_id		=> NVL(idx.SHIPTYPE_ID,0)
+						  );
+            BEGIN
+				SELECT l.LOCATION_CODE INTO v_pol_port_code
+				FROM T_LOCATION_CODE l, T_INB_INVOICE inv
+				WHERE l.LOCATION_ID = inv.ORIGIN_PORT_ID
+				AND inv.INV_ID = idx.INV_ID;
+			EXCEPTION WHEN OTHERS THEN
+				NULL;
+			END;
+
+			BEGIN
+				SELECT l.LOCATION_CODE INTO v_pod_port_code
+				FROM T_LOCATION_CODE l, T_INB_INVOICE inv
+				WHERE l.LOCATION_ID = inv.DEST_PORT_ID
+				AND inv.INV_ID = idx.INV_ID;
+			EXCEPTION WHEN OTHERS THEN
+				NULL;
+			END;
+
+			BEGIN
+				SELECT l.LOCATION_CODE INTO v_fd_port_code
+				FROM T_LOCATION_CODE l, T_INB_INVOICE inv
+				WHERE l.LOCATION_ID = inv.FINAL_DEST_CITY_ID
+				AND inv.INV_ID = idx.INV_ID;
+			EXCEPTION WHEN OTHERS THEN
+				NULL;
+			END;
+
+            v_lane_ports_string := '(' || v_pol_port_code || '-' || v_pod_port_code || '-' || v_fd_port_code
+									|| CASE WHEN v_dest_country IS NOT NULL THEN '-'||v_dest_country END|| ')';
+
+            IF NVL(idx.rate_qualifier,-1) ='PerContainer'
+            THEN
+               inv_container_type :=NULL;
+               rate_container_type :=NULL;
+
+               SELECT 	DISTINCT conttype_for_rate_calc INTO 	inv_container_type
+						FROM 	t_inb_inv_container inv_cont,
+								t_container cont
+						WHERE    inv_cont.container_no=idx.container_no
+								AND inv_cont.container_type_id = cont.container_id
+								AND inv_cont.inv_id = idx.inv_id;
+
+               SELECT  LISTAGG(container_type, ',') WITHIN GROUP (ORDER BY container_type)  INTO rate_container_type
+                       FROM t_inb_rates_details
+                       WHERE rates_id=idx.rates_id;
+
+               IF  INSTR(','||rate_container_type||',',','||inv_container_type||',') =0
+                 THEN
+                    InvoiceStatusRec.EXTEND;
+                    v_rec_count := v_rec_count + 1;
+                    InvoiceStatusRec(v_rec_count).lr_inv_id	 		:=	idx.inv_id;
+                    InvoiceStatusRec(v_rec_count).lr_invoice_no	 	:=	idx.invoice_no;
+                    InvoiceStatusRec(v_rec_count).lr_invoice_status :=	pkg_common_util.v_cn_auto_requested_status;
+                    InvoiceStatusRec(v_rec_count).lr_error_status   :=	pkg_common_util.v_y_status;
+                    InvoiceStatusRec(v_rec_count).lr_invoice_notes	:= v_edi_code || ' - lane not contracted for container '||inv_container_type||' ' || v_lane_ports_string;
+              END IF;
+
+             ELSE
+
+                IF idx.shiptype_id in (6,7,8)
+                  THEN  v_det_err_msg := PKG_CHECK_NO_CC.pr_ocean(idx.inv_id, idx.shiptype_id);
+                ELSIF idx.shiptype_id in (9,10,11)
+                  THEN  v_det_err_msg := PKG_CHECK_NO_CC.pr_air_truck(idx.inv_id, idx.shiptype_id);
+                END IF;
+
+                DBMS_OUTPUT.PUT_LINE('idx.rates_id : '||idx.rates_id||', idx.container_no : '||idx.container_no||', idx.cost_type_id : '||idx.cost_type_id);
+                DBMS_OUTPUT.PUT_LINE('lANE nOT Contracted Case');
+				InvoiceStatusRec.EXTEND;
+				v_rec_count := v_rec_count + 1;
+				InvoiceStatusRec(v_rec_count).lr_inv_id	 		:=	idx.inv_id;
+				InvoiceStatusRec(v_rec_count).lr_invoice_no	 	:=	idx.invoice_no;
+				InvoiceStatusRec(v_rec_count).lr_invoice_status :=  case when idx.cost_type_id = 299 AND gv_origin_storage_check = 0 THEN pkg_common_util.v_assigned_status
+                                                                        ELSE pkg_common_util.v_disputed_internal END;
+				InvoiceStatusRec(v_rec_count).lr_error_status   :=	pkg_common_util.v_y_status;
+				InvoiceStatusRec(v_rec_count).lr_error_message	:=	gv_rates_exists_cal_missed||v_det_err_msg;
+            END IF;
+
+			EXCEPTION
+				WHEN OTHERS THEN
+					NULL;
+			END;
+		END LOOP;
+	EXCEPTION
+		WHEN OTHERS THEN
+			pkg_common_util.pr_error_log
+			(
+				p_event_id        => lv_event_id,
+				p_error_type      => pkg_common_util.v_technical_error,
+				p_error_process   => pkg_common_util.v_inb_inv_verf_error_process,
+				p_log_level       => pkg_common_util.v_error_5,
+				p_log_message     => 'Error Message at Rates exist but calculation not happended block:'||substr(sqlerrm,1,1000),
+				p_created_by      => gv_proc_name||'.'||lv_proc_name
+			);
+	END;
+
+	-----------------------------------------------------------------------------------------------------------
+	/* RFC-151 for Maersk Line - FCL invoices: Make invoices CN Auto Requested if high deviation present for line items per RFC-151 logic*/
+    --PRB0054816 --Include Container/BL/SO number in validation notes
+	BEGIN
+		FOR idx IN (	SELECT inv.INV_ID, inv.INVOICE_NO, cont.COST_TYPE_ID,inv.SHIPTYPE_ID, cont.ERROR_MESSAGE
+						from T_INB_INVOICE inv, T_INB_INV_CONT_LINE_ITEM cont
+						where inv.INV_ID = cont.INV_ID
+						and inv.ACTIVE_STATUS = pkg_common_util.v_y_status and cont.ACTIVE_STATUS = pkg_common_util.v_y_status
+						and inv.INV_VERSION = pkg_common_util.v_inb_inv_version_def and cont.INV_VERSION = pkg_common_util.v_inb_inv_version_def
+						and inv.JOB_ID = p_job_id
+						and cont.ERROR_MESSAGE IS NOT NULL and cont.ERROR_MESSAGE LIKE '%'||v_already_inv_msg||'%'
+						AND inv.INV_CREDIT_NOTE_INDICATOR = pkg_common_util.v_inv_indicator
+						AND inv.STATUS = v_status_for_validation
+						AND inv.INVOICE_FILE_PATH IS NOT NULL
+						AND inv.INVOICE_FILE_NAME IS NOT NULL
+						UNION ALL
+						SELECT inv.INV_ID, inv.INVOICE_NO, bl.COST_TYPE_ID,inv.SHIPTYPE_ID, bl.ERROR_MESSAGE
+						from T_INB_INVOICE inv, T_INB_INV_BL_LINE_ITEM bl
+						where inv.INV_ID = bl.INV_ID
+						and inv.ACTIVE_STATUS = pkg_common_util.v_y_status and bl.ACTIVE_STATUS = pkg_common_util.v_y_status
+						and inv.INV_VERSION = pkg_common_util.v_inb_inv_version_def and bl.INV_VERSION = pkg_common_util.v_inb_inv_version_def
+						and inv.JOB_ID = p_job_id
+						and bl.ERROR_MESSAGE IS NOT NULL and bl.ERROR_MESSAGE LIKE '%'||v_already_inv_msg||'%'
+						AND inv.INV_CREDIT_NOTE_INDICATOR = pkg_common_util.v_inv_indicator
+						AND inv.STATUS = v_status_for_validation
+						AND inv.INVOICE_FILE_PATH IS NOT NULL
+						AND inv.INVOICE_FILE_NAME IS NOT NULL
+				   ) LOOP
+
+			v_edi_code := fn_get_edi_cost_code(
+								p_cost_type_id		=> idx.COST_TYPE_ID,
+								p_shiptype_id		=> NVL(idx.SHIPTYPE_ID,0)
+						  );
+
+			InvoiceStatusRec.EXTEND;
+			v_rec_count := v_rec_count + 1;
+			InvoiceStatusRec(v_rec_count).lr_inv_id	 		:=	idx.INV_ID;
+			InvoiceStatusRec(v_rec_count).lr_invoice_no	 	:=	idx.INVOICE_NO;
+			InvoiceStatusRec(v_rec_count).lr_invoice_status :=	pkg_common_util.v_cn_auto_requested_status;
+            v_inv_msg_error := idx.ERROR_MESSAGE;
+            v_inv_msg_error := REPLACE(v_inv_msg_error,'Already invoiced with invoices: ','');
+            IF v_inv_msg_error IS NULL THEN
+                InvoiceStatusRec(v_rec_count).lr_invoice_notes	:= v_edi_code || '- rate not matching contract.';
+            ELSE
+                InvoiceStatusRec(v_rec_count).lr_invoice_notes	:=	v_edi_code || idx.ERROR_MESSAGE;
+            END IF;
+
+		END LOOP;
+	EXCEPTION WHEN OTHERS THEN
+		DBMS_OUTPUT.PUT_LINE('Exception in RFC-151 scenario (Maersk Line - FCL)');
+		NULL;
+	END;
+
+	/* RFC-151 for Maersk Line - FCL invoices*/
+	-----------------------------------------------------------------------------------------------------------
+
+	/* RFC-202.1 Scenario-1 : Assign to FIP Inbound group when OnCarriage invoice of the same shipment is not received yet*/
+	BEGIN
+	FOR idx IN (SELECT inv.INV_ID, inv.INVOICE_NO, inv.SHIPTYPE_ID, cont.COST_TYPE_ID, cont.CONTAINER_NO
+				from T_INB_INVOICE inv, T_INB_INV_CONT_LINE_ITEM cont
+				where inv.INV_ID = cont.INV_ID and inv.ACTIVE_STATUS = pkg_common_util.v_y_status and cont.ACTIVE_STATUS = pkg_common_util.v_y_status
+				and inv.INV_VERSION = pkg_common_util.v_inb_inv_version_def and cont.INV_VERSION = pkg_common_util.v_inb_inv_version_def
+				and inv.JOB_ID = p_job_id
+				and cont.ERROR_MESSAGE IS NOT NULL and cont.ERROR_MESSAGE LIKE  '%'||v_oncarr_inv_not_found||'%'
+				AND inv.INV_CREDIT_NOTE_INDICATOR = pkg_common_util.v_inv_indicator
+				AND inv.STATUS = v_status_for_validation
+				AND inv.INVOICE_FILE_PATH IS NOT NULL AND inv.INVOICE_FILE_NAME IS NOT NULL
+
+				) LOOP
+
+		v_edi_code := fn_get_edi_cost_code(
+								p_cost_type_id		=> idx.COST_TYPE_ID,
+								p_shiptype_id		=> NVL(idx.SHIPTYPE_ID,0)
+						  );
+
+		InvoiceStatusRec.EXTEND;
+		v_rec_count := v_rec_count + 1;
+		InvoiceStatusRec(v_rec_count).lr_inv_id	 		:=	idx.INV_ID;
+		InvoiceStatusRec(v_rec_count).lr_invoice_no	 	:=	idx.INVOICE_NO;
+		InvoiceStatusRec(v_rec_count).lr_invoice_status :=	pkg_common_util.v_assigned_status;
+		InvoiceStatusRec(v_rec_count).lr_invoice_notes	:=	'Awaiting OnCarriage invoice of the shipment for cost calculation';
+		InvoiceStatusRec(v_rec_count).lr_market_user_grp_id :=	5;
+
+		END LOOP;
+	EXCEPTION WHEN OTHERS THEN
+		DBMS_OUTPUT.PUT_LINE('Exception in RFC-202.1 scenario - Assign to FIP Inbound when OnCarriage invoice is not found');
+		NULL;
+	END;
+	/* RFC-202.1 Scenario-1 ends */
+
+	-----------------------------------------------------------------------------------------------------------
+    --RFC318 changes starts
+
+	BEGIN
+	FOR idx IN (SELECT DISTINCT inv.inv_id, inv.invoice_no, inv.shiptype_id, cont.cost_type_id, 
+                                cont.container_no,rates.free_days,cont.chargeable_days,cont.applicable_days,
+                                cont.invoiced_cost,cont.calculated_cost,inv.currency_id,inv.carrier_id
+				FROM t_inb_invoice inv, t_inb_inv_cont_line_item cont,t_inb_rates_details rates
+				WHERE inv.inv_id = cont.inv_id 
+                AND inv.active_status = pkg_common_util.v_y_status 
+                AND cont.active_status = pkg_common_util.v_y_status
+				AND inv.inv_version = pkg_common_util.v_inb_inv_version_def 
+                AND cont.inv_version = pkg_common_util.v_inb_inv_version_def
+                AND cont.rates_id = rates.rates_id 
+                AND cont.cost_type_id IN (18,22)
+                --AND cont.calculated_cost = 0
+				AND inv.job_id = p_job_id
+                AND NVL(cont.applicable_days,0) <> 0
+				--AND cont.error_message IS NOT NULL and cont.error_message LIKE  '%'||pkg_cost_split_across_po.gv_milestone_not_avail||'%'
+				AND inv.inv_credit_note_indicator = pkg_common_util.v_inv_indicator
+				AND inv.status = v_status_for_validation
+				AND inv.invoice_file_path IS NOT NULL AND inv.invoice_file_name IS NOT NULL
+
+
+				) LOOP
+
+		v_edi_code := fn_get_edi_cost_code(
+								p_cost_type_id		=> idx.COST_TYPE_ID,
+								p_shiptype_id		=> NVL(idx.SHIPTYPE_ID,0)
+						  );
+        v_tolerance_status := fn_tolerance_check
+                                                (
+                                                    pi_actual_inv_cost		=> idx.invoiced_cost,
+                                                    pi_calculated_inv_cost	=> idx.calculated_cost,
+                                                    pi_shiptype_id			=> NVL(idx.shiptype_id, pkg_common_util.v_not_applicable_shiptype),
+                                                    pi_carrier_id			=> idx.carrier_id,
+                                                    pi_currency_id			=> idx.currency_id,
+                                                    po_tolerance_val		=> v_tolerance_value
+                                                );
+        dbms_output.put_line('Tolerance stattus value is --> '||v_tolerance_status);                                        
+
+        IF v_tolerance_status != 0 THEN                                               
+
+            InvoiceStatusRec.EXTEND;
+            v_rec_count := v_rec_count + 1;
+
+            IF idx.applicable_days < idx.free_days THEN 
+               InvoiceStatusRec(v_rec_count).lr_error_message := 'Calculated days less than agreed number of free days';
+            END IF;
+
+            IF idx.chargeable_days < idx.free_days THEN 
+               InvoiceStatusRec(v_rec_count).lr_error_message := InvoiceStatusRec(v_rec_count).lr_error_message||'|'||'Invoiced days are less than agreed number of free days';
+            END IF;
+
+            IF idx.applicable_days < idx.chargeable_days THEN 
+               InvoiceStatusRec(v_rec_count).lr_error_message := InvoiceStatusRec(v_rec_count).lr_error_message||'|'||'Calculated and invoiced number of days not matching';
+            END IF;        
+
+            IF InvoiceStatusRec(v_rec_count).lr_error_message IS NOT NULL THEN
+                InvoiceStatusRec(v_rec_count).lr_inv_id	 		:=	idx.inv_id;
+                InvoiceStatusRec(v_rec_count).lr_invoice_no	 	:=	idx.invoice_no;
+                InvoiceStatusRec(v_rec_count).lr_invoice_status :=	pkg_common_util.v_cn_auto_requested_status;
+                InvoiceStatusRec(v_rec_count).lr_error_message	:=	InvoiceStatusRec(v_rec_count).lr_error_message||' for EDI '||v_edi_code;
+            END IF;
+        END IF;
+		END LOOP;
+	EXCEPTION WHEN OTHERS THEN
+		DBMS_OUTPUT.PUT_LINE('Exception in RFC-202.1 scenario - Assign to FIP Inbound when OnCarriage invoice is not found');
+		NULL;
+	END; 
+
+	BEGIN
+	FOR idx IN (SELECT inv.inv_id, inv.invoice_no, inv.shiptype_id, cont.cost_type_id, cont.container_no,cont.error_message
+				FROM t_inb_invoice inv, t_inb_inv_cont_line_item cont
+				WHERE inv.inv_id = cont.inv_id 
+                AND inv.active_status = pkg_common_util.v_y_status 
+                AND cont.active_status = pkg_common_util.v_y_status
+				AND inv.inv_version = pkg_common_util.v_inb_inv_version_def 
+                AND cont.inv_version = pkg_common_util.v_inb_inv_version_def
+                AND cont.cost_type_id IN (18,22)
+				AND inv.job_id = p_job_id
+				--AND (cont.error_message IS NOT NULL and cont.error_message LIKE  '%'||pkg_cost_split_across_po.gv_milestone_not_avail||'%')
+                AND cont.applicable_days IS NULL
+				AND inv.inv_credit_note_indicator = pkg_common_util.v_inv_indicator
+				AND inv.status = v_status_for_validation
+				AND inv.invoice_file_path IS NOT NULL AND inv.invoice_file_name IS NOT NULL
+
+				) LOOP
+
+		v_edi_code := fn_get_edi_cost_code(
+								p_cost_type_id		=> idx.COST_TYPE_ID,
+								p_shiptype_id		=> NVL(idx.SHIPTYPE_ID,0)
+						  );
+
+		InvoiceStatusRec.EXTEND;
+		v_rec_count := v_rec_count + 1;
+		InvoiceStatusRec(v_rec_count).lr_inv_id	 		:=	idx.INV_ID;
+		InvoiceStatusRec(v_rec_count).lr_invoice_no	 	:=	idx.INVOICE_NO;
+		InvoiceStatusRec(v_rec_count).lr_invoice_status :=	pkg_common_util.v_assigned_status;
+        InvoiceStatusRec(v_rec_count).lr_invoice_notes	:= CASE WHEN idx.error_message LIKE '%'||pkg_cost_split_across_po.gv_milestone_not_avail||'%' THEN
+                                                                     pkg_cost_split_across_po.gv_milestone_not_avail||' for EDI '||v_edi_code||' for container '||idx.container_no
+                                                                ELSE
+                                                                     pkg_cost_split_across_po.gv_ml_shp_not_avail||' for container '||idx.container_no
+                                                                END;
+		END LOOP;
+	EXCEPTION WHEN OTHERS THEN
+		DBMS_OUTPUT.PUT_LINE('Exception in RFC-202.1 scenario - Assign to FIP Inbound when OnCarriage invoice is not found');
+		NULL;
+	END;
+
+
+    --RFC318 Changes end																											
+
+	FOR idx in 1 .. InvoiceStatusRec.COUNT LOOP
+		BEGIN
+            SELECT INVOICE_STATUS into v_invoice_status_temp FROM T_INB_INVOICE where INV_ID = 	InvoiceStatusRec(idx).lr_inv_id;
+
+            DBMS_OUTPUT.PUT_LINE('v_invoice_status_temp : '||v_invoice_status_temp);
+            DBMS_OUTPUT.PUT_LINE('InvoiceStatusRec(idx).lr_invoice_status : '||InvoiceStatusRec(idx).lr_invoice_status);
+
+			UPDATE T_INB_INVOICE
+			SET INVOICE_STATUS = CASE WHEN INVOICE_STATUS = pkg_common_util.v_cn_auto_requested_status THEN INVOICE_STATUS
+									  WHEN InvoiceStatusRec(idx).lr_invoice_status NOT IN (-1,-2) THEN InvoiceStatusRec(idx).lr_invoice_status
+									  ELSE INVOICE_STATUS END,
+				VALIDATION_NOTES =	LTRIM(VALIDATION_NOTES || ' | ' || InvoiceStatusRec(idx).lr_invoice_notes, ' | '),
+                ERROR_MESSAGE = LTRIM(ERROR_MESSAGE || ' | ' || InvoiceStatusRec(idx).lr_error_message, ' | '),
+				ERROR_STATUS ='Y',
+				MODIFICATION_DATE = SYSDATE,
+				LAST_MODIFIED_BY = lv_proc_name,
+				MARKET_USER_GRP_ID = CASE WHEN InvoiceStatusRec(idx).lr_market_user_grp_id IS NOT NULL THEN InvoiceStatusRec(idx).lr_market_user_grp_id ELSE MARKET_USER_GRP_ID END,
+				JOB_ID = CASE WHEN InvoiceStatusRec(idx).lr_invoice_status NOT IN (-1,-2) THEN 999 ELSE job_id END,
+				STATUS = CASE WHEN InvoiceStatusRec(idx).lr_invoice_status NOT IN (-1,-2) THEN pkg_common_util.v_inb_inv_matching_completed ELSE status END
+			WHERE INV_ID = 	InvoiceStatusRec(idx).lr_inv_id
+			AND INVOICE_NO = InvoiceStatusRec(idx).lr_invoice_no
+			AND ACTIVE_STATUS = pkg_common_util.v_y_status
+			AND invoice_file_name IS NOT NULL AND invoice_file_path IS NOT NULL;
+		EXCEPTION WHEN OTHERS THEN
+			NULL;
+		END;
+
+	END LOOP;
+
+
+
+
+	UPDATE T_INB_INVOICE
+	SET MARKET_USER_GRP_ID = 108
+	WHERE INVOICE_STATUS = pkg_common_util.v_disputed_internal
+	AND JOB_ID = 999
+	AND MARKET_USER_GRP_ID <> 108
+	AND INV_VERSION = pkg_common_util.v_inb_inv_version_def
+	AND ACTIVE_STATUS = pkg_common_util.v_y_status;
+
+
+	COMMIT;
+
+
+
+	FOR idx in 1 .. InvoiceStatusRec.COUNT LOOP
+		BEGIN
+			v_invoice_found := FALSE;
+
+			--CR98
+			FOR idx2 in 1 .. InvoiceList.COUNT LOOP
+				IF InvoiceStatusRec(idx).lr_inv_id = InvoiceList(idx2).lr_inv_id THEN
+					v_invoice_found := TRUE;
+					EXIT;
+				END IF;
+			END LOOP;
+
+			IF v_invoice_found = FALSE THEN
+				InvoiceList.EXTEND;
+				v_inv_rec_count := v_inv_rec_count + 1;
+				InvoiceList(v_inv_rec_count).lr_invoice_no := InvoiceStatusRec(idx).lr_invoice_no;
+				InvoiceList(v_inv_rec_count).lr_inv_id := InvoiceStatusRec(idx).lr_inv_id;
+			END IF;
+
+		EXCEPTION WHEN OTHERS THEN
+			NULL;
+		END;
+	END LOOP;
+
+
+	FOR idx in 1 .. InvoiceList.COUNT LOOP
+		BEGIN
+			EXECUTE IMMEDIATE 'SELECT INVOICE_NO, CARRIER_ID, INVOICE_STATUS, NOTES ||'' | ''|| VALIDATION_NOTES, ERROR_MESSAGE, MARKET_USER_GRP_ID
+								FROM T_INB_INVOICE
+								WHERE INVOICE_NO = :1 AND ACTIVE_STATUS = :2 AND INV_VERSION = :3 AND INV_ID=:4'
+			BULK COLLECT INTO InvoiceNotificationRec
+			USING InvoiceList(idx).lr_invoice_no, pkg_common_util.v_y_status, pkg_common_util.v_inb_inv_version_def,InvoiceList(idx).lr_inv_id;
+
+			IF InvoiceNotificationRec(1).lr_invoice_status IN (pkg_common_util.v_cn_auto_requested_status,pkg_common_util.v_disputed_internal) THEN
+
+				pkg_load_inbound_invoices.sp_notification_rec_insertion
+				(
+					pi_invoice_no				=> InvoiceNotificationRec(1).lr_invoice_no,
+					pi_carrier_id				=> InvoiceNotificationRec(1).lr_carrier_id,
+					pi_notification_category	=> CASE WHEN InvoiceNotificationRec(1).lr_invoice_status = pkg_common_util.v_cn_auto_requested_status
+															THEN pkg_common_util.v_inb_inv_cn_auto_requested
+														WHEN InvoiceNotificationRec(1).lr_invoice_status = pkg_common_util.v_disputed_internal
+															THEN pkg_common_util.v_inb_inv_dispute_internal END,
+					pi_notification_reason		=> CASE WHEN InvoiceNotificationRec(1).lr_invoice_status = pkg_common_util.v_cn_auto_requested_status
+															THEN InvoiceNotificationRec(1).lr_notes
+														WHEN InvoiceNotificationRec(1).lr_invoice_status = pkg_common_util.v_disputed_internal
+															THEN InvoiceNotificationRec(1).lr_error_message END,
+					pi_market_user_id			=> CASE WHEN InvoiceNotificationRec(1).lr_invoice_status = pkg_common_util.v_cn_auto_requested_status
+															THEN pkg_load_inbound_invoices.fn_get_carrier_assigned_roleid(InvoiceNotificationRec(1).lr_carrier_id)
+														ELSE InvoiceNotificationRec(1).lr_market_user_grp_id END
+				);
+			END IF;
+		EXCEPTION WHEN OTHERS THEN
+			NULL;
+		END;
+	END LOOP;
+
+	pkg_common_util.pr_event_log
+	(
+		p_event_id           => lv_event_id,
+		p_process_id         => lv_process_id,
+		p_proc_name          => lv_proc_name,
+		p_no_of_rec_proce    => InvoiceList.COUNT,
+		p_status             => pkg_common_util.v_status_end,
+		p_process_name       => gv_proc_name,
+		p_last_modified_by   => lv_last_modified_by
+	);
+
+
+EXCEPTION WHEN OTHERS THEN
+	DBMS_OUTPUT.PUT_LINE('Exception while invoice validation   '||SQLERRM);
+
+	pkg_common_util.pr_error_log
+	(
+		p_event_id        => lv_event_id,
+		p_error_type      => pkg_common_util.v_technical_error,
+		p_error_process   => pkg_common_util.v_inb_inv_verf_error_process,
+		p_log_level       => pkg_common_util.v_error_5,
+		p_log_message     => 'Error Message:'||substr(sqlerrm,1,1000),
+		p_created_by      => gv_proc_name||'.'||lv_proc_name
+	);
+	NULL;
+
+
+END pr_invoice_validation;
+
+
+FUNCTION fn_get_edi_cost_code
+(
+	p_cost_type_id		IN	NUMBER,
+	p_shiptype_id		IN	NUMBER
+)RETURN VARCHAR2
+IS
+lv_edi_code		VARCHAR2(50);
+BEGIN
+	IF p_cost_type_id = 14 THEN
+		lv_edi_code := '1013';
+	ELSIF p_cost_type_id = 20 AND p_shiptype_id = 6 THEN
+		lv_edi_code := '1016,1017,1018,1019';
+	ELSIF p_cost_type_id = 20 AND p_shiptype_id = 7 THEN
+		lv_edi_code := '1025';
+	ELSE
+		SELECT NVL(cm.EDI_COST_CODE,CST.COST_TYPE_DESC) INTO lv_edi_code
+		FROM T_COSTTYPE cst, T_COSTCODE_MAPPING cm
+		WHERE cst.COST_TYPE_CODE = cm.FIP_COST_TYPE_CODE(+) AND cst.cost_type_id = p_cost_type_id
+		AND ROWNUM=1;
+	END IF;
+
+	RETURN lv_edi_code;
+
+EXCEPTION WHEN OTHERS THEN
+	lv_edi_code := '';
+END fn_get_edi_cost_code;
+/* CR66+69 ends*/
+
+
+END pkg_inb_inv_matching;

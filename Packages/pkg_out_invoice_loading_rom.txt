@@ -1,0 +1,91 @@
+create or replace PACKAGE PKG_OUT_INVOICE_LOADING_ROM
+IS
+	gv_package_name			VARCHAR2(30):='PKG_OUT_INVOICE_LOADING_ROM';
+	TYPE nt_master_data IS TABLE OF NUMBER INDEX BY VARCHAR2(100);
+	nt_carrier_data 			nt_master_data;
+	nt_carrier_data_inv			nt_master_data;
+	nt_pallet_id				nt_master_data;
+	nt_shiptype_data			nt_master_data;
+	nt_warehouse_data			nt_master_data;
+	nt_country_data				nt_master_data;
+	nt_currency_data            nt_master_data;
+
+	nt_shipment_invoce_units	nt_master_data;
+	v_interface_name          	VARCHAR2 (100) := 'PKG_LOAD_OUTBOUND_INVOICES';
+	v_modified_by             	VARCHAR2 (100) := 'OUT_INVOICE_LOADING';
+	v_def_country_code		   VARCHAR2 (2)  := 'XX';
+	v_process_id               NUMBER;
+	v_err_msg                  VARCHAR2 (4000);
+	v_ups_carr_id              INTEGER;
+	v_event_id                 NUMBER;
+	v_mail_msg                 VARCHAR2 (4000);
+	v_job_id                   NUMBER;
+	v_no_of_rec_proces         NUMBER;
+	v_procedure_name           VARCHAR2 (200);
+	v_batch_size               NUMBER := 50;
+	v_ext_shipment_count       NUMBER;
+	c_status_start             VARCHAR2 (50) := 'STARTED';
+	c_status_end               VARCHAR2 (50) := 'COMPLETED';
+	v_package_name             VARCHAR2 (100) := 'PKG_OUT_INVOICE_LOADING_ROM';
+	v_cost_category_dbl_bkd    INTEGER := NULL;
+	v_err_sts                  VARCHAR2 (20);
+	v_dup_shipment_flag        INTEGER;
+	v_warehouse_code           VARCHAR2 (20);
+	v_yes_const                VARCHAR2 (3) := 'Yes';
+	v_no_const                 VARCHAR2 (2) := 'No';
+	v_out_shpload_end          VARCHAR2 (100) := 'OUT Shipments Loaded';
+	v_out_crtload_end          VARCHAR2 (100) := 'OUT Cartons Loaded';
+	v_active_flag              VARCHAR2 (1) := 'Y';
+	v_warehouse_count          INTEGER;
+	v_warehouse_consolidated   INTEGER := 4;
+	v_out_sumload_end          VARCHAR2 (100) := 'OUT Summary Info Loaded';
+	v_def_reject_status        VARCHAR2 (20) := 'Incomplete';
+	v_def_sent_ams_status      VARCHAR2 (20) := 'Incomplete';
+	v_def_approval_status      VARCHAR2 (20) := 'Not Assigned';
+	v_def_match_status         INTEGER := 99;
+	gv_shipment_cnt_miss		NUMBER := 555;
+	gv_shipment_inv_amt_miss	NUMBER := 556;
+	gv_ship_line_not_exist		NUMBER := 558;
+	gv_invoice_processing_exce	NUMBER := 559;
+	v_out_inv_load_job_id		NUMBER := 28;
+	v_out_inv_load_to_final_comp     NUMBER := 210;
+	v_out_load_inv_comp              NUMBER := 170;
+
+	v_return_costtype			NUMBER := 10215;
+	v_undel_return_costtype		NUMBER := 10424;
+	v_home_delivery_service		VARCHAR2 (20) := 'Home Delivery';
+	v_return_service		    VARCHAR2 (20) := 'Return';
+	v_undel_return_service		VARCHAR2 (20) := 'undel. Return';
+    v_rom_to_city                          varchar2(10):='London';
+    v_rom_from_city                         varchar2(10):='Rieste';
+PROCEDURE sp_master_data;
+
+PROCEDURE sp_out_invoice_pre_processing
+(
+	pi_invoice_no					IN 	t_out_inv_csv_stg.invoice_no%TYPE,
+    pi_tolerance                    IN NUMBER
+
+);
+
+PROCEDURE pr_load_out_inv
+(
+	pi_invoice_no					IN 	t_out_inv_csv_stg.invoice_no%TYPE
+);
+
+PROCEDURE sp_out_invoice_controller;
+
+/*FUNCTION fn_return_carrier (pi_acc_no               IN VARCHAR2,
+							pi_rel_carrier_acc_no   IN VARCHAR2,
+							pi_col_carrier_acc_no   IN VARCHAR2)
+RETURN VARCHAR2;*/
+
+PROCEDURE sp_cost_type_fetch
+(
+	pi_cost_type_code					IN VARCHAR2,
+	pi_shiptype_id						IN NUMBER,
+	pi_type								IN VARCHAR2,
+	po_cost_type_id						OUT NUMBER,
+	po_charge_type						OUT VARCHAR2
+);
+
+END PKG_OUT_INVOICE_LOADING_ROM;

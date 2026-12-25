@@ -1,0 +1,167 @@
+create or replace TRIGGER TRG_T_PODELY_ION_MAP
+   AFTER INSERT OR
+         DELETE OR
+         UPDATE OF NOTIFY_PARTY_NAME,PODELY_COUNTRY_CODE,PODELY_CITY,DEFAULT_ION,MOT_ID,SAIL_TYPE_ID,ACTIVE_STATUS
+   ON T_PODELY_ION_MAP
+   FOR EACH ROW
+DECLARE
+   l_action        VARCHAR2 (1);
+   l_notes         VARCHAR2 (250);
+   l_audit_check   INTEGER;
+   l_new_value        VARCHAR2(200);
+   l_old_value        VARCHAR2(200);
+   lv_invoice_status VARCHAR2(100);
+   lv_status          VARCHAR2(100);
+   
+   lv_old_podely_cntry				T_COUNTRY.COUNTRY_NAME%TYPE;
+   lv_new_podely_cntry				T_COUNTRY.COUNTRY_NAME%TYPE;
+   
+   lv_old_mot_id					T_SHIPMODE.SHIP_MODE%TYPE;
+   lv_new_mot_id					T_SHIPMODE.SHIP_MODE%TYPE;
+   
+   lv_old_sail_type_id				T_SAILTYPE.SAIL_TYPE_DESC%TYPE;
+   lv_new_sail_type_id				T_SAILTYPE.SAIL_TYPE_DESC%TYPE; 
+   
+   PRAGMA AUTONOMOUS_TRANSACTION;
+BEGIN
+	IF DELETING  THEN
+		l_action := 'D';
+		l_notes := 'Record is Deleted ';
+	ELSIF INSERTING  THEN
+		l_action := 'I';
+		l_notes := 'Record is Inserted ';
+	ELSIF UPDATING     THEN
+		l_action := 'U';
+		l_notes := 'Record is Updated';
+	END IF;
+
+    IF ( (l_action = 'D') OR (l_action = 'I')) THEN         
+		pr_inb_audit_data_insert
+		(                   
+		   p_user       => CASE l_action   WHEN 'D' THEN :old.MODIFIED_BY ELSE :new.CREATED_BY END,
+		   p_notes      => l_notes,
+		   p_action     => l_action,
+		   p_tbl_name   => 'T_PODELY_ION_MAP',
+		   p_podely_ion_map_id     => CASE l_action   WHEN 'D' THEN :old.podely_ion_map_id  ELSE :new.podely_ion_map_id  END
+		);
+
+    ELSIF l_action = 'U'   THEN	
+	
+		BEGIN 
+			SELECT COUNTRY_NAME INTO lv_old_podely_cntry FROM t_country WHERE country_code=:old.podely_country_code;
+		EXCEPTION 
+			WHEN OTHERS THEN 
+				NULL;
+		END;		
+		
+		BEGIN 
+			SELECT COUNTRY_NAME INTO lv_new_podely_cntry FROM t_country WHERE country_code=:new.podely_country_code;
+		EXCEPTION 
+			WHEN OTHERS THEN 
+				NULL;
+		END;		
+				
+		BEGIN 
+			SELECT ship_mode INTO lv_old_mot_id FROM t_shipmode WHERE ship_mode_id=:old.mot_id;
+		EXCEPTION 
+			WHEN OTHERS THEN 
+				NULL;
+		END;		
+		
+		BEGIN 
+			SELECT ship_mode INTO lv_new_mot_id FROM t_shipmode WHERE ship_mode_id=:new.mot_id;
+		EXCEPTION 
+			WHEN OTHERS THEN 
+				NULL;
+		END;
+
+		BEGIN 
+			SELECT sail_type_desc INTO lv_old_sail_type_id FROM t_sailtype WHERE sail_type_id=:old.sail_type_id;
+		EXCEPTION 
+			WHEN OTHERS THEN 
+				NULL;
+		END;		
+		
+		BEGIN 
+			SELECT sail_type_desc INTO lv_new_sail_type_id FROM t_sailtype WHERE sail_type_id=:new.sail_type_id;
+		EXCEPTION 
+			WHEN OTHERS THEN 
+				NULL;
+		END;
+		
+         pr_inb_audit_data_insert (
+                                   p_old_val    => :OLD.NOTIFY_PARTY_NAME,
+                                   p_new_val    => :NEW.NOTIFY_PARTY_NAME,
+                                   p_column     => 'NOTIFY_PARTY_NAME',
+                                   p_user       => :new.MODIFIED_BY,
+                                   p_notes      => l_notes,
+                                   p_action     => l_action,
+                                   p_tbl_name   => 'T_PODELY_ION_MAP',
+								   p_podely_ion_map_id     => :new.podely_ion_map_id
+								   );
+		
+         pr_inb_audit_data_insert (
+                                   p_old_val    => lv_old_podely_cntry,
+                                   p_new_val    => lv_new_podely_cntry,
+                                   p_column     => 'PODELY_COUNTRY_CODE',
+                                   p_user       => :new.MODIFIED_BY,
+                                   p_notes      => l_notes,
+								   p_action     => l_action,
+                                   p_tbl_name   => 'T_PODELY_ION_MAP',
+								   p_podely_ion_map_id     => :new.podely_ion_map_id);
+		
+         pr_inb_audit_data_insert (
+                                   p_old_val    => :OLD.PODELY_CITY,
+                                   p_new_val    => :NEW.PODELY_CITY,
+                                   p_column     => 'PODELY_CITY',
+                                   p_user       => :new.MODIFIED_BY,
+                                   p_notes      => l_notes,
+								   p_action     => l_action,
+                                   p_tbl_name   => 'T_PODELY_ION_MAP',
+								   p_podely_ion_map_id     => :new.podely_ion_map_id);
+		 pr_inb_audit_data_insert (
+                                   p_old_val    => :OLD.DEFAULT_ION,
+                                   p_new_val    => :NEW.DEFAULT_ION,
+                                   p_column     => 'DEFAULT_ION',
+                                   p_user       => :new.MODIFIED_BY,
+                                   p_notes      => l_notes,
+								    p_action     => l_action,
+                                   p_tbl_name   => 'T_PODELY_ION_MAP',
+								   p_podely_ion_map_id     => :new.podely_ion_map_id);
+         pr_inb_audit_data_insert (
+                                   p_old_val    => lv_old_mot_id,
+                                   p_new_val    => lv_new_mot_id,
+                                   p_column     => 'MOT_ID',
+                                   p_user       => :new.MODIFIED_BY,
+                                   p_notes      => l_notes,
+								    p_action     => l_action,
+                                   p_tbl_name   => 'T_PODELY_ION_MAP',
+								   p_podely_ion_map_id     => :new.podely_ion_map_id);
+        
+		pr_inb_audit_data_insert (
+                                   p_old_val    => lv_old_sail_type_id,
+                                   p_new_val    => lv_new_sail_type_id,
+                                   p_column     => 'SAIL_TYPE_ID',
+                                   p_user       => :new.MODIFIED_BY,
+                                   p_notes      => l_notes,
+								    p_action     => l_action,
+                                   p_tbl_name   => 'T_PODELY_ION_MAP',
+								   p_podely_ion_map_id     => :new.podely_ion_map_id);
+								   
+         pr_inb_audit_data_insert (
+                                   p_old_val    => :OLD.ACTIVE_STATUS,
+                                   p_new_val    => :NEW.ACTIVE_STATUS,
+                                   p_column     => 'ACTIVE_STATUS',
+                                   p_user       => :new.MODIFIED_BY,
+                                   p_notes      => l_notes,
+								    p_action     => l_action,
+                                   p_tbl_name   => 'T_PODELY_ION_MAP',
+								   p_podely_ion_map_id     => :new.podely_ion_map_id);
+    END IF;
+	COMMIT;	
+EXCEPTION
+   WHEN OTHERS
+   THEN
+      Raise_Application_Error (-20020, SUBSTR (SQLERRM||'-'||DBMS_UTILITY.FORMAT_ERROR_BACKTRACE (), 1, 500));
+END TRG_T_PODELY_ION_MAP;
+

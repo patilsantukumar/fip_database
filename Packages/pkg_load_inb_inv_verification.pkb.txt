@@ -1,0 +1,551 @@
+create or replace PACKAGE BODY PKG_LOAD_INB_INV_VERIFICATION
+AS
+   /*-------------------------------------------------------------------------------
+      NAME:       PKG_LOAD_INB_INV_VERIFICATION
+      PURPOSE: Invoice Verification includes calculation of cost based on the data in the invoice and the
+      agreed upon rates, and comparing the invoiced cost with the calculated costs.
+
+      REVISIONS:
+      Ver        Date        Author           Description
+      ---------  ----------  ---------------  ------------------------------------
+      1.0        12/7/2015      Venkata Sudheer       1. Created this package body
+   -------------------------------------------------------------------------------*/
+
+   /* Cost Calculation Variables */
+
+   v_interface_name          VARCHAR2 (30) := 'PKG_LOAD_INB_INV_VERIFICATION'; -- Package Name
+   v_batch_procedure_name    VARCHAR2 (30) ;
+   v_batch_event_id          NUMBER ;
+   v_procedure_name          VARCHAR2 (30);                  -- Procedure Name
+   v_last_modified_by        VARCHAR2 (30);
+   v_no_of_rec_proces        NUMBER;
+   v_process_id              NUMBER;
+   v_err_msg                 VARCHAR2 (4000);
+   v_errno                   NUMBER;
+   v_status_flag             VARCHAR2(1);
+   v_enable_flag             VARCHAR2(1);
+
+   TYPE inv_verify IS RECORD
+   (inv_id t_inb_invoice.inv_id%TYPE,
+    invoice_no t_inb_invoice.invoice_no%TYPE,
+    carrier_id t_carrier.carrier_id%TYPE);
+
+   TYPE inv_verify_tab IS TABLE OF inv_verify;
+   inv_verify_rec inv_verify_tab;
+
+   lv_msg_id				NUMBER;
+
+
+      PROCEDURE pr_revalidate_invoice(p_inv_list VARCHAR2 ,
+                                      p_user_id VARCHAR2)
+      IS
+      /*----------------------------------------------------------------------------------------------
+      NAME:       PR_REVALIDATE_INVOICE
+      PURPOSE:    This procedure is used for revalidating the invoice by user
+                  and updates revalidation status after completion of CostSplit , CostCalculation ,
+
+
+      REVISIONS:
+      Ver        Date        Author           Description
+      ---------  ----------  ---------------  ------------------------------------
+      1.0        11/10/2015   Venkata Sudheer   Created this package Body
+     ------------------------------------------------------------------------------------------------*/
+
+     TYPE InvoiceList IS VARRAY(100) OF VARCHAR2(100);
+     Invoice_rec InvoiceList;
+     derive_inv_stmt varchar2(1000);
+
+     BEGIN
+          v_batch_procedure_name := 'PR_REVALIDATE_INVOICE';
+          v_batch_event_id       := sq_event_id.NEXTVAL;
+          v_process_id           := sq_job_id.NEXTVAL;
+
+     -- log event into t_fia_event_log table with Started status
+                  pkg_common_util.pr_event_log (
+                     p_event_id          => v_batch_event_id,
+                     p_process_id        => v_process_id,
+                     p_proc_name         => v_batch_procedure_name,
+                     p_no_of_rec_proce   => v_no_of_rec_proces,
+                     p_status            => pkg_common_util.v_status_start,
+                     p_process_name      => v_interface_name,
+                     p_last_modified_by  => p_user_id);
+
+					/* Preparing Statement  for Converting the Invoice list received into records */
+                    derive_inv_stmt := 'SELECT TRIM (REGEXP_SUBSTR (t.inv_id,
+                                                ''[^,]+'',
+                                                1,
+                                                lines.COLUMN_VALUE))
+                      FROM (SELECT :1 inv_id FROM DUAL) t,
+                           TABLE (
+                              CAST (
+                                 MULTISET (    SELECT LEVEL
+                                                 FROM DUAL
+                                           CONNECT BY INSTR (t.inv_id,
+                                                             '','',
+                                                             1,
+                                                             LEVEL - 1) > 0) AS SYS.odciNumberList)) lines';
+
+
+                    /* Convert Invoice list received into records , store data in Invoice_rec Varray */
+                    EXECUTE IMMEDIATE derive_inv_stmt BULK COLLECT INTO  Invoice_rec USING p_inv_list;
+
+					--dbms_output.put_line(p_inv_list||' '||Invoice_rec.count);
+
+					/* Update JobID to all the invoices received */
+					--Don't update the status when invoice is material country and po missing status
+                      FORALL idx IN  Invoice_rec.FIRST .. Invoice_rec.LAST
+                        UPDATE t_inb_invoice
+                           SET job_id = v_process_id,
+                               last_modified_by = p_user_id,
+                               status = CASE WHEN status = pkg_common_util.g_po_missing_material_ctry THEN status
+											 WHEN po_missing_date IS NOT NULL AND inv_credit_note_indicator = 'ZZ' THEN pkg_common_util.v_inb_inv_matching_completed
+											 WHEN po_missing_date IS NOT NULL AND inv_credit_note_indicator = '00' THEN pkg_common_util.g_cost_split_sts
+											 ELSE pkg_common_util.v_inb_inv_received_pdf END, --<<WAVE2 Requirement >>----
+							   modification_date = sysdate,
+                               revalidate_status = 'P',
+							   market_user_grp_id = CASE WHEN po_missing_date IS NOT NULL THEN market_user_grp_id ELSE NULL END,
+							   invoice_status = NULL,
+							   failed_reason  = NULL
+                         WHERE inv_id = Invoice_rec (idx)
+						 --PRB0053005 Excluding the invoices which are not having PDF from revalidation
+							AND invoice_file_name IS NOT NULL AND invoice_file_path IS NOT NULL;
+
+					--Because of this invoice revalidation is taking long time
+					-- BEGIN
+						-- SELECT 	MIN(msg_id) INTO lv_msg_id
+						-- FROM 	t_inb_notifications
+						-- WHERE TO_DATE(created_date)=TO_DATE(SYSDATE);
+					-- EXCEPTION
+						-- WHEN OTHERS THEN
+							-- lv_msg_id:=NULL;
+					-- END;
+
+
+					/* Delete the Invoice list from Notification errors if created on same day */
+                    FORALL idx IN  Invoice_rec.FIRST .. Invoice_rec.LAST
+                        DELETE t_inb_notifications
+                        WHERE (invoice_no , carrier , TRUNC(CREATED_DATE)) IN (
+                        SELECT invoice_no , fn_get_common_description ( carrier_ID , 'CARRIER') , TRUNC(SYSDATE) FROM
+                        t_inb_invoice WHERE inv_id = Invoice_rec(idx));
+
+                    COMMIT;
+
+					--If already inactive records exists then go to delete those records
+					--Don't delete material countries PO Details and line item details
+					FORALL idx IN Invoice_rec.FIRST .. Invoice_rec.LAST
+					DELETE t_inb_inv_po_line_item item
+					WHERE  inv_id = Invoice_rec(idx)
+						   AND active_status = pkg_common_util.v_n_status --<<WAVE2 Requirement >>----
+						   AND EXISTS (SELECT 1 FROM t_inb_invoice inv WHERE inv.status = pkg_common_util.v_inb_inv_received_pdf
+						   AND inv.inv_id = item.inv_id AND inv.inv_id = Invoice_rec(idx))
+						   ;
+					COMMIT;
+
+					FORALL idx IN Invoice_rec.FIRST .. Invoice_rec.LAST
+					DELETE t_inb_inv_po po
+					WHERE  inv_id = Invoice_rec(idx)
+						   AND active_status = pkg_common_util.v_n_status --<<WAVE2 Requirement >>----
+						   AND EXISTS (SELECT 1 FROM t_inb_invoice inv WHERE inv.status = pkg_common_util.v_inb_inv_received_pdf
+						   AND inv.inv_id = po.inv_id AND inv.inv_id = Invoice_rec(idx))
+						   ;
+					COMMIT;
+
+
+					--Marking Inactive Status Before running revalidate
+					FORALL idx IN Invoice_rec.FIRST .. Invoice_rec.LAST
+					UPDATE t_inb_inv_po po
+					SET	   active_status = pkg_common_util.v_n_status
+					WHERE  inv_id = Invoice_rec(idx)
+						   AND active_status = pkg_common_util.g_active_sts --<<WAVE2 Requirement >>----
+						   AND EXISTS (SELECT 1 FROM t_inb_invoice inv WHERE inv.status = pkg_common_util.v_inb_inv_received_pdf
+						   AND inv.inv_id = po.inv_id AND inv.inv_id = Invoice_rec(idx))						   ;
+					COMMIT;
+
+					FORALL idx IN Invoice_rec.FIRST .. Invoice_rec.LAST
+					UPDATE t_inb_inv_po_line_item item
+					SET	   active_status = pkg_common_util.v_n_status
+					WHERE  inv_id = Invoice_rec(idx)
+						   AND active_status = pkg_common_util.g_active_sts --<<WAVE2 Requirement >>----
+						   AND EXISTS (SELECT 1 FROM t_inb_invoice inv WHERE inv.status = pkg_common_util.v_inb_inv_received_pdf
+						   AND inv.inv_id = item.inv_id AND inv.inv_id = Invoice_rec(idx))						   ;
+					COMMIT;
+
+                     /* Calling Cost Split Procedure to perform cost Split functionality */
+                     PKG_COST_SPLIT_ACROSS_PO.sp_cost_spliting_po ( v_process_id ) ;
+
+					 --Delete the Inactive records from Inv PO/Inv Po Line if cost split is success
+					 FORALL idx IN Invoice_rec.FIRST .. Invoice_rec.LAST
+					 DELETE t_inb_inv_po_line_item
+					 WHERE  inv_id = Invoice_rec(idx)
+						   AND active_status = pkg_common_util.v_n_status
+						  -- AND inv_id IN  (SELECT ss.inv_id FROM t_inb_invoice ss
+						--				  WHERE ss.status IN (pkg_common_util.g_awaiting_ion_sts,pkg_common_util.g_cost_split_sts)
+						--				  AND ss.inv_id = Invoice_rec(idx)
+						--			   )
+						;
+					 COMMIT;
+
+					 FORALL idx IN Invoice_rec.FIRST .. Invoice_rec.LAST
+					 DELETE t_inb_inv_po
+					 WHERE  inv_id = Invoice_rec(idx)
+						   AND active_status = pkg_common_util.v_n_status
+						  -- AND inv_id IN  (SELECT ss.inv_id FROM t_inb_invoice ss
+							--			WHERE ss.status IN (pkg_common_util.g_awaiting_ion_sts,pkg_common_util.g_cost_split_sts)
+							--			AND ss.inv_id = Invoice_rec(idx)
+							--		   )
+									   ;
+					 COMMIT;
+
+
+                     /*Calling Cost Type Validation procedure to validate costTypes against Incoterm of Invoice*/
+                     PKG_INB_INV_COST_CALCULATION.pr_cost_type_validation ( v_process_id );
+
+                     /*Calling Cost Calculation procedure to Compute cost of invoice line items and total cost*/
+                     PKG_INB_INV_COST_CALCULATION.pr_cost_calculation ( v_process_id ) ;
+
+					 --CR66+69
+					 PKG_INB_INV_MATCHING.pr_invoice_validation ( v_process_id ) ;
+
+                     /*Calling Invoice matching procedure to compare calculated Cost and InvoicedCost ( from Gtnexus) */
+                     PKG_INB_INV_MATCHING.sp_inb_inv_matching_main ( v_process_id ) ;
+
+                     /*Calling Invoice Legal verification proc to validate the fields updated in Invoice are as per legal requirements */
+                     PKG_INB_INV_LEGAL_VERIFICATION.pr_inv_final_processing ( v_process_id ) ;
+
+                      FORALL idx IN  Invoice_rec.FIRST .. Invoice_rec.LAST
+                        UPDATE t_inb_invoice
+                           SET last_modified_by = p_user_id,
+							   modification_date = sysdate,
+                               revalidate_status = NULL
+                         WHERE inv_id = Invoice_rec (idx)
+								--PRB0053005 Excluding the invoices which are not having PDF from revalidation
+								AND invoice_file_name IS NOT NULL AND invoice_file_path IS NOT NULL;
+
+				-- Updating the event to completed
+                   pkg_common_util.pr_event_log (
+                     p_event_id          => v_batch_event_id,
+                     p_process_id        => v_process_id,
+                     p_proc_name         => v_batch_procedure_name,
+                     p_no_of_rec_proce   => Invoice_rec.COUNT,
+                     p_status            => pkg_common_util.v_status_end,
+                     p_process_name      => v_interface_name,
+                     p_last_modified_by  => p_user_id);
+
+
+    EXCEPTION
+        WHEN OTHERS
+        THEN
+         v_err_msg := SQLERRM;
+         -- log record into t_fia_error_log table for the failure records
+
+                     pkg_common_util.pr_event_log (
+                     p_event_id          => v_batch_event_id,
+                     p_process_id        => v_process_id,
+                     p_proc_name         => v_batch_procedure_name,
+                     p_no_of_rec_proce   => v_no_of_rec_proces,
+                     p_status            => pkg_common_util.v_status_error,
+                     p_error_message     => v_err_msg,
+                     p_process_name      => v_interface_name,
+                     p_last_modified_by  => p_user_id);
+
+
+
+     END pr_revalidate_invoice;
+
+
+
+
+   PROCEDURE pr_inv_verification_main IS
+     /*----------------------------------------------------------------------------------------------
+      NAME:       PR_INV_VERIFICATION_MAIN
+      PURPOSE:    This procedure is used for creating job and execute
+                  costSplit , CostCalculation , InvoiceMatching, Legal Verfication
+
+      REVISIONS:
+      Ver        Date        Author           Description
+      ---------  ----------  ---------------  ------------------------------------
+      1.0        11/10/2015   Venkata Sudheer   Created this package Body
+     ------------------------------------------------------------------------------------------------*/
+
+	BEGIN
+    v_batch_procedure_name := 'PR_INV_VERIFICATION_MAIN';
+    v_batch_event_id    := sq_event_id.NEXTVAL;
+    v_process_id        := sq_job_id.NEXTVAL;
+
+    -- Get status of Job
+    v_status_flag := pkg_common_util.fn_check_job (
+                     pkg_common_util.v_inb_inv_verification_job_id);
+    -- Get enable flag of Job
+    v_enable_flag := pkg_common_util.fn_enable_flag (
+                     pkg_common_util.v_inb_inv_verification_job_id);
+
+    -- If enable_flag is Y and current_status is N , then load Invoices to Final tables
+    IF v_status_flag = pkg_common_util.v_n_status
+    THEN
+        IF v_enable_flag = pkg_common_util.v_y_status
+        THEN
+               --This will mark the job status to Y before start
+               pkg_common_util.pr_update_start_t_job (
+                  pkg_common_util.v_inb_inv_verification_job_id,
+                  pkg_common_util.v_y_status);
+
+               -- Get the count of invoices for Invoice Verification process
+               --RFC 182 - Including invoices with revalidation flag as 'Y'
+                SELECT inv_id , invoice_no , carrier_id
+                BULK COLLECT INTO inv_verify_rec
+                FROM   t_inb_invoice inv
+                WHERE  inv_version = pkg_common_util.v_inb_inv_version_def
+                    AND    (status = pkg_common_util.v_inb_inv_received_pdf OR revalidation_flag='Y')
+                    AND    active_status = pkg_common_util.v_y_status
+					AND    NVL(Invoice_status,-1) IN (-1,5,12,14) 
+                    AND    revalidate_status IS NULL;
+
+
+               v_no_of_rec_proces := inv_verify_rec.COUNT ;
+
+
+               -- If count is 0, no records exists to load from stg to main tables
+               IF v_no_of_rec_proces = 0
+               THEN
+                  -- if no shipments available to process, log the event in t_fia_event_log table
+                  pkg_common_util.pr_event_log (
+                     p_event_id          => v_batch_event_id,
+                     p_process_id        => v_process_id,
+                     p_proc_name         => v_batch_procedure_name,
+                     p_no_of_rec_proce   => v_no_of_rec_proces,
+                     p_status            => pkg_common_util.v_no_records_to_process,
+                     p_process_name      => v_interface_name);
+               ELSE
+                  -- log event into t_fia_event_log table with Started status
+                  pkg_common_util.pr_event_log (
+                     p_event_id          => v_batch_event_id,
+                     p_process_id        => v_process_id,
+                     p_proc_name         => v_batch_procedure_name,
+                     p_no_of_rec_proce   => v_no_of_rec_proces,
+                     p_status            => pkg_common_util.v_status_start,
+                     p_process_name      => v_interface_name);
+
+                --RFC 182 - invoices removed from PO and notification tables before revalidation	 
+			 FOR idx IN 1 .. inv_verify_rec.COUNT
+                LOOP
+                  DELETE FROM t_inb_inv_po_line_item WHERE inv_id = inv_verify_rec (idx).inv_id;
+                  DELETE FROM t_inb_inv_po WHERE inv_id = inv_verify_rec (idx).inv_id;
+				  COMMIT;
+
+				  DELETE t_inb_notifications
+                        WHERE (invoice_no , carrier , TRUNC(CREATED_DATE)) IN (
+                        SELECT invoice_no , fn_get_common_description ( carrier_ID , 'CARRIER') , TRUNC(SYSDATE) FROM
+                        t_inb_invoice WHERE inv_id = inv_verify_rec (idx).inv_id);
+				  COMMIT;
+                END LOOP; 		  
+
+
+				--PRB0047408
+                --FORALL idx IN 1 .. inv_verify_rec.COUNT
+                 FOR idx IN 1 .. inv_verify_rec.COUNT
+                 loop
+                --dbms_output.put_line('Invoice 1:'||inv_verify_rec (idx).invoice_no);
+                    UPDATE t_inb_invoice
+                       SET job_id = v_process_id
+                     WHERE inv_id = inv_verify_rec (idx).inv_id;
+
+                COMMIT;
+                end loop;
+
+				/*Removed the logic of revalidating linked invoices(Assigned status) of rejected invoice as it is moved to PKG_LOAD_INBOUND_INVOICES.PR_RELINK_INVOICES()*/
+
+
+                     /* Calling Cost Split Procedure to perform cost Split functionality */
+                     PKG_COST_SPLIT_ACROSS_PO.sp_cost_spliting_po ( v_process_id ) ;
+
+                     /*Calling Cost Type Validation procedure to validate costTypes against Incoterm of Invoice*/
+                     PKG_INB_INV_COST_CALCULATION.pr_cost_type_validation ( v_process_id );
+
+                     /*Calling Cost Calculation procedure to Compute cost of invoice line items and total cost*/
+                     PKG_INB_INV_COST_CALCULATION.pr_cost_calculation ( v_process_id ) ;
+
+					 --CR66+69
+					 PKG_INB_INV_MATCHING.pr_invoice_validation ( v_process_id ) ;
+
+                     /*Calling Invoice matching procedure to compare calculated Cost and InvoicedCost ( from Gtnexus) */
+                     PKG_INB_INV_MATCHING.sp_inb_inv_matching_main ( v_process_id ) ;
+
+                     /*Calling Invoice Legal verification proc to validate the fields updated in Invoice are as per legal requirements */
+                     PKG_INB_INV_LEGAL_VERIFICATION.pr_inv_final_processing ( v_process_id ) ;
+
+
+                   --RFC 182 - updating revalidation flag to N once the invoice is revalidated
+                   FORALL idx IN 1 .. inv_verify_rec.COUNT
+                        UPDATE T_INB_INVOICE SET  revalidation_flag=pkg_common_util.v_n_status
+						WHERE INV_ID = inv_verify_rec(idx).inv_id
+                              AND revalidation_flag=pkg_common_util.v_y_status;
+                   COMMIT;
+
+
+                   --Check if any errors are there in the error log table and send email notification for both success and failure
+                    pkg_common_util.pr_email_message (
+                        p_jobname          => pkg_common_util.v_mail_job_name_inb_inv_verf,
+                        p_error_process    => pkg_common_util.v_inb_inv_verf_error_process,
+                        p_process_id       => v_process_id,
+                        p_interface_name   => v_interface_name);
+
+                    --Check if any errors are there in the error log table and create clear ticket for failure
+                    pkg_common_util.pr_email_message_cl_tk (
+                        p_jobname          => pkg_common_util.v_mail_job_name_inb_inv_verf,
+                        p_error_process    => pkg_common_util.v_inb_inv_verf_error_process,
+                        p_process_id       => v_process_id,
+                        p_interface_name   => v_interface_name);
+
+                    -- log event into t_fia_event_log table with Completed status
+                    pkg_common_util.pr_event_log (
+                        p_event_id          => v_batch_event_id,
+                        p_process_id        => v_process_id,
+                        p_proc_name         => v_batch_procedure_name,
+                        p_no_of_rec_proce   => v_no_of_rec_proces,
+                        p_status            => pkg_common_util.v_status_end,
+                        p_process_name      => v_interface_name);
+
+               END IF;
+
+               --This will mark the job status to N, once the loading is completed
+               pkg_common_util.pr_update_t_job (
+                                              pkg_common_util.v_inb_inv_verification_job_id,
+                                              pkg_common_util.v_n_status);
+        ELSE
+            -- if job enable flag is N this will log in the t_fia_event_log table that the job is disabled
+            pkg_common_util.pr_event_log (
+               p_event_id          => v_batch_event_id,
+               p_process_id        => v_process_id,
+               p_proc_name         => v_batch_procedure_name,
+               p_no_of_rec_proce   => 0,
+               p_status            => pkg_common_util.v_status_job_disabled,
+               p_process_name      => v_interface_name);
+        END IF;
+    ELSE
+         -- if job enable flag is Y and status is Y, this will log in the event log that the job is already running
+        pkg_common_util.pr_event_log (
+            p_event_id          => v_batch_event_id,
+            p_process_id        => v_process_id,
+            p_proc_name         => v_batch_procedure_name,
+            p_no_of_rec_proce   => 0,
+            p_status            => pkg_common_util.v_status_running,
+            p_process_name      => v_interface_name);
+    END IF;
+
+
+    EXCEPTION
+        WHEN OTHERS
+        THEN
+         v_err_msg := SQLERRM||' '||DBMS_UTILITY.FORMAT_ERROR_BACKTRACE;
+         -- log record into t_fia_error_log table for the failure records
+
+                     pkg_common_util.pr_event_log (
+                     p_event_id          => v_batch_event_id,
+                     p_process_id        => v_process_id,
+                     p_proc_name         => v_batch_procedure_name,
+                     p_no_of_rec_proce   => v_no_of_rec_proces,
+                     p_status            => pkg_common_util.v_status_error,
+                     p_process_name      => v_interface_name,
+                     p_error_message     => v_err_msg,
+                     p_last_modified_by  => v_interface_name);
+
+         -- update current status back to N, when there is an exception during the loading
+            pkg_common_util.pr_update_t_job (
+            pkg_common_util.v_inb_inv_verification_job_id,
+            pkg_common_util.v_n_status);
+
+
+    END pr_inv_verification_main;
+
+--CR61.1 starts
+PROCEDURE pr_process_linked_inv(p_inv_list VARCHAR2)
+IS
+	 TYPE InvoiceList IS TABLE OF VARCHAR2(100);
+     Invoice_rec 			InvoiceList;
+	 Linked_invoice_rec 	InvoiceList;
+	 derive_inv_stmt varchar2(1000);
+	 v_invoice_no	VARCHAR2(30);
+
+BEGIN
+	v_batch_procedure_name := 'PR_REPROCESS_LINKED_INV';
+    v_batch_event_id       := sq_event_id.NEXTVAL;
+    v_process_id           := sq_job_id.NEXTVAL;
+
+    -- log event into t_fia_event_log table with Started status
+	pkg_common_util.pr_event_log (
+		p_event_id          => v_batch_event_id,
+		p_process_id        => v_process_id,
+		p_proc_name         => v_batch_procedure_name,
+		p_no_of_rec_proce   => 0,
+		p_status            => pkg_common_util.v_status_start,
+		p_process_name      => v_interface_name,
+		p_last_modified_by  => v_interface_name
+	);
+
+
+	/* Preparing Statement  for Converting the Invoice list received into records */
+	derive_inv_stmt := 'SELECT TRIM (REGEXP_SUBSTR (t.inv_id, ''[^,]+'', 1,lines.COLUMN_VALUE))
+	  FROM (SELECT :1 inv_id FROM DUAL) t, TABLE (CAST (MULTISET (    SELECT LEVEL FROM DUAL
+			CONNECT BY INSTR (t.inv_id,'','',1, LEVEL - 1) > 0) AS SYS.odciNumberList)) lines';
+
+    /* Convert Invoice list received into records , store data in Invoice_rec Varray */
+    EXECUTE IMMEDIATE derive_inv_stmt BULK COLLECT INTO  Invoice_rec USING p_inv_list;
+
+    --RFC 175 ( Active records from linking table are considered)
+	FOR idx IN 1 .. Invoice_rec.COUNT LOOP
+		EXECUTE IMMEDIATE 'SELECT INV_ID FROM T_INB_INVOICE inv
+		WHERE inv.INVOICE_STATUS IN (5,12,14)
+		AND inv.ACTIVE_STATUS = ''Y''
+		AND inv.INV_VERSION = 1
+		AND inv.INV_CREDIT_NOTE_INDICATOR = ''00''
+		AND inv.IS_CANCELLED_CN IS NULL
+		AND inv.INV_ID IN (SELECT SOURCE_INV_ID FROM T_INB_INVOICE_LINKING l WHERE l.LINKED_INV_ID = :1 AND ACTIVE_STATUS = ''Y''
+							UNION
+						   SELECT LINKED_INV_ID FROM T_INB_INVOICE_LINKING l WHERE l.SOURCE_INV_ID = :2 AND ACTIVE_STATUS = ''Y''
+						   )'
+		BULK COLLECT INTO Linked_invoice_rec
+		USING Invoice_rec(idx), Invoice_rec(idx);
+
+		EXECUTE IMMEDIATE 'SELECT INVOICE_NO FROM T_INB_INVOICE WHERE INV_ID = :1'
+			INTO v_invoice_no
+			USING Invoice_rec(idx);
+
+
+		FOR idx2 IN 1 .. Linked_invoice_rec.COUNT LOOP
+			UPDATE T_INB_INVOICE
+			SET INVOICE_STATUS = pkg_common_util.v_cn_auto_requested_status,
+				VALIDATION_NOTES = ' Already invoiced with ' ||v_invoice_no
+			WHERE INV_ID = Linked_invoice_rec(idx2);
+		END LOOP;
+		COMMIT;
+
+		v_no_of_rec_proces := v_no_of_rec_proces + Linked_invoice_rec.COUNT;
+	END LOOP;
+
+	-- Updating the event to completed
+    pkg_common_util.pr_event_log (
+		p_event_id          => v_batch_event_id,
+		p_process_id        => v_process_id,
+		p_proc_name         => v_batch_procedure_name,
+		p_no_of_rec_proce   => v_no_of_rec_proces,
+		p_status            => pkg_common_util.v_status_end,
+		p_process_name      => v_interface_name,
+		p_last_modified_by  => v_interface_name
+	);
+
+
+EXCEPTION
+	WHEN OTHERS THEN
+	pkg_common_util.pr_event_log (
+		p_event_id          => v_batch_event_id,
+		p_process_id        => v_process_id,
+		p_proc_name         => v_batch_procedure_name,
+		p_no_of_rec_proce   => v_no_of_rec_proces,
+		p_status            => pkg_common_util.v_status_error,
+		p_error_message     => SUBSTR(SQLERRM,1,200),
+		p_process_name      => v_interface_name,
+		p_last_modified_by  => v_interface_name);
+END pr_process_linked_inv;
+--CR61.1 ends
+
+END PKG_LOAD_INB_INV_VERIFICATION;

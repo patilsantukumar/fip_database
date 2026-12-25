@@ -1,0 +1,818 @@
+create or replace PROCEDURE OUTBOUND_ALERTS(invoiceInputTime NUMBER, shipmentInputTime NUMBER)
+IS
+	lv_mail_from		varchar2(100) := 'FIP_IT_Support@adidas-group.com';
+	lv_mail_server		varchar2(30);
+	lv_mail_footer		constant varchar2(1000) := '</font></body></html>';
+	lv_recip			VARCHAR2(1000);
+	lv_inv_date			DATE:=SYSDATE-invoiceInputTime/24;--SYSDATE-7;
+	lv_shp_date			DATE:=SYSDATE-invoiceInputTime/24;
+	lv_shp_start		NUMBER:=12-shipmentInputTime;--12-7;
+	lv_shp_end			NUMBER:=12+shipmentInputTime;--12+7;
+	lv_inv_hour			NUMBER;
+
+	v_connection		UTL_SMTP.connection;
+	-- mime blocks (the sections of the email body that can become attachments)
+	-- must be delimited by a string, this particular string is just an example
+	c_mime_boundary		CONSTANT VARCHAR2(256) := '-----AABCDEFBBCCC0123456789DE';
+
+	TYPE rec_inv_type IS RECORD 
+	(
+		sno				NUMBER,
+		category_name	VARCHAR2(200),
+		start_date		varchar2(50),
+		end_date		varchar2(50),
+		message			VARCHAR2(400)
+	);	
+
+	TYPE nt_notification_message	IS TABLE OF rec_inv_type;
+	nt_notification_message_val		nt_notification_message:=nt_notification_message();
+
+	TYPE stg_inv_type IS RECORD 
+	(
+		inv_stg_count			NUMBER,
+		inv_sum_count			NUMBER,
+		inv_stg_inprcss_count	NUMBER,
+		inv_stg_err_count		NUMBER,
+		inv_failed_invoices		VARCHAR2(400)
+	);	
+
+	TYPE itr_stg_data	IS TABLE OF stg_inv_type;
+	itr_stg_data_val		itr_stg_data:=itr_stg_data();
+
+
+	--Get Distinct Invoice No from T_INVOICE_SUMMARY after given Creation Time 
+	CURSOR invoice_data
+	IS
+	SELECT DISTINCT INVOICE_NO FROM 
+		T_INVOICE_SUMMARY INV
+		 WHERE INV.ACTIVE_STATUS = 'Y'
+		 AND INV.CREATION_DATE>=lv_inv_date;
+
+	TYPE itr_inv_data IS TABLE OF invoice_data%ROWTYPE;
+	itr_inv_data_val					itr_inv_data;
+
+	lv_shp_count		NUMBER;
+	stg_count			NUMBER;
+	sum_count			NUMBER;
+	stg_inprcss_count	NUMBER;
+	stg_err_count		NUMBER;
+	lv_date				DATE:=SYSDATE;
+	lv_start_date		DATE;
+	lv_end_date			DATE;
+	lv_count			NUMBER;
+	lv_no_rec			NUMBER;
+	pi_file_name		VARCHAR2(100):='Invoice_checks_'||TO_CHAR(SYSTIMESTAMP,'DD-MON-YYYY HH24:MI:SS');
+	pi_err_inv_file		VARCHAR2(100):='Failed_InProcess_Invoices_'||TO_CHAR(SYSTIMESTAMP,'DD-MON-YYYY HH24:MI:SS');
+	pi_err_ship_file	VARCHAR2(100):='Failed_Shipments_'||TO_CHAR(SYSTIMESTAMP,'DD-MON-YYYY HH24:MI:SS');
+	pi_file_ext			VARCHAR2(20):='csv';
+	lv_database_type	VARCHAR2(20):= CASE WHEN sys_context('USERENV','DB_NAME')='FIA_P' THEN 'Prod' 
+											WHEN sys_context('USERENV','DB_NAME')='FIA_T' THEN 'Test'
+											WHEN sys_context('USERENV','DB_NAME')='OSDEV' THEN 'Dev' ELSE 'Other' END;
+BEGIN 
+	--Mailing Server
+	SELECT key_value
+	INTO   lv_mail_server
+	FROM   t_fia_config
+	WHERE  key_category = 'EMAIL' AND key_name = 'HOST_NAME';	
+
+	BEGIN
+		--lv_recip:='sarath.nellore@externals.adidas.com,Nagamounica_N@infosys.com';
+		SELECT key_value
+		INTO   lv_recip
+		FROM   t_fia_config
+		WHERE  key_category = 'OUTBOUND_ALERTS_RECIEVER_MAILS' AND key_name = 'RECIEVERS';
+	EXCEPTION 
+		WHEN OTHERS THEN 
+			lv_recip:='FIP_IT_Support@adidas-group.com';
+	END;	
+
+
+
+	---------Run shipment queries only between configured time
+
+	SELECT TO_NUMBER(TO_CHAR(SYSDATE,'HH24')) INTO lv_inv_hour FROM DUAL;
+
+	IF (lv_inv_hour >= lv_shp_start) AND (lv_inv_hour <=lv_shp_end) THEN
+		lv_shp_count:=1;
+	END IF;
+
+	---------Run shipment queries only between configured time
+
+
+	--Get Count of Distinct Invoice No from all STAGING tables after given Creation Time 
+	SELECT SUM (
+		(select count(distinct GWE.invoice_no) from T_INV_SHPMT_GWE_STG	 GWE   where (GWE.CREATION_DATE>=lv_inv_date OR GWE.MODIFICATION_DATE>=lv_inv_date))  +
+		(select count(distinct NOL.invoice_no) from T_INV_SHPMT_NOL_STG	 NOL   where (NOL.CREATION_DATE>=lv_inv_date OR NOL.MODIFICATION_DATE>=lv_inv_date))  +
+		(select count(distinct DPD.invoice_no) from T_INV_SHPMT_DPD_STG	 DPD   where (DPD.CREATION_DATE>=lv_inv_date OR DPD.MODIFICATION_DATE>=lv_inv_date))  +
+		(select count(distinct UPS.invoice_no) from T_INV_SHPMT_UPS_STG	 UPS   where (UPS.CREATION_DATE>=lv_inv_date OR UPS.MODIFICATION_DATE>=lv_inv_date))  +
+		(select count(distinct DAC.invoice_no) from T_INV_SHPMT_DAC_STG	 DAC   where (DAC.CREATION_DATE>=lv_inv_date OR DAC.MODIFICATION_DATE>=lv_inv_date))  +
+		(select count(distinct EWL.invoice_no) from T_INV_SHPMT_EWL_STG	 EWL   where (EWL.CREATION_DATE>=lv_inv_date OR EWL.MODIFICATION_DATE>=lv_inv_date))  +
+		(select count(distinct DHL.invoice_no) from T_INV_SHPMT_DHL_STG	 DHL   where (DHL.CREATION_DATE>=lv_inv_date OR DHL.MODIFICATION_DATE>=lv_inv_date))  +
+		(select count(distinct DHLE.invoice_no) from T_INV_SHPMT_DHLE_STG DHLE where (DHLE.CREATION_DATE>=lv_inv_date OR DHLE.MODIFICATION_DATE>=lv_inv_date)) +
+		(select count(distinct RAB.invoice_no) from T_INV_SHPMT_RAB_STG  RAB   where (RAB.CREATION_DATE>=lv_inv_date OR RAB.MODIFICATION_DATE>=lv_inv_date))  +
+		(select count(distinct STG.invoice_no) from T_OUT_INV_CSV_STG 	 STG   where (STG.CREATION_DATE>=lv_inv_date OR STG.MODIFICATION_DATE>=lv_inv_date))
+		) 	
+		INTO stg_count from DUAL;
+
+
+	--Get Count of Distinct Invoice No with 700 STATUS from all STAGING tables after given Creation Time
+	SELECT SUM (
+		(select count(distinct GWE.invoice_no) from T_INV_SHPMT_GWE_STG	 GWE   where (GWE.CREATION_DATE>=lv_inv_date OR GWE.MODIFICATION_DATE>=lv_inv_date)  and  GWE.LOADING_STATUS=700 AND  GWE.INVOICE_NO  NOT IN (select distinct G.invoice_no from T_INV_SHPMT_GWE_STG   G  where (G.CREATION_DATE>=lv_inv_date OR G.MODIFICATION_DATE>=lv_inv_date)  and G.LOADING_STATUS NOT IN (600,610,700))) +
+		(select count(distinct NOL.invoice_no) from T_INV_SHPMT_NOL_STG	 NOL   where (NOL.CREATION_DATE>=lv_inv_date OR NOL.MODIFICATION_DATE>=lv_inv_date)  and  NOL.LOADING_STATUS=700 AND  NOL.INVOICE_NO  NOT IN (select distinct N.invoice_no from T_INV_SHPMT_NOL_STG   N  where (N.CREATION_DATE>=lv_inv_date OR N.MODIFICATION_DATE>=lv_inv_date) and N.LOADING_STATUS NOT IN (600,610,700))) +
+		(select count(distinct DPD.invoice_no) from T_INV_SHPMT_DPD_STG	 DPD   where (DPD.CREATION_DATE>=lv_inv_date OR DPD.MODIFICATION_DATE>=lv_inv_date)  and  DPD.LOADING_STATUS=700 AND  DPD.INVOICE_NO  NOT IN (select distinct D.invoice_no from T_INV_SHPMT_DPD_STG   D  where (D.CREATION_DATE>=lv_inv_date OR D.MODIFICATION_DATE>=lv_inv_date) and D.LOADING_STATUS NOT IN (600,610,700))) +
+		(select count(distinct UPS.invoice_no) from T_INV_SHPMT_UPS_STG	 UPS   where (UPS.CREATION_DATE>=lv_inv_date OR UPS.MODIFICATION_DATE>=lv_inv_date)  and  UPS.LOADING_STATUS=700 AND  UPS.INVOICE_NO  NOT IN (select distinct U.invoice_no from T_INV_SHPMT_UPS_STG   U  where (U.CREATION_DATE>=lv_inv_date OR U.MODIFICATION_DATE>=lv_inv_date) and U.LOADING_STATUS NOT IN (600,610,700))) +
+		(select count(distinct DAC.invoice_no) from T_INV_SHPMT_DAC_STG	 DAC   where (DAC.CREATION_DATE>=lv_inv_date OR DAC.MODIFICATION_DATE>=lv_inv_date)  and  DAC.LOADING_STATUS=700 AND  DAC.INVOICE_NO  NOT IN (select distinct D.invoice_no from T_INV_SHPMT_DAC_STG   D  where (D.CREATION_DATE>=lv_inv_date OR D.MODIFICATION_DATE>=lv_inv_date) and D.LOADING_STATUS NOT IN (600,610,700))) +
+		(select count(distinct EWL.invoice_no) from T_INV_SHPMT_EWL_STG	 EWL   where (EWL.CREATION_DATE>=lv_inv_date OR EWL.MODIFICATION_DATE>=lv_inv_date)  and  EWL.LOADING_STATUS=700 AND  EWL.INVOICE_NO  NOT IN (select distinct E.invoice_no from T_INV_SHPMT_EWL_STG   E  where (E.CREATION_DATE>=lv_inv_date OR E.MODIFICATION_DATE>=lv_inv_date) and E.LOADING_STATUS NOT IN (600,610,700))) +
+		(select count(distinct DHL.invoice_no) from T_INV_SHPMT_DHL_STG	 DHL   where (DHL.CREATION_DATE>=lv_inv_date OR DHL.MODIFICATION_DATE>=lv_inv_date)  and  DHL.LOADING_STATUS=700 AND  DHL.INVOICE_NO  NOT IN (select distinct D.invoice_no from T_INV_SHPMT_DHL_STG   D  where (D.CREATION_DATE>=lv_inv_date OR D.MODIFICATION_DATE>=lv_inv_date) and D.LOADING_STATUS NOT IN (600,610,700))) +
+		(select count(distinct DHLE.invoice_no) from T_INV_SHPMT_DHLE_STG DHLE where (DHLE.CREATION_DATE>=lv_inv_date OR DHLE.MODIFICATION_DATE>=lv_inv_date) and DHLE.LOADING_STATUS=700 AND DHLE.INVOICE_NO NOT IN (select distinct DE.invoice_no from T_INV_SHPMT_DHLE_STG DE where (DE.CREATION_DATE>=lv_inv_date OR DE.MODIFICATION_DATE>=lv_inv_date) and DE.LOADING_STATUS NOT IN (600,610,700))) +
+		(select count(distinct RAB.invoice_no) from T_INV_SHPMT_RAB_STG  RAB   where (RAB.CREATION_DATE>=lv_inv_date OR RAB.MODIFICATION_DATE>=lv_inv_date)  and  RAB.LOADING_STATUS=700 AND  RAB.INVOICE_NO  NOT IN (select distinct R.invoice_no from T_INV_SHPMT_RAB_STG   R  where (R.CREATION_DATE>=lv_inv_date OR R.MODIFICATION_DATE>=lv_inv_date) and R.LOADING_STATUS NOT IN (600,610,700))) +
+		(select count(distinct STG.invoice_no) from T_OUT_INV_CSV_STG 	 STG   where (STG.CREATION_DATE>=lv_inv_date OR STG.MODIFICATION_DATE>=lv_inv_date) and  STG.LOADING_STATUS=700 AND  STG.INVOICE_NO  NOT IN (select distinct S.invoice_no from T_OUT_INV_CSV_STG     S  where 	(S.CREATION_DATE>=lv_inv_date OR S.MODIFICATION_DATE>=lv_inv_date) and S.LOADING_STATUS NOT IN (600,610,700)))
+		) 	
+		INTO sum_count from DUAL;
+
+
+	--Get Count of Distinct Invoice No which are in INPROCESS STATUS from all STAGING tables after given Creation Time
+	SELECT SUM (
+		(select count(distinct GWE.invoice_no) from T_INV_SHPMT_GWE_STG	  GWE  where (GWE.CREATION_DATE>=lv_inv_date OR GWE.MODIFICATION_DATE>=lv_inv_date)   and GWE.LOADING_STATUS=610) +
+		(select count(distinct NOL.invoice_no) from T_INV_SHPMT_NOL_STG	  NOL  where (NOL.CREATION_DATE>=lv_inv_date OR NOL.MODIFICATION_DATE>=lv_inv_date)   and NOL.LOADING_STATUS=610) +
+		(select count(distinct DPD.invoice_no) from T_INV_SHPMT_DPD_STG	  DPD  where (DPD.CREATION_DATE>=lv_inv_date OR DPD.MODIFICATION_DATE>=lv_inv_date)   and DPD.LOADING_STATUS=610) +
+		(select count(distinct UPS.invoice_no) from T_INV_SHPMT_UPS_STG	  UPS  where (UPS.CREATION_DATE>=lv_inv_date OR UPS.MODIFICATION_DATE>=lv_inv_date)   and UPS.LOADING_STATUS=610) +
+		(select count(distinct DAC.invoice_no) from T_INV_SHPMT_DAC_STG	  DAC  where (DAC.CREATION_DATE>=lv_inv_date OR DAC.MODIFICATION_DATE>=lv_inv_date)   and DAC.LOADING_STATUS=610) +
+		(select count(distinct EWL.invoice_no) from T_INV_SHPMT_EWL_STG	  EWL  where (EWL.CREATION_DATE>=lv_inv_date OR EWL.MODIFICATION_DATE>=lv_inv_date)   and EWL.LOADING_STATUS=610) +
+		(select count(distinct DHL.invoice_no) from T_INV_SHPMT_DHL_STG	  DHL  where (DHL.CREATION_DATE>=lv_inv_date OR DHL.MODIFICATION_DATE>=lv_inv_date)   and DHL.LOADING_STATUS=600) +
+		(select count(distinct DHLE.invoice_no) from T_INV_SHPMT_DHLE_STG DHLE where (DHLE.CREATION_DATE>=lv_inv_date OR DHLE.MODIFICATION_DATE>=lv_inv_date) and DHLE.LOADING_STATUS=600) +
+		(select count(distinct RAB.invoice_no) from T_INV_SHPMT_RAB_STG   RAB  where (RAB.CREATION_DATE>=lv_inv_date OR RAB.MODIFICATION_DATE>=lv_inv_date)   and RAB.LOADING_STATUS=610) +
+		(select count(distinct STG.invoice_no) from T_OUT_INV_CSV_STG 	  STG  where (STG.CREATION_DATE>=lv_inv_date OR STG.MODIFICATION_DATE>=lv_inv_date) and STG.LOADING_STATUS=610)
+		) 	
+		INTO stg_inprcss_count from DUAL;
+
+
+	--Get Count of Distinct Invoice No which are in ERROR STATUS from all STAGING tables after given Creation Time
+	SELECT SUM (
+		(select count(distinct GWE.invoice_no) from T_INV_SHPMT_GWE_STG	  GWE  where (GWE.CREATION_DATE>=lv_inv_date OR GWE.MODIFICATION_DATE>=lv_inv_date)   and GWE.LOADING_STATUS NOT IN (600,610,700)) +
+		(select count(distinct NOL.invoice_no) from T_INV_SHPMT_NOL_STG	  NOL  where (NOL.CREATION_DATE>=lv_inv_date OR NOL.MODIFICATION_DATE>=lv_inv_date)   and NOL.LOADING_STATUS NOT IN (600,610,700)) +
+		(select count(distinct DPD.invoice_no) from T_INV_SHPMT_DPD_STG	  DPD  where (DPD.CREATION_DATE>=lv_inv_date OR DPD.MODIFICATION_DATE>=lv_inv_date)   and DPD.LOADING_STATUS NOT IN (600,610,700)) +
+		(select count(distinct UPS.invoice_no) from T_INV_SHPMT_UPS_STG	  UPS  where (UPS.CREATION_DATE>=lv_inv_date OR UPS.MODIFICATION_DATE>=lv_inv_date)   and UPS.LOADING_STATUS NOT IN (600,610,700)) +
+		(select count(distinct DAC.invoice_no) from T_INV_SHPMT_DAC_STG	  DAC  where (DAC.CREATION_DATE>=lv_inv_date OR DAC.MODIFICATION_DATE>=lv_inv_date)   and DAC.LOADING_STATUS NOT IN (600,610,700)) +
+		(select count(distinct EWL.invoice_no) from T_INV_SHPMT_EWL_STG	  EWL  where (EWL.CREATION_DATE>=lv_inv_date OR EWL.MODIFICATION_DATE>=lv_inv_date)  and EWL.LOADING_STATUS NOT IN (600,610,700)) +
+		(select count(distinct DHL.invoice_no) from T_INV_SHPMT_DHL_STG   DHL  where (DHL.CREATION_DATE>=lv_inv_date OR DHL.MODIFICATION_DATE>=lv_inv_date)   and DHL.LOADING_STATUS NOT IN (600,610,700)) +
+		(select count(distinct DHLE.invoice_no) from T_INV_SHPMT_DHLE_STG DHLE where (DHLE.CREATION_DATE>=lv_inv_date OR DHLE.MODIFICATION_DATE>=lv_inv_date) and DHLE.LOADING_STATUS NOT IN (600,610,700)) +
+		(select count(distinct RAB.invoice_no) from T_INV_SHPMT_RAB_STG   RAB  where (RAB.CREATION_DATE>=lv_inv_date OR RAB.MODIFICATION_DATE>=lv_inv_date)   and RAB.LOADING_STATUS NOT IN (600,610,700)) +
+		(select count(distinct STG.invoice_no) from T_OUT_INV_CSV_STG 	  STG  where (STG.CREATION_DATE>=lv_inv_date OR STG.MODIFICATION_DATE>=lv_inv_date) and STG.LOADING_STATUS NOT IN (600,610,700))
+		) 	
+		INTO stg_err_count from DUAL;
+
+	lv_no_rec:=itr_stg_data_val.COUNT;
+	lv_no_rec:=lv_no_rec+1;
+	itr_stg_data_val.EXTEND;
+	itr_stg_data_val(lv_no_rec).inv_stg_count				:=stg_count;
+	itr_stg_data_val(lv_no_rec).inv_sum_count				:=sum_count;
+	itr_stg_data_val(lv_no_rec).inv_stg_inprcss_count		:=stg_inprcss_count;
+	itr_stg_data_val(lv_no_rec).inv_stg_err_count			:=stg_err_count;
+	itr_stg_data_val(lv_no_rec).inv_failed_invoices			:=CASE WHEN stg_err_count=0 THEN 'No Data Found' ELSE 'Please Refer attached CSV file : '||pi_err_inv_file||'.csv' END;
+
+
+
+	--Get Count from T_INVOICE_SUMMARY after given Creation Time
+	--CASE 1 : Invoice Checks
+	SELECT COUNT(1) INTO lv_count
+		 FROM T_INVOICE_SUMMARY INV
+		 WHERE INV.ACTIVE_STATUS = 'Y'
+		 AND INV.CREATION_DATE>=lv_inv_date;
+		 --AND INV.INVOICE_NO IN ('270000284737','1255544019','5234853','159/04/2019/DY');
+		 --AND INV.INVOICE_NO IN (itr_inv_data_vali.invoice_no,'000311664253','90/02/2019/DY');
+		 --INV.CREATION_DATE >(lv_date-1);
+
+
+
+	lv_no_rec:=nt_notification_message_val.COUNT;
+	lv_no_rec:=lv_no_rec+1;
+	nt_notification_message_val.EXTEND;
+	nt_notification_message_val(lv_no_rec).sno:=1;
+	nt_notification_message_val(lv_no_rec).category_name:='Loading issues of Invoices';
+	nt_notification_message_val(lv_no_rec).start_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+	nt_notification_message_val(lv_no_rec).end_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+	nt_notification_message_val(lv_no_rec).message:=CASE WHEN lv_count=0 THEN 'No Data Found' ELSE 'Please Refer attached CSV file : '||pi_file_name||'.csv' END;
+
+
+	IF lv_shp_count=1 THEN
+
+		--Get Count of Distinct Shipment No that are not loaded into Main from T_WMS_SHIPMENT_STG after given Creation Time
+		--CASE 2: Shipments Missing from Staging to Main
+		SELECT COUNT(DISTINCT STG.SHIPMENT_NO) INTO lv_count
+			 FROM T_WMS_SHIPMENT_STG STG 
+			 WHERE STG.SHIPMENT_NO NOT IN 
+				 (SELECT DISTINCT SHP.SHIPMENT_NO FROM T_WMS_SHIPMENTS SHP
+				 WHERE SHP.ACTIVE_STATUS = 'Y'
+				 AND SHP.CREATION_DATE>=lv_shp_date)
+			 AND STG.CREATION_DATE>=lv_shp_date;
+
+
+
+		lv_no_rec:=nt_notification_message_val.COUNT;
+		lv_no_rec:=lv_no_rec+1;
+		nt_notification_message_val.EXTEND;
+		nt_notification_message_val(lv_no_rec).sno:=2;
+		nt_notification_message_val(lv_no_rec).category_name:='Shipments Missing from Staging to Main';
+		nt_notification_message_val(lv_no_rec).start_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+		nt_notification_message_val(lv_no_rec).end_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+		nt_notification_message_val(lv_no_rec).message:=CASE WHEN lv_count=0 THEN 'No Data Found' ELSE 'No of records having Problem : '||lv_count END;	
+
+	END IF;
+
+	IF lv_shp_count=1 THEN
+
+		--Get Count of Distinct Shipment No that are loaded with empty carrier_id after given Creation Time
+		--CASE 3: Shipments with Empty Carrier_Id 
+		SELECT COUNT(DISTINCT SHP.SHIPMENT_NO) INTO lv_count
+			 FROM T_WMS_SHIPMENTS SHP
+			 WHERE SHP.ACTIVE_STATUS = 'Y'
+			 AND SHP.CARRIER_ID IS NULL
+			 AND SHP.CREATION_DATE>=lv_shp_date;
+
+
+
+		lv_no_rec:=nt_notification_message_val.COUNT;
+		lv_no_rec:=lv_no_rec+1;
+		nt_notification_message_val.EXTEND;
+		nt_notification_message_val(lv_no_rec).sno:=3;
+		nt_notification_message_val(lv_no_rec).category_name:='Shipments with Empty Carrier_Id';
+		nt_notification_message_val(lv_no_rec).start_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+		nt_notification_message_val(lv_no_rec).end_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+		nt_notification_message_val(lv_no_rec).message:=CASE WHEN lv_count=0 THEN 'No Data Found' ELSE 'No of records having Problem : '||lv_count END;	
+
+	END IF;
+
+	IF lv_shp_count=1 THEN
+
+
+		--Get Count of Distinct Shipment No that are loaded with empty/ new SHIP_VIA after given Creation Time
+		--CASE 4: Shipments with Empty / New SHIP_VIA
+		SELECT COUNT(DISTINCT CART.SHIPMENT_NO) INTO lv_count
+			 FROM T_WMS_CARTON CART
+			 WHERE CART.ACTIVE_STATUS = 'Y'
+			 AND (CART.SHIP_VIA IS NULL 
+					OR (CART.SHIP_VIA NOT IN (SELECT DISTINCT S.SHIP_VIA FROM T_SHIPVIA_TO_SERVICE_MAPPING S)
+					AND CART.SHIP_VIA NOT IN (SELECT DISTINCT SH.SHIP_VIA FROM T_SHIPVIA_TO_SERVICE_MGL SH)))
+			 AND CART.CREATION_DATE>=lv_shp_date;
+
+
+
+		lv_no_rec:=nt_notification_message_val.COUNT;
+		lv_no_rec:=lv_no_rec+1;
+		nt_notification_message_val.EXTEND;
+		nt_notification_message_val(lv_no_rec).sno:=4;
+		nt_notification_message_val(lv_no_rec).category_name:='Shipments with Empty / New SHIP_VIA';
+		nt_notification_message_val(lv_no_rec).start_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+		nt_notification_message_val(lv_no_rec).end_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+		nt_notification_message_val(lv_no_rec).message:=CASE WHEN lv_count=0 THEN 'No Data Found' ELSE 'No of records having Problem : '||lv_count END;	
+
+	END IF;
+
+	IF lv_shp_count=1 THEN
+
+
+		--Get Count of Distinct Shipment No that are loaded with empty/ new SERVICE after given Creation Time
+		--CASE 5: Shipments with Empty / Default Service 
+		SELECT COUNT(DISTINCT SHP.SHIPMENT_NO) INTO lv_count
+			 FROM T_WMS_SHIPMENTS SHP
+			 WHERE SHP.ACTIVE_STATUS = 'Y'
+			 AND (SHP.SERVICE_ID IS NULL OR SHP.SERVICE_ID IN (SELECT S.SERVICE_ID FROM T_SERVICE S WHERE 
+								S.ACTIVE_STATUS='Y' AND UPPER(S.SERVICE_CODE) LIKE '%DEF%'))
+			 AND SHP.CREATION_DATE>=lv_shp_date;
+
+
+
+		lv_no_rec:=nt_notification_message_val.COUNT;
+		lv_no_rec:=lv_no_rec+1;
+		nt_notification_message_val.EXTEND;
+		nt_notification_message_val(lv_no_rec).sno:=5;
+		nt_notification_message_val(lv_no_rec).category_name:='Shipments with Empty / Default Service';
+		nt_notification_message_val(lv_no_rec).start_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+		nt_notification_message_val(lv_no_rec).end_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+		nt_notification_message_val(lv_no_rec).message:=CASE WHEN lv_count=0 THEN 'No Data Found' ELSE 'No of records having Problem : '||lv_count END;	
+
+
+	END IF;
+
+	IF lv_shp_count=1 THEN
+
+
+		--Get Count of Distinct Shipment No that are loaded with empty/ new From Country after given Creation Time
+		--CASE 6: Shipments with Empty / New From Country Codes 
+		SELECT COUNT(DISTINCT SHP.SHIPMENT_NO) INTO lv_count
+			 FROM T_WMS_SHIPMENTS SHP
+			 WHERE SHP.ACTIVE_STATUS = 'Y'
+			 AND (SHP.FROM_COUNTRY_ID IS NULL OR SHP.FROM_COUNTRY_ID IN (SELECT C.COUNTRY_ID FROM T_COUNTRY C WHERE C.COUNTRY_CODE IN ('XX','YY')))
+			 AND SHP.CREATION_DATE>=lv_shp_date;
+
+
+		lv_no_rec:=nt_notification_message_val.COUNT;
+		lv_no_rec:=lv_no_rec+1;
+		nt_notification_message_val.EXTEND;
+		nt_notification_message_val(lv_no_rec).sno:=6;
+		nt_notification_message_val(lv_no_rec).category_name:='Shipments with Empty / New From Country Codes';
+		nt_notification_message_val(lv_no_rec).start_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+		nt_notification_message_val(lv_no_rec).end_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+		nt_notification_message_val(lv_no_rec).message:=CASE WHEN lv_count=0 THEN 'No Data Found' ELSE 'No of records having Problem : '||lv_count END;	
+
+
+	END IF;
+
+	IF lv_shp_count=1 THEN
+
+
+		--Get Count of Distinct Shipment No that are loaded with empty/ new To Country after given Creation Time
+		--CASE 7: Shipments with Empty / New To Country Codes 
+		SELECT COUNT(DISTINCT SHP.SHIPMENT_NO) INTO lv_count
+			 FROM T_WMS_SHIPMENTS SHP
+			 WHERE SHP.ACTIVE_STATUS = 'Y'
+			 AND (SHP.TO_COUNTRY_ID IS NULL OR SHP.TO_COUNTRY_ID IN (SELECT C.COUNTRY_ID FROM T_COUNTRY C WHERE C.COUNTRY_CODE IN ('XX','YY')))
+			 AND SHP.CREATION_DATE>=lv_shp_date;
+
+
+		lv_no_rec:=nt_notification_message_val.COUNT;
+		lv_no_rec:=lv_no_rec+1;
+		nt_notification_message_val.EXTEND;
+		nt_notification_message_val(lv_no_rec).sno:=7;
+		nt_notification_message_val(lv_no_rec).category_name:='Shipments with Empty / New To Country Codes';
+		nt_notification_message_val(lv_no_rec).start_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+		nt_notification_message_val(lv_no_rec).end_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+		nt_notification_message_val(lv_no_rec).message:=CASE WHEN lv_count=0 THEN 'No Data Found' ELSE 'No of records having Problem : '||lv_count END;	
+
+	END IF;
+
+	IF lv_shp_count=1 THEN
+
+		--Get Count of Distinct Shipment No that are loaded with empty/ Default ION after given Creation Time
+		--CASE 8: Shipments with Empty / Default ION
+		SELECT COUNT(DISTINCT SHP.SHIPMENT_NO) INTO lv_count
+			 FROM T_WMS_SHIPMENTS SHP
+			 WHERE SHP.ACTIVE_STATUS = 'Y'
+			 AND(SHP.INTERNAL_ORDER_NO IS NULL OR SHP.INTERNAL_ORDER_NO LIKE '999%')
+			 AND SHP.CREATION_DATE>=lv_shp_date;
+
+
+		lv_no_rec:=nt_notification_message_val.COUNT;
+		lv_no_rec:=lv_no_rec+1;
+		nt_notification_message_val.EXTEND;
+		nt_notification_message_val(lv_no_rec).sno:=8;
+		nt_notification_message_val(lv_no_rec).category_name:='Shipments with Empty / Default ION';
+		nt_notification_message_val(lv_no_rec).start_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+		nt_notification_message_val(lv_no_rec).end_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+		nt_notification_message_val(lv_no_rec).message:=CASE WHEN lv_count=0 THEN 'No Data Found' ELSE 'No of records having Problem : '||lv_count END;	
+
+	END IF;
+
+	IF lv_shp_count=1 THEN
+
+		--Get Count of Distinct Shipment No that are loaded with below errors after given Creation Time
+		--CASE 9 : Failed Shipment Numbers 
+		SELECT COUNT(DISTINCT SHP.SHIPMENT_NO) INTO lv_count
+			 FROM T_WMS_SHIPMENTS SHP
+			 WHERE SHP.ACTIVE_STATUS = 'Y'
+			 AND SHP.CREATION_DATE>=lv_shp_date
+
+			 AND ((SHP.SHIPMENT_NO IN (SELECT SHIPMENT_NO FROM T_WMS_CARTON CART WHERE (CART.SHIP_VIA IS NULL 
+					OR (CART.SHIP_VIA NOT IN (SELECT DISTINCT S.SHIP_VIA FROM T_SHIPVIA_TO_SERVICE_MAPPING S)
+					AND CART.SHIP_VIA NOT IN (SELECT DISTINCT SH.SHIP_VIA FROM T_SHIPVIA_TO_SERVICE_MGL SH)))))
+				OR (SHP.CARRIER_ID IS NULL)
+				OR (SHP.SERVICE_ID IS NULL OR SHP.SERVICE_ID IN (SELECT S.SERVICE_ID FROM T_SERVICE S WHERE 
+								S.ACTIVE_STATUS='Y' AND UPPER(S.SERVICE_CODE) LIKE '%DEF%'))
+				OR (SHP.FROM_COUNTRY_ID IS NULL OR SHP.FROM_COUNTRY_ID IN (SELECT C.COUNTRY_ID FROM T_COUNTRY C WHERE C.COUNTRY_CODE IN ('XX','YY')))
+				OR (SHP.TO_COUNTRY_ID IS NULL OR SHP.TO_COUNTRY_ID IN (SELECT C.COUNTRY_ID FROM T_COUNTRY C WHERE C.COUNTRY_CODE IN ('XX','YY')))
+				OR (SHP.INTERNAL_ORDER_NO IS NULL OR SHP.INTERNAL_ORDER_NO LIKE '99999%')
+					)
+			;
+
+
+		lv_no_rec:=nt_notification_message_val.COUNT;
+		lv_no_rec:=lv_no_rec+1;
+		nt_notification_message_val.EXTEND;
+		nt_notification_message_val(lv_no_rec).sno:=9;
+		nt_notification_message_val(lv_no_rec).category_name:='Loading issues of Shipments';
+		nt_notification_message_val(lv_no_rec).start_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+		nt_notification_message_val(lv_no_rec).end_date:=to_char(sysdate,'DD-MON-YYYY HH24:MI:SS');
+		nt_notification_message_val(lv_no_rec).message:=CASE WHEN lv_count=0 THEN 'No Data Found' ELSE 'Please Refer attached CSV file : '||pi_err_ship_file||'.csv' END;
+
+	END IF;
+
+    v_connection := UTL_SMTP.open_connection(lv_mail_server);
+    UTL_SMTP.helo(v_connection, lv_mail_server);
+    UTL_SMTP.mail(v_connection, lv_mail_from);
+
+	For i IN (SELECT ''||(column_value)||'' rec FROM  xmltable(('"'|| REPLACE(lv_recip, ',', '","')|| '"')))
+	LOOP
+		UTL_SMTP.rcpt(v_connection, i.rec);
+	END LOOP;	
+    UTL_SMTP.open_data(v_connection);	
+
+    UTL_SMTP.write_data(v_connection, 'From: ' || lv_mail_from || UTL_TCP.crlf);
+    UTL_SMTP.write_data(v_connection, 'To: ' || lv_recip || UTL_TCP.crlf);
+
+	IF lv_shp_count=1 THEN
+		UTL_SMTP.write_data(v_connection, 'Subject: FIP Outbound Invoice &'||' Shipment Checks - '||lv_database_type||' - ' ||TO_CHAR(SYSTIMESTAMP,'DD-MON-YYYY HH24:MI:SS') || UTL_TCP.crlf);
+	ELSE
+		UTL_SMTP.write_data(v_connection, 'Subject: FIP Outbound Invoice Checks- '||lv_database_type||' - ' ||TO_CHAR(SYSTIMESTAMP,'DD-MON-YYYY HH24:MI:SS') || UTL_TCP.crlf);
+	END IF;
+
+    UTL_SMTP.write_data(v_connection, 'MIME-Version: 1.0' || UTL_TCP.crlf);
+    UTL_SMTP.write_data(v_connection, 'Content-Type: multipart/mixed; boundary="' || c_mime_boundary || '"' || UTL_TCP.crlf);
+
+    UTL_SMTP.write_data(v_connection,'This is a multi-part message in MIME format.' || UTL_TCP.crlf);
+    UTL_SMTP.write_data(v_connection, '--' || c_mime_boundary || UTL_TCP.crlf);
+
+	UTL_SMTP.write_data(v_connection, 'Content-Type: text/html "' || UTL_TCP.crlf||  UTL_TCP.crlf);
+	UTL_SMTP.write_data(v_connection, 'Hi Team,</BR></BR>');
+
+	IF lv_shp_count=1 THEN
+		UTL_SMTP.write_data(v_connection, 'Please find below the Invoice summary &'||' Shipment checks.');
+		UTL_SMTP.write_data(v_connection, '</BR>');	
+		UTL_SMTP.write_data(v_connection, '<H3><u>INVOICE SUMMARY &'||' SHIPMENT CHECKS :</u></H3></BR>');
+	ELSE
+		UTL_SMTP.write_data(v_connection, 'Please find below the Invoice checks.');
+		UTL_SMTP.write_data(v_connection, '</BR>');	
+		UTL_SMTP.write_data(v_connection, '<H3><u>INVOICE SUMMARY CHECKS :</u></H3></BR>');
+	END IF;
+
+
+	UTL_SMTP.write_data(v_connection, UTL_TCP.crlf||UTL_TCP.crlf);		
+	UTL_SMTP.write_data(v_connection,'<table cellspacing="0" cellpadding="0" border = 2>');		
+
+	UTL_SMTP.write_data(v_connection,
+		  '<H3><tr>'||
+		  '<td width="50" bgcolor="Lavender"><font face="Calibri"><b>'||'  S.No     </b>'||
+		  '<td width="400" bgcolor="Lavender"><font face="Calibri"><b>'||' Category </b>'||
+		  '<td width="200" bgcolor="Lavender"><font face="Calibri"><b>'||' Start Date </b>'||
+		  '<td width="200" bgcolor="Lavender"><font face="Calibri"><b>'||' End Date </b>'||
+		  '<td width="450" bgcolor="Lavender"><font face="Calibri"><b>'||' Message  </b>'||
+		  '</tr></H3>'||UTL_TCP.crlf
+	  )	;
+	IF nt_notification_message_val IS NOT NULL THEN 
+		FOR i IN nt_notification_message_val.FIRST..nt_notification_message_val.COUNT 
+		LOOP		
+			UTL_SMTP.write_data(v_connection,
+			  '<tr>'||
+			  '<td width="50"><font face="Calibri">'||nt_notification_message_val(i).sno||
+			  '<td width="400"><font face="Calibri">'||nt_notification_message_val(i).category_name||
+			  '<td width="200"><font face="Calibri">'||nt_notification_message_val(i).start_date||
+			  '<td width="200"><font face="Calibri">'||nt_notification_message_val(i).end_date||			  
+			  '<td width="450"><font face="Calibri">'||nt_notification_message_val(i).message||
+			  '</tr>'||UTL_TCP.crlf
+			  );				
+		END LOOP;
+
+	END IF;
+	utl_smtp.write_data(v_connection,'</table>');
+
+	UTL_SMTP.write_data(v_connection, '</BR>');	
+	UTL_SMTP.write_data(v_connection, '<H3><u>INVOICE LOADING CHECKS :</u></H3></BR>');		
+
+	UTL_SMTP.write_data(v_connection,'<table cellspacing="0" cellpadding="0" border = 2>');		
+
+	UTL_SMTP.write_data(v_connection,
+		  '<H3><tr>'||
+		  '<td width="150" bgcolor="Lavender"><font face="Calibri"><b>'||'  Total No. of Invoices Processed </b>'||
+		  '<td width="150" bgcolor="Lavender"><font face="Calibri"><b>'||' No. of Invoices loaded in FIP </b>'||
+		  '<td width="150" bgcolor="Lavender"><font face="Calibri"><b>'||' No. of Invoices Processing in FIP </b>'||
+		  '<td width="200" bgcolor="Lavender"><font face="Calibri"><b>'||' No. of Invoices not Loaded (or) Error in FIP </b>'||
+		  '<td width="450" bgcolor="Lavender"><font face="Calibri"><b>'||' Failed Invoices </b>'||
+		  '</tr></H3>'||UTL_TCP.crlf
+	  )	;
+	IF itr_stg_data_val IS NOT NULL THEN 
+		FOR i IN itr_stg_data_val.FIRST..itr_stg_data_val.COUNT 
+		LOOP		
+			UTL_SMTP.write_data(v_connection,
+			  '<tr>'||
+			  '<td width="150"><font face="Calibri">'||itr_stg_data_val(i).inv_stg_count||
+			  '<td width="150"><font face="Calibri">'||itr_stg_data_val(i).inv_sum_count||
+			  '<td width="150"><font face="Calibri">'||itr_stg_data_val(i).inv_stg_inprcss_count||
+			  '<td width="200"><font face="Calibri">'||itr_stg_data_val(i).inv_stg_err_count||			  
+			  '<td width="450"><font face="Calibri">'||itr_stg_data_val(i).inv_failed_invoices||
+			  '</tr>'||UTL_TCP.crlf
+			  );				
+		END LOOP;
+
+	END IF;
+	utl_smtp.write_data(v_connection,'</table>');	
+	UTL_SMTP.write_data(v_connection, '</BR></BR>Thanks &'||' Regards,');		
+	utl_smtp.write_data(v_connection,'</BR>FIP IT Support Automation Team</BR></BR>');
+	UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);	
+
+	--INVOICE CHECKS START 
+	--IF sum_count>0 THEN
+		UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);	
+		UTL_SMTP.write_data(v_connection, '--' || c_mime_boundary || UTL_TCP.crlf);	
+		-- Set up attachment header	
+		UTL_SMTP.write_data(v_connection,'Content-Disposition: attachment; filename="'|| pi_file_name||'.'||pi_file_ext|| '"'|| UTL_TCP.crlf);
+		UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);		
+		UTL_SMTP.write_data(v_connection, 'INVOICE NO,Default Warehouse Count,Default Service Count,Default Packunits Count,Default ION Count,OUT_STG_MISMATCH_AMOUNT,STAGING_AMOUNT,STAGING_ARC_AMOUNT,SUMMARY_AMOUNT,SHIPMENT_AMOUNT,ORDER_AMOUNT,FINANCE_AMOUNT,DIFF');	
+		UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);
+
+		OPEN invoice_data;
+		LOOP
+
+		FETCH invoice_data BULK COLLECT INTO itr_inv_data_val LIMIT 100;
+			EXIT WHEN itr_inv_data_val.COUNT =0;
+
+			FOR i IN itr_inv_data_val.FIRST..itr_inv_data_val.COUNT 
+			LOOP
+
+
+
+		FOR inv IN (
+		SELECT 
+
+				--Get Count from T_INVOICE_SHIPMENTS that are loaded with empty / default WAREHOUSE_ID for the invoice after given Creation Time
+				(SELECT COUNT(*) FROM T_INVOICE_SHIPMENTS INVSHP WHERE INVSHP.ACTIVE_STATUS='Y' AND INVSHP.INVOICE_NO =itr_inv_data_val(i).invoice_no AND (INVSHP.WAREHOUSE_ID IS NULL OR INVSHP.WAREHOUSE_ID=99)) WAREHOUSE_COUNT,
+
+				--Get Count from T_INVOICE_SHIPMENTS that are loaded with empty / default SERVICE_ID for the invoice after given Creation Time
+				(SELECT COUNT(*) FROM T_INVOICE_SHIPMENTS INVSHP WHERE INVSHP.ACTIVE_STATUS='Y' AND INVSHP.INVOICE_NO =itr_inv_data_val(i).invoice_no AND (INVSHP.SERVICE_ID IS NULL OR INVSHP.SERVICE_ID IN (SELECT S.SERVICE_ID FROM T_SERVICE S WHERE S.ACTIVE_STATUS='Y' AND UPPER(S.SERVICE_CODE) LIKE '%DEF%'))) SERVICE_COUNT,
+
+				--Get Count from T_INVOICE_SHIPMENTS that are loaded with NULL or 0 TOTAL_PACK_UNITS for the invoice after given Creation Time
+				(SELECT COUNT(*) FROM T_INVOICE_SHIPMENTS INVSHP WHERE INVSHP.ACTIVE_STATUS='Y' AND INVSHP.INVOICE_NO =itr_inv_data_val(i).invoice_no AND (INVSHP.TOTAL_PACK_UNITS IS NULL OR INVSHP.TOTAL_PACK_UNITS=0)) PACKUNITS_COUNT,
+
+				--Get Count from T_INVOICE_SHIPMENTS that are loaded with empty / default ION for the invoice after given Creation Time
+				(SELECT COUNT(*) FROM T_INVOICE_SHIPMENTS INVSHP WHERE INVSHP.ACTIVE_STATUS='Y' AND INVSHP.INVOICE_NO =itr_inv_data_val(i).invoice_no AND (INVSHP.INTERNAL_ORDER_NO IS NULL OR INVSHP.INTERNAL_ORDER_NO LIKE '999%')) ION_COUNT,
+
+
+				--Give error if there is mismatch in invoice_amount and sum of shp_total_charges for the invoice in T_OUT_INV_CSV_STG
+				CASE
+				WHEN
+					(SELECT ROUND(NVL(STG.INVOICE_AMOUNT,0),2) FROM T_OUT_INV_CSV_STG STG WHERE STG.INVOICE_NO =itr_inv_data_val(i).invoice_no and STG.CARRIER_CODE IN ('MPAF','MPNL','MHER') and ROWNUM=1)
+						-
+					(SELECT ROUND(NVL(SUM(STG.SHP_TOTAL_CHARGES),0),2) FROM T_OUT_INV_CSV_STG STG WHERE STG.INVOICE_NO =itr_inv_data_val(i).invoice_no and STG.CARRIER_CODE IN ('MPAF','MPNL','MHER'))<>0 THEN 'Shipment Line Amount Mismatch with Invoice Amount'
+
+				END OUT_STG_MISMATCH_AMOUNT,
+
+				--Get Sum of invoice amount based on the carrier for the invoice from STAGING
+				CASE 
+
+					WHEN ((SELECT C.CARRIER_CODE FROM T_CARRIER C WHERE C.CARRIER_ID IN
+						(SELECT DISTINCT INV.CARRIER_ID FROM T_INVOICE_SUMMARY INV WHERE INV.INVOICE_NO =itr_inv_data_val(i).invoice_no))='GWE') 
+					THEN (SELECT SUM(STG.Z_AMOUNT_VALUE) FROM T_INV_SHPMT_GWE_STG STG WHERE STG.INVOICE_NO =itr_inv_data_val(i).invoice_no)
+
+					WHEN ((SELECT C.CARRIER_CODE FROM T_CARRIER C WHERE C.CARRIER_ID IN
+						(SELECT DISTINCT INV.CARRIER_ID FROM T_INVOICE_SUMMARY INV WHERE INV.INVOICE_NO =itr_inv_data_val(i).invoice_no))='NOL') 
+					THEN (SELECT SUM(STG.Z_AMOUNT_VALUE) FROM T_INV_SHPMT_NOL_STG STG WHERE STG.INVOICE_NO =itr_inv_data_val(i).invoice_no)
+
+					WHEN ((SELECT C.CARRIER_CODE FROM T_CARRIER C WHERE C.CARRIER_ID IN
+						(SELECT DISTINCT INV.CARRIER_ID FROM T_INVOICE_SUMMARY INV WHERE INV.INVOICE_NO =itr_inv_data_val(i).invoice_no))='DPD') 
+					THEN (SELECT SUM(STG.Z_AMOUNT_VALUE) FROM T_INV_SHPMT_DPD_STG STG WHERE STG.INVOICE_NO =itr_inv_data_val(i).invoice_no)
+
+					WHEN ((SELECT C.CARRIER_CODE FROM T_CARRIER C WHERE C.CARRIER_ID IN
+						(SELECT DISTINCT INV.CARRIER_ID FROM T_INVOICE_SUMMARY INV WHERE INV.INVOICE_NO =itr_inv_data_val(i).invoice_no))='MCHR') 
+					THEN (SELECT SUM(STG.Z_AMOUNT_VALUE) FROM T_INV_SHPMT_DPD_STG STG WHERE STG.INVOICE_NO =itr_inv_data_val(i).invoice_no)
+
+					WHEN ((SELECT CARRIER_CODE FROM T_CARRIER WHERE CARRIER_ID IN
+						(SELECT DISTINCT CARRIER_ID FROM T_INVOICE_SUMMARY WHERE INVOICE_NO =itr_inv_data_val(i).invoice_no))='MCLS') 
+					THEN (SELECT SUM(STG.Z_AMOUNT_VALUE) FROM T_INV_SHPMT_DPD_STG STG WHERE STG.INVOICE_NO =itr_inv_data_val(i).invoice_no)
+
+					WHEN ((SELECT C.CARRIER_CODE FROM T_CARRIER C WHERE C.CARRIER_ID IN
+						(SELECT DISTINCT INV.CARRIER_ID FROM T_INVOICE_SUMMARY INV WHERE INV.INVOICE_NO =itr_inv_data_val(i).invoice_no))='MSEU') 
+					THEN (SELECT SUM(STG.Z_AMOUNT_VALUE) FROM T_INV_SHPMT_DPD_STG STG WHERE STG.INVOICE_NO =itr_inv_data_val(i).invoice_no)
+
+					WHEN ((SELECT C.CARRIER_CODE FROM T_CARRIER C WHERE C.CARRIER_ID IN
+						(SELECT DISTINCT INV.CARRIER_ID FROM T_INVOICE_SUMMARY INV WHERE INV.INVOICE_NO =itr_inv_data_val(i).invoice_no))='UPS') 
+					THEN (SELECT SUM(STG.Z_AMOUNT_VALUE) FROM T_INV_SHPMT_UPS_STG STG WHERE STG.INVOICE_NO =itr_inv_data_val(i).invoice_no)
+
+					WHEN ((SELECT C.CARRIER_CODE FROM T_CARRIER C WHERE C.CARRIER_ID IN
+						(SELECT DISTINCT INV.CARRIER_ID FROM T_INVOICE_SUMMARY INV WHERE INV.INVOICE_NO =itr_inv_data_val(i).invoice_no))='DAC') 
+					THEN (SELECT SUM(STG.Z_CHARGE_VALUE) FROM T_INV_SHPMT_DAC_STG STG WHERE STG.INVOICE_NO =itr_inv_data_val(i).invoice_no)
+
+					WHEN ((SELECT C.CARRIER_CODE FROM T_CARRIER C WHERE C.CARRIER_ID IN
+						(SELECT DISTINCT INV.CARRIER_ID FROM T_INVOICE_SUMMARY INV WHERE INV.INVOICE_NO =itr_inv_data_val(i).invoice_no))='EWL') 
+					THEN (SELECT SUM(STG.Z_AMOUNT_VALUE) FROM T_INV_SHPMT_EWL_STG STG WHERE STG.INVOICE_NO =itr_inv_data_val(i).invoice_no)
+
+					WHEN ((SELECT C.CARRIER_CODE FROM T_CARRIER C WHERE C.CARRIER_ID IN
+						(SELECT DISTINCT INV.CARRIER_ID FROM T_INVOICE_SUMMARY INV WHERE INV.INVOICE_NO =itr_inv_data_val(i).invoice_no))='DHL') 
+					THEN (SELECT SUM(STG.TOTAL_CHARGES) FROM T_INV_SHPMT_DHL_STG STG WHERE STG.INVOICE_NO =itr_inv_data_val(i).invoice_no)
+
+					WHEN ((SELECT C.CARRIER_CODE FROM T_CARRIER C WHERE C.CARRIER_ID IN
+						(SELECT DISTINCT INV.CARRIER_ID FROM T_INVOICE_SUMMARY INV WHERE INV.INVOICE_NO =itr_inv_data_val(i).invoice_no))='DHLE') 
+					THEN (SELECT SUM(STG.TOTAL_CHARGES) FROM T_INV_SHPMT_DHLE_STG STG WHERE STG.INVOICE_NO =itr_inv_data_val(i).invoice_no)
+
+					WHEN ((SELECT C.CARRIER_CODE FROM T_CARRIER C WHERE C.CARRIER_ID IN
+						(SELECT DISTINCT INV.CARRIER_ID FROM T_INVOICE_SUMMARY INV WHERE INV.INVOICE_NO =itr_inv_data_val(i).invoice_no))='RAB') 
+					THEN (SELECT SUM(STG.Z_AMOUNT_VALUE) FROM T_INV_SHPMT_RAB_STG STG WHERE STG.INVOICE_NO =itr_inv_data_val(i).invoice_no)
+
+					WHEN ((SELECT C.CARRIER_CODE FROM T_CARRIER C WHERE C.CARRIER_ID IN
+						(SELECT DISTINCT INV.CARRIER_ID FROM T_INVOICE_SUMMARY INV WHERE INV.INVOICE_NO =itr_inv_data_val(i).invoice_no))='MPAF') 
+					THEN (SELECT STG.INVOICE_AMOUNT FROM T_OUT_INV_CSV_STG STG WHERE STG.INVOICE_NO =itr_inv_data_val(i).invoice_no and ROWNUM=1)
+
+					WHEN ((SELECT C.CARRIER_CODE FROM T_CARRIER C WHERE C.CARRIER_ID IN
+						(SELECT DISTINCT INV.CARRIER_ID FROM T_INVOICE_SUMMARY INV WHERE INV.INVOICE_NO =itr_inv_data_val(i).invoice_no))='MPNL') 
+					THEN (SELECT STG.INVOICE_AMOUNT FROM T_OUT_INV_CSV_STG STG WHERE STG.INVOICE_NO =itr_inv_data_val(i).invoice_no and ROWNUM=1)
+
+					WHEN ((SELECT C.CARRIER_CODE FROM T_CARRIER C WHERE C.CARRIER_ID IN
+						(SELECT DISTINCT INV.CARRIER_ID FROM T_INVOICE_SUMMARY INV WHERE INV.INVOICE_NO =itr_inv_data_val(i).invoice_no))='MHER') 
+					THEN (SELECT STG.INVOICE_AMOUNT FROM T_OUT_INV_CSV_STG STG WHERE STG.INVOICE_NO =itr_inv_data_val(i).invoice_no and ROWNUM=1)
+
+				END STAGING_AMOUNT,
+
+
+				--Get Sum of invoice amount based on the carrier for the invoice from STAGING_ARC
+				CASE 
+
+					WHEN ((SELECT C.CARRIER_CODE FROM T_CARRIER C WHERE C.CARRIER_ID IN
+						(SELECT DISTINCT INV.CARRIER_ID FROM T_INVOICE_SUMMARY INV WHERE INV.INVOICE_NO =itr_inv_data_val(i).invoice_no))='GWE') 
+					THEN (SELECT SUM(STG.Z_AMOUNT_VALUE) FROM FIPOB_ARCH.T_INV_SHPMT_GWE_STG_ARC STG WHERE STG.INVOICE_NO =itr_inv_data_val(i).invoice_no)
+
+					WHEN ((SELECT C.CARRIER_CODE FROM T_CARRIER C WHERE C.CARRIER_ID IN
+						(SELECT DISTINCT INV.CARRIER_ID FROM T_INVOICE_SUMMARY INV WHERE INV.INVOICE_NO =itr_inv_data_val(i).invoice_no))='NOL') 
+					THEN (SELECT SUM(STG.Z_AMOUNT_VALUE) FROM FIPOB_ARCH.T_INV_SHPMT_NOL_STG_ARC STG WHERE STG.INVOICE_NO =itr_inv_data_val(i).invoice_no)
+
+					WHEN ((SELECT C.CARRIER_CODE FROM T_CARRIER C WHERE C.CARRIER_ID IN
+						(SELECT DISTINCT INV.CARRIER_ID FROM T_INVOICE_SUMMARY INV WHERE INV.INVOICE_NO =itr_inv_data_val(i).invoice_no))='DPD') 
+					THEN (SELECT SUM(STG.Z_AMOUNT_VALUE) FROM FIPOB_ARCH.T_INV_SHPMT_DPD_STG_ARC STG WHERE STG.INVOICE_NO =itr_inv_data_val(i).invoice_no)
+
+					WHEN ((SELECT C.CARRIER_CODE FROM T_CARRIER C WHERE C.CARRIER_ID IN
+						(SELECT DISTINCT INV.CARRIER_ID FROM T_INVOICE_SUMMARY INV WHERE INV.INVOICE_NO =itr_inv_data_val(i).invoice_no))='MCHR') 
+					THEN (SELECT SUM(STG.Z_AMOUNT_VALUE) FROM FIPOB_ARCH.T_INV_SHPMT_DPD_STG_ARC STG WHERE STG.INVOICE_NO =itr_inv_data_val(i).invoice_no)
+
+					WHEN ((SELECT C.CARRIER_CODE FROM T_CARRIER C WHERE C.CARRIER_ID IN
+						(SELECT DISTINCT INV.CARRIER_ID FROM T_INVOICE_SUMMARY INV WHERE INV.INVOICE_NO =itr_inv_data_val(i).invoice_no))='MCLS') 
+					THEN (SELECT SUM(STG.Z_AMOUNT_VALUE) FROM FIPOB_ARCH.T_INV_SHPMT_DPD_STG_ARC STG WHERE STG.INVOICE_NO =itr_inv_data_val(i).invoice_no)
+
+					WHEN ((SELECT C.CARRIER_CODE FROM T_CARRIER C WHERE C.CARRIER_ID IN
+						(SELECT DISTINCT INV.CARRIER_ID FROM T_INVOICE_SUMMARY INV WHERE INV.INVOICE_NO =itr_inv_data_val(i).invoice_no))='MSEU') 
+					THEN (SELECT SUM(STG.Z_AMOUNT_VALUE) FROM FIPOB_ARCH.T_INV_SHPMT_DPD_STG_ARC STG WHERE STG.INVOICE_NO =itr_inv_data_val(i).invoice_no)
+
+					WHEN ((SELECT C.CARRIER_CODE FROM T_CARRIER C WHERE C.CARRIER_ID IN
+						(SELECT DISTINCT INV.CARRIER_ID FROM T_INVOICE_SUMMARY INV WHERE INV.INVOICE_NO =itr_inv_data_val(i).invoice_no))='UPS') 
+					THEN (SELECT SUM(STG.Z_AMOUNT_VALUE) FROM FIPOB_ARCH.T_INV_SHPMT_UPS_STG_ARC STG WHERE STG.INVOICE_NO =itr_inv_data_val(i).invoice_no)
+
+					WHEN ((SELECT C.CARRIER_CODE FROM T_CARRIER C WHERE C.CARRIER_ID IN
+						(SELECT DISTINCT INV.CARRIER_ID FROM T_INVOICE_SUMMARY INV WHERE INV.INVOICE_NO =itr_inv_data_val(i).invoice_no))='DAC') 
+					THEN (SELECT SUM(STG.Z_CHARGE_VALUE) FROM FIPOB_ARCH.T_INV_SHPMT_DAC_STG_ARC STG WHERE STG.INVOICE_NO =itr_inv_data_val(i).invoice_no)
+
+					WHEN ((SELECT C.CARRIER_CODE FROM T_CARRIER C WHERE C.CARRIER_ID IN
+						(SELECT DISTINCT INV.CARRIER_ID FROM T_INVOICE_SUMMARY INV WHERE INV.INVOICE_NO =itr_inv_data_val(i).invoice_no))='EWL') 
+					THEN (SELECT SUM(STG.Z_AMOUNT_VALUE) FROM FIPOB_ARCH.T_INV_SHPMT_EWL_STG_ARC STG WHERE STG.INVOICE_NO =itr_inv_data_val(i).invoice_no)
+
+					WHEN ((SELECT C.CARRIER_CODE FROM T_CARRIER C WHERE C.CARRIER_ID IN
+						(SELECT DISTINCT INV.CARRIER_ID FROM T_INVOICE_SUMMARY INV WHERE INV.INVOICE_NO =itr_inv_data_val(i).invoice_no))='DHL') 
+					THEN (SELECT SUM(STG.TOTAL_CHARGES) FROM FIPOB_ARCH.T_INV_SHPMT_DHL_STG_ARC STG WHERE STG.INVOICE_NO =itr_inv_data_val(i).invoice_no)
+
+					WHEN ((SELECT C.CARRIER_CODE FROM T_CARRIER C WHERE C.CARRIER_ID IN
+						(SELECT DISTINCT INV.CARRIER_ID FROM T_INVOICE_SUMMARY INV WHERE INV.INVOICE_NO =itr_inv_data_val(i).invoice_no))='RAB') 
+					THEN (SELECT SUM(STG.Z_AMOUNT_VALUE) FROM FIPOB_ARCH.T_INV_SHPMT_RAB_STG_ARC STG WHERE STG.INVOICE_NO =itr_inv_data_val(i).invoice_no)
+
+					WHEN ((SELECT C.CARRIER_CODE FROM T_CARRIER C WHERE C.CARRIER_ID IN
+						(SELECT DISTINCT INV.CARRIER_ID FROM T_INVOICE_SUMMARY INV WHERE INV.INVOICE_NO =itr_inv_data_val(i).invoice_no))='MPAF') 
+					THEN (SELECT STG.INVOICE_AMOUNT FROM FIPOB_ARCH.T_OUT_INV_CSV_STG_ARC STG WHERE STG.INVOICE_NO =itr_inv_data_val(i).invoice_no and ROWNUM=1)
+
+					WHEN ((SELECT C.CARRIER_CODE FROM T_CARRIER C WHERE C.CARRIER_ID IN
+						(SELECT DISTINCT INV.CARRIER_ID FROM T_INVOICE_SUMMARY INV WHERE INV.INVOICE_NO =itr_inv_data_val(i).invoice_no))='MPNL') 
+					THEN (SELECT STG.INVOICE_AMOUNT FROM FIPOB_ARCH.T_OUT_INV_CSV_STG_ARC STG WHERE STG.INVOICE_NO =itr_inv_data_val(i).invoice_no and ROWNUM=1)
+
+					WHEN ((SELECT C.CARRIER_CODE FROM T_CARRIER C WHERE C.CARRIER_ID IN
+						(SELECT DISTINCT INV.CARRIER_ID FROM T_INVOICE_SUMMARY INV WHERE INV.INVOICE_NO =itr_inv_data_val(i).invoice_no))='MHER') 
+					THEN (SELECT STG.INVOICE_AMOUNT FROM FIPOB_ARCH.T_OUT_INV_CSV_STG_ARC STG WHERE STG.INVOICE_NO =itr_inv_data_val(i).invoice_no and ROWNUM=1)
+
+				END STAGING_ARC_AMOUNT,
+
+				--Get Sum of total Charges for the invoice from T_INVOICE_SUMMARY
+				(SELECT ROUND(NVL(SUM(INV.INV_TOTAL_CHARGES),0),2) FROM T_INVOICE_SUMMARY INV WHERE INV.ACTIVE_STATUS='Y' AND INV.INVOICE_NO =itr_inv_data_val(i).invoice_no) SUMMARY_AMOUNT,
+
+				--Get Sum of total Charges for the invoice from T_INVOICE_SHIPMENTS
+				(SELECT ROUND(NVL(SUM(INV.TOTAL_CHARGES),0),2) FROM T_INVOICE_SHIPMENTS INV WHERE INV.ACTIVE_STATUS='Y' AND INV.INVOICE_NO =itr_inv_data_val(i).invoice_no) SHIPMENT_AMOUNT,
+
+				--Get Sum of total Charges for the invoice from T_INVOICE_ORDER
+				(SELECT ROUND(NVL(SUM(INV.TOTAL_CHARGES),0),2) FROM T_INVOICE_ORDER INV WHERE INV.ACTIVE_STATUS='Y' AND INV.INVOICE_NO =itr_inv_data_val(i).invoice_no) ORDER_AMOUNT,
+
+				--Get Sum of total Order Charges for the invoice (Finance Report Query)
+				(SELECT ROUND(NVL(SUM(ORD_CHARGES),0),2) FROM (
+				SELECT ORD.INVOICE_NO,ORD.IS_COSTCENTER, CASE WHEN ORD.IS_COSTCENTER = 'Y' THEN ORD.INTERNAL_ORDER_NO END AS CC, CASE WHEN ORD.IS_COSTCENTER = 'N' THEN 
+				ORD.INTERNAL_ORDER_NO END AS ION,SUM (ORD.TOTAL_CHARGES) ORD_CHARGES, null, NVL(CC.TAX_CODE,'RW'), ORD.WAREHOUSE_ID, TCV.VENDOR_NBR , ORD.CURRENCY_ID FROM T_COUNTRY CC,T_INVOICE_ORDER ORD
+				JOIN T_INVOICE_SHIPMENTS SHIP ON ORD.INV_ID = SHIP.INV_ID LEFT OUTER JOIN T_CARRIER_VENDOR TCV ON TCV.CARRIER_ID=ORD.CARRIER_ID where ORD.INVOICE_NO  = itr_inv_data_val(i).invoice_no AND 
+				ORD.CARRIER_ID    = (select carrier_id from t_invoice_summary where INVOICE_NO  = itr_inv_data_val(i).invoice_no and rownum=1) AND TCV.WAREHOUSE_ID  =(select WAREHOUSE_ID from t_invoice_summary where INVOICE_NO  = itr_inv_data_val(i).invoice_no and rownum=1) and ORD.ACTIVE_STATUS = 'Y' AND CASE WHEN ord.flow_id=0 THEN SHIP.TO_COUNTRY_ID ELSE SHIP.FROM_COUNTRY_ID END=CC.COUNTRY_ID
+				group by TCV.VENDOR_NBR, ORD.INVOICE_NO, ORD.IS_COSTCENTER, ORD.INTERNAL_ORDER_NO, NVL(CC.TAX_CODE,'RW'),ORD.WAREHOUSE_ID, ORD.CURRENCY_ID 
+				ORDER BY ORD.INVOICE_NO, ORD.INTERNAL_ORDER_NO
+				) ) FINANCE_AMOUNT,
+
+
+				--Get Difference of total charges from SUMMARY and Finance Report
+				(
+				(SELECT ROUND(NVL(SUM(INV.INV_TOTAL_CHARGES),0),2) FROM T_INVOICE_SUMMARY INV WHERE INV.ACTIVE_STATUS='Y' AND INV.INVOICE_NO =itr_inv_data_val(i).invoice_no)
+				-
+				(SELECT ROUND(NVL(SUM(ORD_CHARGES),0),2) FROM (
+				SELECT ORD.INVOICE_NO,ORD.IS_COSTCENTER, CASE WHEN ORD.IS_COSTCENTER = 'Y' THEN ORD.INTERNAL_ORDER_NO END AS CC, CASE WHEN ORD.IS_COSTCENTER = 'N' THEN 
+				ORD.INTERNAL_ORDER_NO END AS ION,SUM (ORD.TOTAL_CHARGES) ORD_CHARGES, null, NVL(CC.TAX_CODE,'RW'), ORD.WAREHOUSE_ID, TCV.VENDOR_NBR , ORD.CURRENCY_ID FROM T_COUNTRY CC,T_INVOICE_ORDER ORD
+				JOIN T_INVOICE_SHIPMENTS SHIP ON ORD.INV_ID = SHIP.INV_ID LEFT OUTER JOIN T_CARRIER_VENDOR TCV ON TCV.CARRIER_ID=ORD.CARRIER_ID where ORD.INVOICE_NO  = itr_inv_data_val(i).invoice_no AND 
+				ORD.CARRIER_ID    = (select carrier_id from t_invoice_summary where INVOICE_NO  = itr_inv_data_val(i).invoice_no and rownum=1) AND TCV.WAREHOUSE_ID  =(select WAREHOUSE_ID from t_invoice_summary where INVOICE_NO  = itr_inv_data_val(i).invoice_no and rownum=1) and ORD.ACTIVE_STATUS = 'Y' AND CASE WHEN ord.flow_id=0 THEN SHIP.TO_COUNTRY_ID ELSE SHIP.FROM_COUNTRY_ID END=CC.COUNTRY_ID
+				group by TCV.VENDOR_NBR, ORD.INVOICE_NO, ORD.IS_COSTCENTER, ORD.INTERNAL_ORDER_NO, NVL(CC.TAX_CODE,'RW'),ORD.WAREHOUSE_ID, ORD.CURRENCY_ID 
+				ORDER BY ORD.INVOICE_NO, ORD.INTERNAL_ORDER_NO
+				))
+				) DIFF
+
+				FROM DUAL
+				)
+		LOOP 
+			UTL_SMTP.write_data(v_connection,''''||itr_inv_data_val(i).invoice_no||','||inv.WAREHOUSE_COUNT||','||inv.SERVICE_COUNT||','||inv.PACKUNITS_COUNT||','||inv.ION_COUNT||','||inv.OUT_STG_MISMATCH_AMOUNT||','||inv.STAGING_AMOUNT||','||inv.STAGING_ARC_AMOUNT||','||inv.SUMMARY_AMOUNT||','||inv.SHIPMENT_AMOUNT||','||inv.ORDER_AMOUNT||','||inv.FINANCE_AMOUNT||','||inv.DIFF);
+			UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);
+
+		END LOOP;
+
+		END LOOP;
+		END LOOP;
+		-- End attachment
+		UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);
+	--END IF;
+	--INVOICE CHECKS END
+
+	--START Failed Invoices
+	IF stg_err_count>0 THEN 
+
+		UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);	
+		UTL_SMTP.write_data(v_connection, '--' || c_mime_boundary || UTL_TCP.crlf);	
+		-- Set up attachment header	
+		UTL_SMTP.write_data(v_connection,'Content-Disposition: attachment; filename="'|| pi_err_inv_file||'.'||pi_file_ext|| '"'|| UTL_TCP.crlf);
+		UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);		
+		UTL_SMTP.write_data(v_connection, 'Failed Invoices,Warehouse,Carrier,Loading_Status');	
+		UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);
+
+		--Get Distinct Invoice No, Warehouse, Carrier Code from all STAGING tables which are in ERROR STATUS after given Creation Time
+		FOR inv IN (
+				SELECT TO_CHAR(INVOICE_NO) INVOICE_NO,WAREHOUSE,CARRIER_CODE,LOADING_STATUS FROM
+					(select distinct GWE.invoice_no,GWE.WAREHOUSE,(SELECT C.CARRIER_CODE FROM T_CARRIER C WHERE C.CARRIER_ID=GWE.CARRIER_ID and rownum=1) CARRIER_CODE,GWE.LOADING_STATUS from T_INV_SHPMT_GWE_STG GWE where (GWE.CREATION_DATE>=lv_inv_date OR GWE.MODIFICATION_DATE>=lv_inv_date)   and GWE.LOADING_STATUS NOT IN (600,610,700)) UNION
+					(select distinct NOL.invoice_no,NOL.WAREHOUSE,(SELECT C.CARRIER_CODE FROM T_CARRIER C WHERE C.CARRIER_ID=NOL.CARRIER_ID and rownum=1) CARRIER_CODE,NOL.LOADING_STATUS from T_INV_SHPMT_NOL_STG NOL where (NOL.CREATION_DATE>=lv_inv_date OR NOL.MODIFICATION_DATE>=lv_inv_date)   and NOL.LOADING_STATUS NOT IN (600,610,700)) UNION
+					(select distinct DPD.invoice_no,DPD.WAREHOUSE,(SELECT C.CARRIER_CODE FROM T_CARRIER C WHERE C.CARRIER_ID=DPD.CARRIER_ID and rownum=1) CARRIER_CODE,DPD.LOADING_STATUS from T_INV_SHPMT_DPD_STG DPD where (DPD.CREATION_DATE>=lv_inv_date OR DPD.MODIFICATION_DATE>=lv_inv_date)   and DPD.LOADING_STATUS NOT IN (600,610,700)) UNION
+					(select distinct UPS.invoice_no,UPS.WAREHOUSE,(SELECT C.CARRIER_CODE FROM T_CARRIER C WHERE C.CARRIER_ID=UPS.CARRIER_ID and rownum=1) CARRIER_CODE,UPS.LOADING_STATUS from T_INV_SHPMT_UPS_STG UPS where (UPS.CREATION_DATE>=lv_inv_date OR UPS.MODIFICATION_DATE>=lv_inv_date)   and UPS.LOADING_STATUS NOT IN (600,610,700)) UNION
+					(select distinct DAC.invoice_no,DAC.WAREHOUSE,(SELECT C.CARRIER_CODE FROM T_CARRIER C WHERE C.CARRIER_ID=DAC.CARRIER_ID and rownum=1) CARRIER_CODE,DAC.LOADING_STATUS from T_INV_SHPMT_DAC_STG DAC where (DAC.CREATION_DATE>=lv_inv_date OR DAC.MODIFICATION_DATE>=lv_inv_date)   and DAC.LOADING_STATUS NOT IN (600,610,700)) UNION
+					(select distinct EWL.invoice_no,EWL.WAREHOUSE,(SELECT C.CARRIER_CODE FROM T_CARRIER C WHERE C.CARRIER_ID=EWL.CARRIER_ID and rownum=1) CARRIER_CODE,EWL.LOADING_STATUS from T_INV_SHPMT_EWL_STG EWL where (EWL.CREATION_DATE>=lv_inv_date OR EWL.MODIFICATION_DATE>=lv_inv_date)   and EWL.LOADING_STATUS NOT IN (600,610,700)) UNION
+					(select distinct DHL.invoice_no,DHL.WAREHOUSE,(SELECT C.CARRIER_CODE FROM T_CARRIER C WHERE C.CARRIER_ID=DHL.CARRIER_ID and rownum=1) CARRIER_CODE,DHL.LOADING_STATUS from T_INV_SHPMT_DHL_STG DHL where (DHL.CREATION_DATE>=lv_inv_date OR DHL.MODIFICATION_DATE>=lv_inv_date)   and DHL.LOADING_STATUS NOT IN (600,610,700)) UNION
+					(select distinct DHLE.invoice_no,DHLE.WAREHOUSE,(SELECT C.CARRIER_CODE FROM T_CARRIER C WHERE C.CARRIER_ID=DHLE.CARRIER_ID and rownum=1) CARRIER_CODE,DHLE.LOADING_STATUS from T_INV_SHPMT_DHLE_STG DHLE where (DHLE.CREATION_DATE>=lv_inv_date OR DHLE.MODIFICATION_DATE>=lv_inv_date) and DHLE.LOADING_STATUS NOT IN (600,610,700)) UNION
+					(select distinct RAB.invoice_no,RAB.WAREHOUSE,(SELECT C.CARRIER_CODE FROM T_CARRIER C WHERE C.CARRIER_ID=RAB.CARRIER_ID and rownum=1) CARRIER_CODE,RAB.LOADING_STATUS from T_INV_SHPMT_RAB_STG RAB where (RAB.CREATION_DATE>=lv_inv_date OR RAB.MODIFICATION_DATE>=lv_inv_date)   and RAB.LOADING_STATUS NOT IN (600,610,700)) UNION
+					(select distinct STG.invoice_no,STG.WAREHOUSE,(SELECT C.CARRIER_CODE FROM T_CARRIER C WHERE C.CARRIER_ID=STG.CARRIER_ID and rownum=1) CARRIER_CODE,STG.LOADING_STATUS from T_OUT_INV_CSV_STG STG   where (STG.CREATION_DATE>=lv_inv_date OR STG.MODIFICATION_DATE>=lv_inv_date) and STG.LOADING_STATUS NOT IN (600,610,700))
+					) 
+		LOOP 
+			UTL_SMTP.write_data(v_connection,''''||inv.invoice_no||','||inv.WAREHOUSE||','||inv.CARRIER_CODE||','||inv.LOADING_STATUS);
+			UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);
+		END LOOP;
+		-- End attachment
+		UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);
+
+	END IF;
+		--END Failed Invoices
+
+
+	--START Failed Shipments
+	IF lv_shp_count=1 THEN
+
+			UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);	
+			UTL_SMTP.write_data(v_connection, '--' || c_mime_boundary || UTL_TCP.crlf);	
+			-- Set up attachment header	
+			UTL_SMTP.write_data(v_connection,'Content-Disposition: attachment; filename="'|| pi_err_ship_file||'.'||pi_file_ext|| '"'|| UTL_TCP.crlf);
+			UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);		
+			UTL_SMTP.write_data(v_connection, 'Failed Shipments,Delivery Note No,Reason');	
+			UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);
+
+			--Get Distinct Shipment No, Delivery Note No, Failed Reason from T_WMS_SHIPMENTS which are loaded with below errors after given Creation Time
+			FOR shp IN (
+					SELECT SHIPMENT_NO,DELIVERY_NOTE_NO,FAILED_REASON FROM (
+						(SELECT DISTINCT SHIPMENT_NO,DELIVERY_NOTE_NO, 'CARRIER' FAILED_REASON FROM T_WMS_SHIPMENTS SHP WHERE SHP.ACTIVE_STATUS = 'Y' AND SHP.CREATION_DATE>=lv_shp_date 
+								AND (SHP.CARRIER_ID IS NULL)) UNION
+						(SELECT DISTINCT SHIPMENT_NO,DELIVERY_NOTE_NO, 'SHIP_VIA' FAILED_REASON FROM T_WMS_SHIPMENTS SHP WHERE SHP.ACTIVE_STATUS = 'Y' AND SHP.CREATION_DATE>=lv_shp_date 
+								AND (SHP.SHIPMENT_NO IN (SELECT SHIPMENT_NO FROM T_WMS_CARTON CART WHERE (CART.SHIP_VIA IS NULL 
+										OR (CART.SHIP_VIA NOT IN (SELECT DISTINCT S.SHIP_VIA FROM T_SHIPVIA_TO_SERVICE_MAPPING S)
+										AND CART.SHIP_VIA NOT IN (SELECT DISTINCT SH.SHIP_VIA FROM T_SHIPVIA_TO_SERVICE_MGL SH)))))) UNION
+						(SELECT DISTINCT SHIPMENT_NO,DELIVERY_NOTE_NO, 'SERVICE' FAILED_REASON FROM T_WMS_SHIPMENTS SHP WHERE SHP.ACTIVE_STATUS = 'Y' AND SHP.CREATION_DATE>=lv_shp_date 
+								AND (SHP.SERVICE_ID IS NULL OR SHP.SERVICE_ID IN (SELECT S.SERVICE_ID FROM T_SERVICE S WHERE 
+											S.ACTIVE_STATUS='Y' AND UPPER(S.SERVICE_CODE) LIKE '%DEF%'))) UNION
+						(SELECT DISTINCT SHIPMENT_NO,DELIVERY_NOTE_NO, 'FROM_COUNTRY' FAILED_REASON FROM T_WMS_SHIPMENTS SHP WHERE SHP.ACTIVE_STATUS = 'Y' AND SHP.CREATION_DATE>=lv_shp_date 
+								AND (SHP.FROM_COUNTRY_ID IS NULL OR SHP.FROM_COUNTRY_ID IN (SELECT C.COUNTRY_ID FROM T_COUNTRY C WHERE C.COUNTRY_CODE IN ('XX','YY')))) UNION
+						(SELECT DISTINCT SHIPMENT_NO,DELIVERY_NOTE_NO, 'TO_COUNTRY' FAILED_REASON FROM T_WMS_SHIPMENTS SHP WHERE SHP.ACTIVE_STATUS = 'Y' AND SHP.CREATION_DATE>=lv_shp_date 
+								AND (SHP.TO_COUNTRY_ID IS NULL OR SHP.TO_COUNTRY_ID IN (SELECT C.COUNTRY_ID FROM T_COUNTRY C WHERE C.COUNTRY_CODE IN ('XX','YY')))) UNION
+						(SELECT DISTINCT SHIPMENT_NO,DELIVERY_NOTE_NO, 'MISSING ION' FAILED_REASON FROM T_WMS_SHIPMENTS SHP WHERE SHP.ACTIVE_STATUS = 'Y' AND SHP.CREATION_DATE>=lv_shp_date 
+								AND (SHP.INTERNAL_ORDER_NO IS NULL OR SHP.INTERNAL_ORDER_NO LIKE '999%'))
+					)
+
+					)
+			LOOP 
+				UTL_SMTP.write_data(v_connection,''''||shp.SHIPMENT_NO||','||shp.DELIVERY_NOTE_NO||','||shp.FAILED_REASON);
+				UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);
+			END LOOP;
+			-- End attachment
+			UTL_SMTP.write_data(v_connection, UTL_TCP.crlf);
+
+	END IF;
+	--END Failed Shipments
+
+	UTL_SMTP.write_data(v_connection, '--' || c_mime_boundary || '--' || UTL_TCP.crlf);	
+	utl_smtp.close_data(v_connection);
+	utl_smtp.quit(v_connection);		
+
+EXCEPTION 
+	WHEN OTHERS THEN
+	dbms_output.put_line('Exception::: '||SQLERRM);
+	pkg_common_util.pr_error_log
+	(
+		p_event_id        => NULL,
+		p_error_type      => pkg_common_util.v_technical_error,
+		p_error_process   => pkg_common_util.v_inb_err_process_inld,
+		p_log_level       => pkg_common_util.v_error_5,
+		p_log_message     => DBMS_UTILITY.FORMAT_ERROR_BACKTRACE||'-Error:'||SUBSTR(SQLERRM,1,500),
+		p_created_by      => 'OUTBOUND_ALERTS'
+	);
+END OUTBOUND_ALERTS;

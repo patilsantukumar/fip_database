@@ -1,0 +1,275 @@
+create or replace PACKAGE PKG_LOAD_INBOUND_INVOICES
+IS
+      /*-------------------------------------------------------------------------------------------------
+         NAME:          PKG_LOAD_INBOUND_INVOICES
+         PURPOSE:    To load the Invoice data from FIP staging to main tables
+         REVISIONS:
+         VER            DATE                     AUTHOR                       DESCRIPTION
+         ---------  ----------                  ---------------       ------------------------------------
+         1.0        10/26/2015                 Suneeja               CREATED THIS PACKAGE SPEC.
+      -------------------------------------------------------------------------------------------------*/
+
+	TYPE grec_invoice IS RECORD
+    (
+		invoice_no					varchar2(40),
+		carrier_forwarder_code		varchar2(20),
+		inv_version					number,
+		carrier_id					number,
+		ship_mode					varchar2(40),
+		shiptype_code				varchar2(40),
+		origin_ctry_code			varchar2(40),
+		dest_ctry_code				varchar2(40),
+		final_dest_ctry_code		varchar2(40),
+		srv_prvdr_ctry				varchar2(40),
+		receiver_ctry				varchar2(40),
+		notify_ctry					varchar2(40),
+		vat_sentence_code			varchar2(40),
+		factory_code				varchar2(40),
+		currency					varchar2(40),
+		dest_port_code				varchar2(40),
+		final_dest_city_code		varchar2(40),
+		origin_port_code			varchar2(40),
+		ship_mode_id				number,
+		ship_type_id				number,
+		origin_city_id				number,
+		dest_city_id				number,
+		final_dest_city_id			number,
+		srv_prvdr_ctry_id			number,
+		receiver_ctry_id			number,
+		notify_ctry_id				number,
+		vat_sentence_id				number,
+		factory_id					number,
+		currency_id					number,
+		trans_origin_port_code		varchar2(20),
+		trans_dest_port_code		varchar2(20),
+		trans_final_dest_city_code	varchar2(20),
+		origin_port_id				number,
+		dest_port_id				number,
+		trans_origin_port_id		number,
+		trans_dest_port_id			number,
+		trans_final_dest_city_id	number,
+		incoterm_id					number,
+		error_flag					varchar2(2),
+		is_duplicate				varchar2(2),
+		category					VARCHAR2(40),
+		new_inv_version					number,
+		container_type				varchar2(50),
+		container_type_id			number,
+		is_container_avail			varchar2(2),
+		is_bl_avail					varchar2(2),
+		container_no				varchar2(50),
+		bl_no						VARCHAR2(50),
+		ship_date					date,
+		cmp_bl_count				number,
+		cost_type_code				varchar2(50),
+		cost_type_id				number,
+		fip_cost_type_cost			varchar2(50),
+		bl_container_cost_type_chk	varchar2(2),
+		final_dest_ctry_id			NUMBER,
+		mcc_hub_code				VARCHAR2(20),
+		mcc_hub_id					NUMBER,
+		oncarriage_trans_mode		VARCHAR2(50),
+		srv_prvdr_city				VARCHAR2(50),
+		srv_prvdr_city_id			NUMBER,
+		new_cost_type_code			VARCHAR2(40),
+		est_pod_date				date,
+		message_id					VARCHAR2(50),
+		--<<WAVE2 Requirement >>----
+		tax_level 					VARCHAR2(2),
+		tax_code_qualifier 			VARCHAR2(10),
+		material_tax_code			VARCHAR2(10),
+		material_tax_percentage 	NUMBER,
+		exchange_rate		 		NUMBER,
+		local_currency	 			VARCHAR2(10),
+		net_amount_include_tax		NUMBER,
+		net_amount_in_local_currency NUMBER,
+		is_material_country			VARCHAR2(1),
+		sail_type_desc      		VARCHAR2(100),  -- Phase 2
+		sail_type_id        		NUMBER,
+		is_sailtype_avail			VARCHAR2(2)	, -- RFC136
+		truck_invoice_identifier	VARCHAR2(10),
+		error_message				VARCHAR2(4000),
+		service_provider_code		VARCHAR2(50), --CR 98
+        invoice_date                DATE,
+        inv_credit_note_indicator   VARCHAR2(10), --RFC 157
+        service_level               VARCHAR2(50), --GLC260
+	    service_level_id            NUMBER, --GLC260
+	    service_type                VARCHAR2(50), --GLC260
+	    service_type_id             NUMBER, --GLC260
+        dest_railramp_port_code     VARCHAR2(50), --GLC260
+        dest_railramp_port_id       NUMBER--GLC260
+	);
+
+	TYPE gref_invoice_cur IS REF CURSOR RETURN grec_invoice;
+
+	TYPE gtrec_invoice IS TABLE OF grec_invoice;
+
+	TYPE gt_types IS TABLE OF NUMBER INDEX BY VARCHAR2(100);
+
+	gt_new_invoice_ver gt_types;
+
+	TYPE gt_rec_failed_invoice IS RECORD
+	(
+		invoice_no				VARCHAR2(40),
+		carrier_id				NUMBER,
+		inv_version				NUMBER,
+		message_id				VARCHAR2(50)
+    );
+
+	TYPE t_invoices IS TABLE OF NUMBER;
+
+
+	TYPE gt_nt_failed_invoice IS TABLE OF gt_rec_failed_invoice;
+
+	gt_nt_failed_invoice1	gt_nt_failed_invoice:=gt_nt_failed_invoice();
+
+	gt_container_types_det 	gt_types;
+	gt_currency_id 			gt_types;
+	gt_carrier_id 			gt_types;
+	gt_costtype_id			gt_types;
+	gt_incoterm_id			gt_types;
+	gt_location_id			gt_types;
+	gt_factory_id			gt_types;
+	gt_shiptype_id			gt_types;
+	gt_shipmode_id			gt_types;
+	gt_country_id			gt_types;
+	gt_material_country_id	gt_types;  --<<WAVE2 Requirement >>----
+
+	gt_sailtype_id			gt_types;
+    gt_srvc_level_id        gt_types;
+    gt_srvc_type_id         gt_types;
+
+	lv_mcc_shiptype_id		NUMBER:=8;
+	lv_lcl_shiptype_id 		NUMBER:=7;
+
+	gv_def_vendor_no		VARCHAR2(20)  :='DEFVENDORCODE';
+	gv_calcunits_excl_link	VARCHAR2(500) := 'PerContainer';
+
+    PROCEDURE pr_load_main;
+
+FUNCTION fn_invoice_pipe
+(
+	pi_invoice_data					IN 	gref_invoice_cur
+) RETURN gt_invoice_loading PIPELINED;
+
+ /*-------------------------------------------------------------------------------------------------
+         NAME:          SP_NOTIFICATION_REC_INSERTION
+         PURPOSE:      Frame the notification object
+         REVISIONS:
+         VER            DATE                     AUTHOR                       DESCRIPTION
+         ---------  ----------                  ---------------       ------------------------------------
+         1.0        8/18/2016                    Naresh               Procedure is created.
+      -------------------------------------------------------------------------------------------------*/
+
+	PROCEDURE sp_notification_rec_insertion
+	(
+		pi_invoice_no				IN 	VARCHAR2,
+		pi_carrier_id				IN	NUMBER,
+		pi_notification_category	IN  VARCHAR2,
+		pi_notification_reason		IN	VARCHAR2,
+		pi_market_user_id			IN 	NUMBER,
+		pi_escalation_grp_id        IN NUMBER DEFAULT NULL,
+        pi_reminder_count           IN NUMBER DEFAULT NULL,
+		pi_final_dest_ctry          IN VARCHAR2 DEFAULT NULL
+	);
+ /*-------------------------------------------------------------------------------------------------
+         NAME:          FN_COSTTYPES_CHECK_FOR_ESTPOD
+         PURPOSE:       If Demurrage related cost types exists then it will return 0 otherwise 1
+         REVISIONS:
+         VER            DATE                     AUTHOR                       DESCRIPTION
+         ---------  ----------                  ---------------       ------------------------------------
+         1.0        8/18/2016                    Naresh               Function is created.
+      -------------------------------------------------------------------------------------------------*/
+	FUNCTION fn_costtypes_check_for_estpod
+	(
+		pi_invoice_no				IN 	VARCHAR2,
+		pi_inv_id					IN 	NUMBER,
+		pi_carrier_id				IN 	VARCHAR2,
+		pi_check_at					IN 	VARCHAR2, -- INVOICE_LODING,COST_SPLIT
+		pi_costtypes_list			IN 	VARCHAR2 DEFAULT NULL
+	) RETURN NUMBER	;
+
+ /*-------------------------------------------------------------------------------------------------
+         NAME:          FN_GET_CARRIER_ASSIGNED_ROLEID
+         PURPOSE:       Assigned role id for Carrier
+         REVISIONS:
+         VER            DATE                     AUTHOR                       DESCRIPTION
+         ---------  ----------                  ---------------       ------------------------------------
+         1.0        8/18/2016                    Naresh               Function is created.
+      -------------------------------------------------------------------------------------------------*/
+	FUNCTION fn_get_carrier_assigned_roleid
+	(
+		pi_carrier_id				IN 	NUMBER
+	) RETURN NUMBER;
+
+ /*-------------------------------------------------------------------------------------------------
+         NAME:          FN_GET_CARRIER_ID_BY_CODE
+         PURPOSE:       Getting Carrier id by Carrier Code
+         REVISIONS:
+         VER            DATE                     AUTHOR                       DESCRIPTION
+         ---------  ----------                  ---------------       ------------------------------------
+         1.0        8/18/2016                    Naresh               Function is created.
+      -------------------------------------------------------------------------------------------------*/
+	FUNCTION fn_get_carrier_id_by_code
+	(
+		pi_carrier_code				IN 	VARCHAR2
+	) RETURN NUMBER;
+
+ /*-------------------------------------------------------------------------------------------------
+         NAME:          SP_UPD_FAILED_PRE_REC_SUCC_INV
+         PURPOSE:       Updating the status of all related failed invoices of success invoice.
+						(i.e if success invoice has any failed invoices exist in staging then
+						 update the status of all failed invoices--Indirectly we are getting corrected invoice)
+         REVISIONS:
+         VER            DATE                     AUTHOR                       DESCRIPTION
+         ---------  ----------                  ---------------       ------------------------------------
+         1.0        8/22/2016                    Naresh               Procedure is created.
+      -------------------------------------------------------------------------------------------------*/
+	PROCEDURE sp_upd_failed_pre_rec_succ_inv;
+
+	PROCEDURE pr_accept_latest_invoice;
+
+	PROCEDURE pr_establish_invoice_linking(pr_invoices	IN 	PKG_LOAD_INBOUND_INVOICES.t_invoices);
+
+	PROCEDURE pr_relink_invoices(pi_inv_id	 NUMBER, pi_notes	VARCHAR2, pi_revalidate_flag  BOOLEAN DEFAULT TRUE);
+
+	FUNCTION fn_bill_to_costtype_check
+	(
+		pi_invoice_no						IN VARCHAR2,
+		pi_carrier_id						IN VARCHAR2,
+		pi_message_id						IN VARCHAR2,
+		pi_receiver_name					IN VARCHAR2,
+		pi_final_dest_cntry_id				IN NUMBER,
+		pi_inv_version						IN NUMBER
+	) RETURN VARCHAR2;
+	--CR98
+	--To find Service Provider code during invoice loading......
+	FUNCTION fn_get_service_provider_code
+	(
+		pi_service_provider					IN t_inb_inv_stg.service_provider%TYPE,
+		pi_final_dest_ctry_code				IN t_inb_inv_stg.final_dest_ctry_code%TYPE,
+		pi_srv_prvdr_ctry					IN t_inb_inv_stg.srv_prvdr_ctry%TYPE,
+		pi_srv_prvdr_city					IN t_inb_inv_stg.srv_prvdr_city%TYPE,
+		pi_currency							IN t_inb_inv_stg.currency%TYPE
+	) RETURN VARCHAR2;
+
+	FUNCTION fn_is_linking_eligible
+	(
+		p_cost_type_id       INTEGER,
+		p_shiptype_id		 INTEGER,
+		p_carrier_id         INTEGER,
+		p_shipment_date		 DATE
+	)
+	RETURN BOOLEAN;
+
+    FUNCTION fn_get_country_name_code
+	(
+		pi_country_id				IN 	NUMBER,
+        pi_flag                     IN VARCHAR2 DEFAULT NULL
+	) RETURN VARCHAR2;
+
+    FUNCTION fn_is_carrier_truck_210_edi_enable
+    (p_carrier_id NUMBER
+    )RETURN VARCHAR2
+    RESULT_CACHE;											   						
+END PKG_LOAD_INBOUND_INVOICES;

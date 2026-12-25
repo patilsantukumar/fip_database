@@ -1,0 +1,16 @@
+create or replace PACKAGE PKG_LOAD_SHPT_STG_TO_MAIN_ITG_OMNIHUB
+IS
+
+   PROCEDURE pr_load_main;
+
+   PROCEDURE pr_preprocess_outbounds;
+
+   PROCEDURE pr_load_shipments;
+
+   PROCEDURE pr_load_orders;
+
+   PROCEDURE pr_load_cartons;
+
+   PROCEDURE pr_postprocess;
+
+END PKG_LOAD_SHPT_STG_TO_MAIN_ITG_OMNIHUB;

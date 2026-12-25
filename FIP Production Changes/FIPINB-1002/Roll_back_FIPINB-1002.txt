@@ -1,0 +1,3387 @@
+create or replace PACKAGE BODY pkg_load_inb_shipments_cm
+IS
+
+   /*-------------------------------------------------------------------------------------------------
+		 NAME        : PKG_LOAD_INB_SHIPMENTS
+		 PURPOSE     : This package is used for Pre Processing and Loading of Shipment Inbound Data
+		 REVISIONS   :
+		 VER            DATE                   AUTHOR             DESCRIPTION
+		 ---------  ----------            ---------------        -----------------------
+		 1.0        04/03/2022              Udayasree           CREATED THIS PACKAGE BODY
+
+   ----------------/----------------------------------------------------------------------------------*/
+   v_interface_name             VARCHAR2 (30) := 'PKG_LOAD_INB_SHIPMENTS_CM'; -- Package Name
+   v_last_modified_by           VARCHAR2 (30);
+   v_event_id                   NUMBER;
+   v_process_id                 NUMBER;
+   v_no_of_rec_proces           NUMBER;
+   v_job_id                     NUMBER;
+   v_status_flag                VARCHAR2 (1);
+   v_enable_flag                VARCHAR2 (1);
+   v_procedure_name             VARCHAR2 (30);
+   v_err_msg                    VARCHAR2 (4000);
+   v_idx                        NUMBER;
+   v_errno                      NUMBER;
+   v_batch_event_id             NUMBER;
+   v_batch_procedure_name       VARCHAR2 (50);
+   v_b_no_of_rec_proces         NUMBER := 0;
+   v_count                      NUMBER;
+   v_customer_code              t_inb_po_stg2.customer_code%TYPE;
+   v_incoterm_id                t_inb_shp_stg2.incoterm_id%TYPE;
+   v_customer_id                t_customer.customer_id%TYPE;
+   v_factory_id                 t_inb_po.factory_id%TYPE;
+   v_ion                        t_inb_po_stg2.ion%TYPE;
+   v_shipment_id_check          NUMBER;
+   v_ship_version_check         NUMBER;
+   v_comasn_check               NUMBER;
+   v_shipment_id_updt           VARCHAR2 (30);
+   v_inb_shp_invoiced           INTEGER := NULL;
+   v_inb_shp_shipmode_id        INTEGER := NULL;
+   v_shpt_id                    INTEGER;
+   v_cont_id                    INTEGER;
+   v_po_id                      INTEGER;
+   v_ms_id                      INTEGER;
+   v_invoiced_cost              NUMBER;
+   v_shipment_id VARCHAR2(100);
+   V_container_no varchar2(100);
+   v_shp_version number;
+   v_shp_job_id number;
+
+   ex_invalid_ion               EXCEPTION;
+   ex_update_ion                EXCEPTION;
+   lv_inv_sail_type_id			NUMBER;
+
+   PROCEDURE pr_incoterm_derive (p_factory_code   IN     VARCHAR2,
+								 p_factory_id        OUT INTEGER,
+								 p_incoterm_id       OUT INTEGER)
+   IS
+	  /*----------------------------------------------------------------------------------------------
+			   NAME:       PR_INCOTERM_DERIVE
+			   PURPOSE:    This procedure is used to derive incoterm_id and factory_id FROM mapping tables
+			   REVISIONS:
+			   VER            DATE                   AUTHOR             DESCRIPTION
+			   ---------  ----------            ---------------     -------------------------
+			   1.0        29/10/2015             Venkata Sudheer       Created this Procedure.
+	  ------------------------------------------------------------------------------------------------*/
+	  p_incoterm_fob   INTEGER;
+   BEGIN
+
+	  /*  Fetching the factory_id , incoterm_id based on factoryCode received FROM GTNexus */
+	  EXECUTE IMMEDIATE 'SELECT factory_id , incoterm_id  FROM t_factory WHERE factory_code = :1 AND status = :2'
+	  INTO p_factory_id , p_incoterm_id USING p_factory_code,pkg_common_util.v_y_status ;
+
+   EXCEPTION
+	  WHEN OTHERS
+	  THEN
+			BEGIN
+				/*  Fetching the incoterm_id for default incoterm_code FOB */
+				SELECT /*+RESULT_CACHE*/ incoterm_id
+				INTO p_incoterm_fob
+				FROM t_incoterm
+				WHERE incoterm_code = pkg_common_util.v_inb_incoterm_code_fob;
+			EXCEPTION
+				WHEN OTHERS THEN
+					p_incoterm_fob:=NULL;
+			END;
+
+		 /*  Return the default incotermID FOB , as the factory Id is not found */
+		 p_incoterm_id := p_incoterm_fob;
+		 p_factory_id := NULL;
+   END;
+
+
+   PROCEDURE pr_preprocess_shipments
+   IS
+	  /*--------------------------------------------------------------------------------------
+			   NAME:       PR_PREPROCESS_SHIPMENTS
+			   PURPOSE:    This procedure is used to process the data available in
+						   staging tables before loading data into FIP main tables.
+			   REVISIONS:
+			   VER            DATE                   AUTHOR             DESCRIPTION
+			   ---------  ----------            ---------------     -------------------------
+			   1.0        04/03/2022             Udayasree       Created this Procedure.
+	  ----------------------------------------------------------------------------------------*/
+
+	  TYPE FetchShipments IS RECORD
+	  (shipment_id VARCHAR2(100),
+	   msg_type    VARCHAR2(20),
+	   shp_version INTEGER
+	  );
+
+	  TYPE FetchShipments_tab IS TABLE OF FetchShipments ;
+	  v_FetchShipments_tab       FetchShipments_tab;
+	  v_fetchshipment_errors     FetchShipments_tab;
+	  v_fetchshipment_updt       FetchShipments_tab;
+
+	  TYPE FetchShipmentType IS RECORD
+	  (
+		cont_stg_id rowid,
+		shipment_id t_inb_shipment.shipment_id%TYPE,
+		container_no t_inb_container.container_no%TYPE,
+		po_no t_inb_po.po_no%TYPE,
+		shp_version t_inb_shipment.shp_version%TYPE,
+		service_type t_inb_container.service_type%TYPE,
+		mcc_flag t_inb_po.mcc_flag%TYPE
+	  );
+
+	  TYPE fetchshipmenttype_tab IS TABLE OF FetchShipmentType;
+	  v_fetchshipmenttype_tab    fetchshipmenttype_tab;
+
+	  TYPE FetchContainerType IS RECORD
+	  (
+		cont_stg_id rowid,
+		shipment_id t_inb_shipment.shipment_id%TYPE,
+		container_no t_inb_container.container_no%TYPE,
+		shp_version t_inb_shipment.shp_version%TYPE,
+		container_type t_container.container_code%TYPE
+	  );
+
+	  TYPE FetchContainerType_tab IS TABLE OF FetchContainerType;
+	  v_fetchcontainertype_tab   fetchcontainertype_tab;
+
+	 TYPE fetchContainerErrors IS RECORD
+	  (shipment_id  t_inb_shipment.shipment_id%TYPE,
+	  container_no  t_inb_container.container_no%TYPE,
+	  shp_version   t_inb_shipment.shp_version%TYPE
+	  );
+
+	  TYPE fetchContainerErrors_tab IS TABLE OF fetchContainerErrors;
+	  v_fetchContainerErrors_tab fetchContainerErrors_tab;
+
+
+
+	  /* Cursor to Fetch POs from staging table for ION update */
+	  CURSOR FetchION
+	  IS
+		 SELECT  DISTINCT  /*+ ALL_ROWS */
+						 shipment_id,
+						 customer_code,
+						 bl_no,
+						 container_no,
+						 po_no,
+						 shp_version,
+						 rowid rows_id,
+						 po_stg.sail_type_id,
+						 (select ship_mode_id FROM t_inb_shp_stg2 stg WHERE po_stg.shipment_id = stg.shipment_id
+                          AND po_stg.shp_version = stg.shp_version
+						  AND stg.status = pkg_common_util.v_inb_stg_preprocess_start
+						  AND stg.msg_type = pkg_common_util.v_inb_shipment_msg_type
+						  AND ROWNUM = 1) mot_id
+		   FROM t_inb_po_stg2 po_stg
+		  WHERE     EXISTS
+					   (SELECT *
+						  FROM t_inb_shp_stg2 shp_stg
+						 WHERE  shp_stg.shipment_id = po_stg.shipment_id
+							AND shp_stg.shp_version = po_stg.shp_version
+							AND shp_stg.status = pkg_common_util.v_inb_stg_preprocess_start
+							AND msg_type = pkg_common_util.v_inb_shipment_msg_type
+						)
+				AND status = pkg_common_util.v_inb_stg_preprocess_start;
+
+	  TYPE fetchion_tab IS TABLE OF fetchion%ROWTYPE
+		 INDEX BY PLS_INTEGER;
+
+	  v_fetchion_tab             fetchion_tab;
+
+	--Sail type id checking for Each PO of Truck and Air
+	  CURSOR sail_type_fetch
+	  IS
+		 SELECT DISTINCT /*+ ALL_ROWS */
+						shipment_id,
+						shp_version,
+						sail_type_desc,
+						rowid rowids
+		   FROM t_inb_po_stg2 po_stg
+		  WHERE     EXISTS
+					   (SELECT *
+						  FROM t_inb_shp_stg2 shp_stg
+						 WHERE  shp_stg.shipment_id = po_stg.shipment_id
+							AND shp_stg.shp_version = po_stg.shp_version
+							AND shp_stg.status = pkg_common_util.v_inb_stg_preprocess_start
+							AND msg_type = pkg_common_util.v_inb_shipment_msg_type
+							AND shp_stg.ship_mode_id IN (pkg_common_util.v_truck_shipmode_2,pkg_common_util.v_air_shipmode_3)
+						)
+				AND status = pkg_common_util.v_inb_stg_preprocess_start;
+
+	  TYPE sail_type_fetch_tab IS TABLE OF sail_type_fetch%ROWTYPE  INDEX BY PLS_INTEGER;
+
+	  v_sail_type_fetch_tab             sail_type_fetch_tab;
+
+	  lv_sail_type_id				NUMBER;
+
+
+		/* Cursor to Fetch POs from staging table for ION update */
+	  CURSOR fetchincoterm
+	  IS
+		   SELECT /*+ ALL_ROWS */
+				 shipment_id,
+				  container_no,
+				  po_no,
+				  shp_version,
+				  manufacturer_code,
+				  rowid rowids
+			 FROM t_inb_po_stg2 po_stg
+			WHERE     EXISTS
+					   (SELECT *
+						  FROM t_inb_shp_stg2 shp_stg
+						 WHERE  shp_stg.shipment_id = po_stg.shipment_id
+							AND shp_stg.shp_version = po_stg.shp_version
+							AND shp_stg.status = pkg_common_util.v_inb_stg_preprocess_start
+							AND msg_type = pkg_common_util.v_inb_shipment_msg_type
+						)
+				  AND status = pkg_common_util.v_inb_stg_preprocess_start
+		 ORDER BY bl_no;
+
+	  TYPE fetchincoterm_tab IS TABLE OF fetchincoterm%ROWTYPE
+		 INDEX BY PLS_INTEGER;
+
+	  v_fetchincoterm_tab        fetchincoterm_tab;
+
+	  CURSOR fetchmilestone
+	  IS
+		 SELECT /*+ ALL_ROWS */
+			   shipment_id, container_no, milestone_type_code , shp_version
+               ,rowid rowids
+		   FROM t_inb_milestone_stg2 ms_stg
+		  WHERE      EXISTS
+					   (SELECT *
+						  FROM t_inb_shp_stg2 shp_stg
+						 WHERE  shp_stg.shipment_id = ms_stg.shipment_id
+							AND shp_stg.shp_version = ms_stg.shp_version
+							AND shp_stg.status = pkg_common_util.v_inb_stg_preprocess_start
+						)
+				AND status = pkg_common_util.v_inb_stg_preprocess_start;
+
+	  TYPE fetchmilestone_tab IS TABLE OF fetchmilestone%ROWTYPE
+		 INDEX BY PLS_INTEGER;
+
+	  v_fetchmilestone_tab       fetchmilestone_tab;
+
+	TYPE assoc_sail_type_ref	IS TABLE OF NUMBER INDEX BY PLS_INTEGER;
+	assoc_sail_type_val			assoc_sail_type_ref;
+
+    CURSOR cur_shipment_data
+	IS
+	SELECT  shipment_id ,
+			msg_type    
+			,shp_version
+	FROM   	t_inb_shp_stg2
+	WHERE  	status = pkg_common_util.v_inb_stg_preprocess_start;
+
+	TYPE nt_shipment_data IS TABLE OF cur_shipment_data%ROWTYPE;
+	nt_shipment_data_val				nt_shipment_data;
+
+    CURSOR cur_shipment_data_stg
+	IS
+	SELECT  shipment_id ,
+			msg_type    
+			,shp_version
+	FROM   	t_inb_shp_stg2
+	WHERE  	status = pkg_common_util.v_inb_stg_preprocess_staging;
+
+	TYPE nt_shipment_data_stg IS TABLE OF cur_shipment_data_stg%ROWTYPE;
+	nt_shipment_data_val_stg				nt_shipment_data_stg;
+
+
+	BEGIN
+	  /* ------------------------------ Recording Event ------------------------------------- */
+
+	  /*  Logging an event in the event log table */
+	  v_batch_procedure_name := 'PR_PREPROCESS_SHIPMENTS';
+	  v_b_no_of_rec_proces := 0;
+	  v_job_id := v_process_id;
+	  v_batch_event_id := sq_event_id.NEXTVAL;
+	  v_last_modified_by := pkg_common_util.v_inb_shipment_modified;
+
+	  pkg_common_util.pr_event_log (
+		 p_event_id           => v_batch_event_id,
+		 p_process_id         => v_job_id,
+		 p_proc_name          => v_batch_procedure_name,
+		 p_no_of_rec_proce    => v_b_no_of_rec_proces,
+		 p_status             => pkg_common_util.v_status_start,
+		 p_process_name       => v_interface_name,
+		 p_last_modified_by   => v_last_modified_by);
+
+	FOR sail IN (SELECT sail_type_id,inv_ship_sailtype_reference_id FROM t_sailtype WHERE inv_ship_sailtype_reference_id IS NOT NULL )
+	LOOP
+		BEGIN
+			assoc_sail_type_val(sail.sail_type_id):=sail.inv_ship_sailtype_reference_id;
+
+		EXCEPTION
+			WHEN OTHERS THEN
+				NULL;
+		END;
+	END LOOP;
+
+	   /* ----------------------------------------- Updating Status to Duplicate  ------------------------------- */
+	   /* Checking if the same combination of record is published multiple times and discarding the duplicate entries
+		  Updates to status - 21 (Duplicate entry in STG table ) */
+
+
+
+	/* Identifying duplicate entries in shipment staging and updating status to Duplicate entry */
+	 UPDATE t_inb_shp_stg2 a
+	   SET STATUS = pkg_common_util.v_inb_stg_preprocess_duplicate
+	 WHERE     (shipment_id,msg_type,event_datetime) IN
+				  (  SELECT shipment_id ,msg_type,event_datetime
+					   FROM t_inb_shp_stg2 b
+					  WHERE status = pkg_common_util.v_inb_stg_preprocess_staging
+				   GROUP BY shipment_id ,msg_type,event_datetime
+					 HAVING COUNT (*) > 1)
+		   AND ROWID <> (SELECT MIN (ROWID)
+						   FROM t_inb_shp_stg2 b
+						  WHERE b.shipment_id = a.shipment_id
+						  AND   b.event_datetime = a.event_datetime
+						  AND   b.msg_type    = a.msg_type)
+	 AND status =  pkg_common_util.v_inb_stg_preprocess_staging ;
+	COMMIT;
+
+	 /* Identifying duplicate entries in container staging and updating status to Duplicate entry */
+	   UPDATE t_inb_container_stg2 a
+	   SET STATUS = pkg_common_util.v_inb_stg_preprocess_duplicate
+	  WHERE     (shipment_id, container_no ) IN
+				  (  SELECT shipment_id, container_no
+					   FROM t_inb_container_stg2 b
+					   WHERE status =  pkg_common_util.v_inb_stg_preprocess_staging
+				   GROUP BY shipment_id, container_no
+					 HAVING COUNT (*) > 1)
+		   AND ROWID <> (SELECT MIN (ROWID)
+						   FROM t_inb_container_stg2 b
+						  WHERE b.shipment_id  = a.shipment_id
+						  AND   b.container_no = a.container_no
+						  AND   b.shp_version  = a.shp_version
+                          )
+	  AND status =  pkg_common_util.v_inb_stg_preprocess_staging ;
+	COMMIT;
+
+	 /* Identifying duplicate entries in PO staging and updating status to Duplicate entry */
+	  UPDATE t_inb_po_stg2 a
+	   SET STATUS = pkg_common_util.v_inb_stg_preprocess_duplicate
+	 WHERE     (shipment_id, container_no ,po_no,bl_no) IN
+				  (  SELECT shipment_id, container_no,po_no,bl_no
+					   FROM t_inb_po_stg2 b
+					   WHERE status =  pkg_common_util.v_inb_stg_preprocess_staging
+				   GROUP BY shipment_id, container_no,po_no,bl_no
+					 HAVING COUNT (*) > 1)
+		   AND ROWID <> (SELECT MIN (ROWID)
+						   FROM t_inb_po_stg2 b
+						  WHERE b.shipment_id  = a.shipment_id
+						  AND   b.container_no = a.container_no
+						  AND   b.po_no = a.po_no
+						  AND   b.bl_no = a.bl_no
+						  AND   b.shp_version  = a.shp_version
+                          )
+	  AND status =  pkg_common_util.v_inb_stg_preprocess_staging ;
+
+	COMMIT;
+
+	 /* Identifying duplicate entries in Milestone staging and updating status to Duplicate entry */
+	  UPDATE t_inb_milestone_stg2 a
+	   SET STATUS = pkg_common_util.v_inb_stg_preprocess_duplicate
+	 WHERE     (shipment_id, container_no ,milestone_type_code) IN
+				  (  SELECT shipment_id, container_no,milestone_type_code
+					   FROM t_inb_milestone_stg2 b
+					   WHERE status =  pkg_common_util.v_inb_stg_preprocess_staging
+				   GROUP BY shipment_id, container_no,milestone_type_code
+					 HAVING COUNT (*) > 1)
+		   AND ROWID <> (SELECT MIN (ROWID)
+						   FROM t_inb_milestone_stg2 b
+						  WHERE b.shipment_id  = a.shipment_id
+						  AND   b.container_no = a.container_no
+						  AND   b.milestone_type_code = a.milestone_type_code
+						  AND   b.shp_version  = a.shp_version
+                          )
+	  AND status =  pkg_common_util.v_inb_stg_preprocess_staging  ;
+	  COMMIT;
+
+		  /* ----------------------------------------- Updating Status to Preprocessing Start  ------------------------------- */
+	  OPEN cur_shipment_data_stg;
+	  LOOP
+		FETCH cur_shipment_data_stg BULK COLLECT INTO nt_shipment_data_val_stg LIMIT 100;
+		EXIT WHEN nt_shipment_data_val_stg.COUNT = 0;
+		BEGIN
+
+		  FORALL idx IN 1 .. nt_shipment_data_val_stg.COUNT
+			  /* Update status to Pre-process start?????? (30) for shipments having status as Staging completed (20).*/
+			  UPDATE /*+ NO_INDEX(shp_stg ,IDX_INB_SHP_STG_STATUS) GATHER_PLAN_STATISTICS */
+					t_inb_shp_stg2 shp_stg
+				 SET status = pkg_common_util.v_inb_stg_preprocess_start
+			   WHERE shipment_id = nt_shipment_data_val_stg(idx).shipment_id
+			   AND      shp_version = nt_shipment_data_val_stg(idx).shp_version
+			   AND   msg_type    = nt_shipment_data_val_stg(idx).msg_type
+			   AND   status  = pkg_common_util.v_inb_stg_preprocess_staging;
+		  COMMIT;
+
+		  FORALL idx IN 1 .. nt_shipment_data_val_stg.COUNT
+		  UPDATE /*+ NO_INDEX(cont_stg ,IDX_INB_CONT_STG_STATUS) GATHER_PLAN_STATISTICS */
+				t_inb_container_stg2 cont_stg
+			 SET status = pkg_common_util.v_inb_stg_preprocess_start
+		   WHERE shipment_id = nt_shipment_data_val_stg(idx).shipment_id
+			 AND shp_version = nt_shipment_data_val_stg(idx).shp_version
+			 AND   status  = pkg_common_util.v_inb_stg_preprocess_staging;
+		   COMMIT;
+
+		 FORALL idx IN 1 .. nt_shipment_data_val_stg.COUNT
+		  UPDATE /*+ NO_INDEX(po_stg ,IDX_INB_PO_STG_STATUS) GATHER_PLAN_STATISTICS */
+				t_inb_po_stg2 po_stg
+			 SET status = pkg_common_util.v_inb_stg_preprocess_start
+		   WHERE shipment_id = nt_shipment_data_val_stg(idx).shipment_id
+			 AND shp_version = nt_shipment_data_val_stg(idx).shp_version
+			 AND   status  = pkg_common_util.v_inb_stg_preprocess_staging;
+		 COMMIT;
+
+		 FORALL idx IN 1 .. nt_shipment_data_val_stg.COUNT
+		  UPDATE /*+ NO_INDEX(ms_stg ,IDX_INB_MS_STG_STATUS) GATHER_PLAN_STATISTICS */
+				t_inb_milestone_stg2 ms_stg
+			 SET status = pkg_common_util.v_inb_stg_preprocess_start
+		   WHERE shipment_id = nt_shipment_data_val_stg(idx).shipment_id
+			 AND shp_version = nt_shipment_data_val_stg(idx).shp_version
+			 AND   status  = pkg_common_util.v_inb_stg_preprocess_staging;
+
+		  COMMIT;
+		EXCEPTION
+			WHEN OTHERS THEN
+				NULL;
+		END;
+	END LOOP;
+	CLOSE cur_shipment_data_stg;
+
+	--If volume/weight is missed from shipment po then mark them as error for that po
+	UPDATE 	t_inb_po_stg2
+	SET 	status = pkg_common_util.v_inb_stg_po_error,
+			modification_date = SYSDATE,
+			last_modified_by = v_last_modified_by
+	WHERE   ( volume is null OR weight IS NULL)
+			AND status = pkg_common_util.v_inb_stg_preprocess_start;
+	 COMMIT;
+
+	  /* ----------------------------------------- Derive Mapping Data of Country Codes  ------------------------------- */
+
+		 OPEN cur_shipment_data;
+		 LOOP
+			FETCH cur_shipment_data BULK COLLECT INTO nt_shipment_data_val LIMIT 100;
+			EXIT WHEN nt_shipment_data_val.COUNT = 0;
+			BEGIN
+
+		 /* Updating CarrierId , ShipModeId Origin,pol , Pod , BlDest Country IDs based on respective codes */
+			   FORALL idx IN 1 .. nt_shipment_data_val.COUNT SAVE EXCEPTIONS
+				  UPDATE t_inb_shp_stg2 shp_stg
+					 SET carrier_id =
+							CASE WHEN shp_stg.mode_of_transport='Ocean' THEN
+							 (
+								SELECT carrier_id
+								FROM t_carrier tc , t_carrier_map tcm
+								WHERE tcm.source_carrier_code = shp_stg.carrier_code
+									 AND   tc.carrier_code = tcm.carrier_code
+									--PhaseII Requirement
+									AND tc.mot_id  =1
+									AND tcm.mot_id = 1
+									AND ROWNUM=1
+							   )
+							   WHEN shp_stg.mode_of_transport IN ('Truck','Air') THEN
+							   (
+								SELECT carrier_id
+								FROM t_carrier tc , t_carrier_map tcm
+								WHERE tcm.source_carrier_code = shp_stg.carrier_code
+									 AND   tc.carrier_code = tcm.carrier_code
+									--PhaseII Requirement
+									AND tc.mot_id  IN (2,3)
+									AND tcm.mot_id IN (2,3)
+										--PhaseII Requirement
+									AND   tc.mot_id IN
+									   (
+											SELECT ship_mode_id
+											FROM T_SHIPMODE ts
+											WHERE ts.ship_mode = shp_stg.MODE_OF_TRANSPORT
+									   )
+									AND ROWNUM=1
+							   ) END,
+						 origin_ctry_id =
+							(SELECT country_id
+							   FROM t_country tc
+							  WHERE tc.country_code =
+									   shp_stg.origin_ctry_code),
+						 pol_ctry_id =
+							(SELECT country_id
+							   FROM t_country tc
+							  WHERE tc.country_code = shp_stg.pol_ctry_code),
+						 pod_ctry_id =
+							(SELECT country_id
+							   FROM t_country tc
+							  WHERE tc.country_code = shp_stg.pod_ctry_code),
+						 bl_dest_ctry_id =
+							(SELECT country_id
+							   FROM t_country tc
+							  WHERE tc.country_code =
+									   shp_stg.bl_dest_ctry_code),
+						 ship_mode_id =
+							(SELECT ship_mode_id
+							   FROM T_SHIPMODE ts
+							  WHERE ts.ship_mode = shp_stg.MODE_OF_TRANSPORT),
+						 forwarder_id =
+							 (SELECT carrier_id
+							   FROM t_carrier tc , t_carrier_map tcm
+							   WHERE tcm.source_carrier_code = shp_stg.forwarder_code
+							   AND   tc.carrier_code = tcm.carrier_code
+							   AND   tcm.mot_id IN (
+											SELECT ship_mode_id
+											FROM T_SHIPMODE ts
+											WHERE ts.ship_mode = shp_stg.MODE_OF_TRANSPORT
+									   )
+							   AND tcm.mot_id = tc.mot_id
+							   ),
+						 origin_city_id =
+							(SELECT location_id
+							   FROM t_location_code tc
+							  WHERE tc.location_code =
+									   shp_stg.origin_city_code),
+						 pol_city_id =
+							(SELECT location_id
+							   FROM t_location_code tc
+							  WHERE tc.location_code = shp_stg.pol_city_code),
+						 pod_city_id =
+							(SELECT location_id
+							   FROM t_location_code tc
+							  WHERE tc.location_code = shp_stg.pod_city_code),
+						 bl_dest_city_id =
+							(SELECT location_id
+							   FROM t_location_code tc
+							  WHERE tc.location_code =
+									   shp_stg.bl_dest_city_code) --,
+						 --sail_type_id=(SELECT sail_type_id  FROM t_sailtype ts where  trim(replace(upper(ts.SAIL_TYPE_DESC),' ',''))=trim(replace(upper(shp_stg.SAIL_TYPE_DESC),' ','')))
+				   WHERE shipment_id = nt_shipment_data_val(idx).shipment_id
+				   AND   shp_version = nt_shipment_data_val(idx).shp_version
+				   AND   status = pkg_common_util.v_inb_stg_preprocess_start
+				   AND   msg_type = nt_shipment_data_val(idx).msg_type;
+			COMMIT;
+			EXCEPTION
+			   WHEN OTHERS
+			   THEN
+				  /* Handles the exception of multiple values returned from mapping tables */
+				  FOR ind IN 1 .. SQL%BULK_EXCEPTIONS.COUNT
+				  LOOP
+					 v_idx := SQL%BULK_EXCEPTIONS (ind).ERROR_INDEX;
+					 v_errno := SQL%BULK_EXCEPTIONS (ind).ERROR_CODE;
+					 v_err_msg := SQLERRM (-v_errno);
+
+					 -- UPDATE status in shipment staging table to preprocessing error at shipment level
+					 UPDATE t_inb_shp_stg2
+						SET status = pkg_common_util.v_inb_stg_shipment_error,
+							modification_date = SYSDATE,
+							last_modified_by = v_last_modified_by
+					  WHERE shipment_id =
+							   nt_shipment_data_val (v_idx).shipment_id
+							   AND   msg_type = nt_shipment_data_val (v_idx).msg_type
+							   AND   shp_version = nt_shipment_data_val(v_idx).shp_version
+							   AND status = pkg_common_util.v_inb_stg_preprocess_start;
+
+					 --log record into t_fia_error_log table for the failure records
+					 pkg_common_util.pr_error_log (
+						p_event_id        => v_batch_event_id,
+						p_shipment_no     => nt_shipment_data_val (v_idx).shipment_id,
+						p_error_type      => pkg_common_util.v_technical_error,
+						p_error_process   => pkg_common_util.v_inb_shipment_error_process,
+						p_log_level       => pkg_common_util.v_error_5,
+						p_log_message     => v_err_msg,
+						p_created_by      => v_interface_name);
+				  END LOOP;
+			END;
+
+			COMMIT;
+		END LOOP;
+
+		CLOSE cur_shipment_data;
+		 /* Fetching Errors shipment records i.e., records failed to get country / carrier/shipmode details */
+		--Sail type id is mandatory for AIR and Truck transport mode
+		 EXECUTE IMMEDIATE
+		 'SELECT     shipment_id ,
+					 msg_type,   
+                     shp_version
+			  FROM   t_inb_shp_stg2
+			  WHERE  status = :1
+			 AND (   carrier_id IS NULL
+			 OR      origin_ctry_id IS NULL
+			 OR      pol_ctry_id IS NULL
+			 OR      pod_ctry_id IS NULL
+			 OR      bl_dest_ctry_id IS NULL
+			 OR      ship_mode_id IS NULL )'
+			 --OR      (SAIL_TYPE_ID IS NULL and SHIP_MODE_ID is not null and ship_mode_id IN ('||pkg_common_util.v_air_shipmode_3||','||pkg_common_util.v_truck_shipmode_2||')))'
+		 BULK COLLECT INTO v_fetchshipment_errors
+		 USING pkg_common_util.v_inb_stg_preprocess_start;
+
+				 /*Updating error status for the entries failed to find Carrier or country codes data in mapping tables*/
+		 FORALL idx IN  1 .. v_fetchshipment_errors.COUNT
+			UPDATE t_inb_shp_stg2
+			   SET status = pkg_common_util.v_inb_stg_shipment_error,
+				   modification_date = SYSDATE,
+				   last_modified_by = v_last_modified_by
+			 WHERE shipment_id = v_fetchshipment_errors(idx).shipment_id
+			 AND   shp_version = v_fetchshipment_errors(idx).shp_version
+			 AND   status = pkg_common_util.v_inb_stg_preprocess_start
+			 AND   msg_type = v_fetchshipment_errors(idx).msg_type
+			 ;
+		COMMIT;
+
+		 FOR idx IN 1 .. v_fetchshipment_errors.COUNT
+		 LOOP
+			--log record into t_fia_error_log table for the failure records
+			pkg_common_util.pr_error_log (
+			   p_event_id        => v_batch_event_id,
+			   p_shipment_no     => v_fetchshipment_errors(idx).shipment_id,
+			   p_error_type      => pkg_common_util.v_technical_error,
+			   p_error_process   => pkg_common_util.v_inb_shipment_error_process,
+			   p_log_level       => pkg_common_util.v_error_5,
+			   p_log_message     => 'No mapping found for Carrier or Country Details or Sailtype ',
+			   p_created_by      => v_interface_name);
+		 END LOOP;
+
+
+	  /* ----------------------------------------- Derive Mapping data of Shipment Type  ------------------------------- */
+
+		   EXECUTE IMMEDIATE 'SELECT DISTINCT /*+ ALL_ROWS */
+						 cont_stg.rowid cont_stg_id,
+						 cont_stg.shipment_id,
+						 cont_stg.container_no,
+						 po_no,
+						 cont_stg.shp_version,
+						 cont_stg.service_type,
+						 po_stg.mcc_flag
+		   FROM t_inb_container_stg2 cont_stg, t_inb_po_stg2 po_stg
+		  WHERE     cont_stg.shipment_id = po_stg.shipment_id
+				AND cont_stg.container_no = po_stg.container_no
+				AND EXISTS
+					   (SELECT *
+						  FROM t_inb_shp_stg2 shp_stg
+						 WHERE  shp_stg.shipment_id = cont_stg.shipment_id
+							AND shp_stg.shp_version = cont_stg.shp_version
+							AND shp_stg.status   = :1
+							AND msg_type = :2
+						)
+				AND cont_stg.status = :3
+				AND cont_stg.shp_version = po_stg.shp_version 
+                '
+				BULK COLLECT INTO v_fetchshipmenttype_tab
+				USING  pkg_common_util.v_inb_stg_preprocess_start , pkg_common_util.v_inb_shipment_msg_type ,pkg_common_util.v_inb_stg_preprocess_start ;
+
+		  BEGIN
+			   /* Updating ShipTypeCode , ShipTypeId , ShipTypeId_for_RateCalc based on ServiceType and MCC Flag Indicator */
+			   FORALL idx
+				   IN v_fetchshipmenttype_tab.FIRST ..
+					  v_fetchshipmenttype_tab.LAST
+				 SAVE EXCEPTIONS
+				  UPDATE t_inb_container_stg2 cont_stg
+					 SET (shiptype_code,
+						  shiptype_id_for_rate_calc,
+						  shiptype_id) =
+							(SELECT DISTINCT ts.shiptype_code,
+									tsm.shiptype_id_for_rate_calc,
+									ts.shiptype_id
+							   FROM t_shiptype_mapping tsm, t_shiptype ts
+							  WHERE     tsm.shiptype_id = ts.shiptype_id
+									AND tsm.service_type =
+										   cont_stg.service_type
+									AND tsm.mccflag_legindicator =
+										   (SELECT DISTINCT MCC_FLAG||', '||trim(leg_indicator)
+											  FROM t_inb_po_stg2 po_stg
+											 WHERE     cont_stg.container_no = po_stg.container_no
+												   AND cont_stg.shipment_id = po_stg.shipment_id
+                                                   AND cont_stg.shp_version = po_stg.shp_version))
+				   WHERE   rowid = v_fetchshipmenttype_tab(idx).cont_stg_id ;
+			   COMMIT;
+			EXCEPTION
+			   WHEN OTHERS
+			   THEN
+				  /* Handles the exception of multiple values returned from mapping tables */
+				  FOR ind IN 1 .. SQL%BULK_EXCEPTIONS.COUNT
+				  LOOP
+					 v_idx := SQL%BULK_EXCEPTIONS (ind).ERROR_INDEX;
+					 v_errno := SQL%BULK_EXCEPTIONS (ind).ERROR_CODE;
+					 v_err_msg := SQLERRM (-v_errno);
+
+					 --log record into t_fia_error_log table for the failure records
+					 pkg_common_util.pr_error_log (
+						p_event_id        => v_batch_event_id,
+						p_shipment_no     => v_fetchshipmenttype_tab (v_idx).shipment_id,
+						p_error_type      => pkg_common_util.v_technical_error,
+						p_error_process   => pkg_common_util.v_inb_shipment_error_process,
+						p_log_level       => pkg_common_util.v_error_5,
+						p_log_message     => v_err_msg,
+						p_created_by      => v_interface_name);
+
+					 -- UPDATE status in container staging table to preprocessing error at container level
+					 UPDATE t_inb_container_stg2
+						SET status = pkg_common_util.v_inb_stg_container_error,
+							modification_date = SYSDATE,
+							last_modified_by = v_last_modified_by
+					  WHERE  rowid =  v_fetchshipmenttype_tab(v_idx).cont_stg_id;
+					  COMMIT;
+					 -- UPDATE status in shipment staging table to preprocessing error at container level
+					 UPDATE t_inb_shp_stg2
+						SET status = pkg_common_util.v_inb_stg_container_error
+					  WHERE shipment_id =
+							   v_fetchshipmenttype_tab (v_idx).shipment_id
+						AND msg_type = pkg_common_util.v_inb_shipment_msg_type
+						AND shp_version = v_fetchshipmenttype_tab(v_idx).shp_version
+						AND status = pkg_common_util.v_inb_stg_preprocess_start;
+					  COMMIT;
+				  END LOOP;
+			END;
+
+		 COMMIT;
+
+
+	  /* ----------------------------------------- Derive Mapping fields of Container Type  ------------------------------- */
+
+   EXECUTE IMMEDIATE 'SELECT
+									cont_stg.rowid cont_stg_id,
+									cont_stg.shipment_id,
+									cont_stg.container_no,
+									cont_stg.shp_version,
+									cont_stg.container_type
+							   FROM t_inb_container_stg2 cont_stg
+							  WHERE  EXISTS
+										   (SELECT *
+											  FROM t_inb_shp_stg2 shp_stg
+											 WHERE  shp_stg.shipment_id = cont_stg.shipment_id
+												AND shp_stg.shp_version = cont_stg.shp_version
+												AND shp_stg.status   = :1
+												AND msg_type = :2
+											)
+							  AND status = :3'
+				BULK COLLECT INTO v_FetchContainerType_tab
+				USING pkg_common_util.v_inb_stg_preprocess_start,pkg_common_util.v_inb_shipment_msg_type ,pkg_common_util.v_inb_stg_preprocess_start;
+
+
+				BEGIN
+			   /* Updating Container Type Name , Container Id  , ContType_for_RateCalc based on Container Code */
+			   FORALL idx
+				   IN v_FetchContainerType_tab.FIRST ..
+					  v_FetchContainerType_tab.LAST
+				 SAVE EXCEPTIONS
+				  UPDATE t_inb_container_stg2 cont_stg
+					 SET (container_type_name,
+						  container_type_id,
+						  conttype_for_rate_calc) =
+							(SELECT container_type,
+									container_id,
+									conttype_for_rate_calc
+							   FROM t_container tc
+							  WHERE tc.container_code =
+									   cont_stg.container_type)
+				   WHERE    rowid = v_FetchContainerType_tab(idx).cont_stg_id;
+
+			EXCEPTION
+			   WHEN OTHERS
+			   THEN
+				  /* Handles the exception of multiple values returned from mapping tables */
+				  FOR ind IN 1 .. SQL%BULK_EXCEPTIONS.COUNT
+				  LOOP
+					 v_idx := SQL%BULK_EXCEPTIONS (ind).ERROR_INDEX;
+					 v_errno := SQL%BULK_EXCEPTIONS (ind).ERROR_CODE;
+					 v_err_msg := SQLERRM (-v_errno);
+
+					 --log record into t_fia_error_log table for the failure records
+					 pkg_common_util.pr_error_log (
+						p_event_id        => v_batch_event_id,
+						p_shipment_no     => v_FetchContainerType_tab (v_idx).shipment_id,
+						p_error_type      => pkg_common_util.v_technical_error,
+						p_error_process   => pkg_common_util.v_inb_shipment_error_process,
+						p_log_level       => pkg_common_util.v_error_5,
+						p_log_message     => v_err_msg,
+						p_created_by      => v_interface_name);
+
+					 -- UPDATE status in container staging table to preprocessing error at container level
+					 UPDATE t_inb_container_stg2
+						SET status = pkg_common_util.v_inb_stg_container_error,
+							modification_date = SYSDATE,
+							last_modified_by = v_last_modified_by
+					  WHERE  rowid = v_FetchContainerType_tab(v_idx).cont_stg_id;
+					  COMMIT;
+					 -- UPDATE status in shipment staging table to preprocessing error at container level
+					 UPDATE t_inb_shp_stg2
+						SET status = pkg_common_util.v_inb_stg_container_error,
+							modification_date = SYSDATE,
+							last_modified_by = v_last_modified_by
+					  WHERE shipment_id =
+							   v_FetchContainerType_tab (v_idx).shipment_id
+							AND msg_type = pkg_common_util.v_inb_shipment_msg_type
+							AND shp_version = v_FetchContainerType_tab (v_idx).shp_version
+							AND status = pkg_common_util.v_inb_stg_preprocess_start;
+					 COMMIT;
+				  END LOOP;
+			END;
+
+			COMMIT;
+		--If shiptype_id value is not populated then update it as 11 for air and truck shipments
+		 UPDATE t_inb_container_stg2 con set con.shiptype_id=11
+		 WHERE  EXISTS (
+			SELECT 1 FROM t_inb_shp_stg2 stg
+			WHERE stg.shipment_id = con.shipment_id
+				AND stg.shp_version = con.shp_version
+				AND stg.status = pkg_common_util.v_inb_stg_preprocess_start
+				AND stg.ship_mode_id IN (2,3)
+				AND stg.msg_type = pkg_common_util.v_inb_shipment_msg_type
+		 ) AND con.status = pkg_common_util.v_inb_stg_preprocess_start
+		   AND con.shiptype_id IS NULL ;
+		COMMIT;
+
+		 /*Updating error status for the entries failed to find Container data in mapping tables*/
+		 --For Ocean only need to check ship type check
+		 EXECUTE IMMEDIATE 'SELECT shp_stg.shipment_id, container_no ,shp_stg.shp_version
+		   FROM t_inb_container_stg2 cont,
+				t_inb_shp_stg2 shp_stg
+		   WHERE cont.status = :1
+				AND shp_stg.shipment_id = cont.shipment_id
+				AND shp_stg.shp_version = cont.shp_version
+				AND shp_stg.status   = :2
+				AND msg_type = :3
+				AND (container_type_id IS NULL OR (shp_stg.ship_mode_id = '||pkg_common_util.v_ocean_shipmode_1||' AND shiptype_id IS NULL) )'
+		   BULK COLLECT INTO v_fetchContainerErrors_tab
+		   USING  pkg_common_util.v_inb_stg_preprocess_start,pkg_common_util.v_inb_stg_preprocess_start,pkg_common_util.v_inb_shipment_msg_type;
+
+		 FORALL idx IN 1 .. v_fetchContainerErrors_tab.COUNT
+			-- UPDATE status in container staging table to preprocessing error at container level
+			UPDATE t_inb_container_stg2
+			   SET status = pkg_common_util.v_inb_stg_container_error,
+				   modification_date = SYSDATE,
+				   last_modified_by = v_last_modified_by
+			 WHERE      container_no = v_fetchContainerErrors_tab(idx).container_no
+					AND shipment_id = v_fetchContainerErrors_tab(idx).shipment_id
+					AND shp_version = v_fetchContainerErrors_tab(idx).shp_version
+					 AND   status = pkg_common_util.v_inb_stg_preprocess_start;
+			COMMIT;
+
+		FORALL idx IN 1 .. v_fetchContainerErrors_tab.COUNT
+					-- UPDATE status in container staging table to preprocessing error at container level
+					UPDATE t_inb_shp_stg2
+					   SET status = pkg_common_util.v_inb_stg_container_error,
+						   modification_date = SYSDATE,
+						   last_modified_by = v_last_modified_by
+					 WHERE      shipment_id = v_fetchContainerErrors_tab(idx).shipment_id
+							 AND shp_version = v_fetchContainerErrors_tab(idx).shp_version
+							 AND   status = pkg_common_util.v_inb_stg_preprocess_start;
+			COMMIT;
+
+		FOR idx IN  1 .. v_fetchContainerErrors_tab.COUNT
+		LOOP
+			--log record into t_fia_error_log table for the failure records
+			pkg_common_util.pr_error_log (
+			   p_event_id        => v_batch_event_id,
+			   p_shipment_no     => v_fetchContainerErrors_tab(idx).shipment_id,
+			   p_error_type      => pkg_common_util.v_technical_error,
+			   p_error_process   => pkg_common_util.v_inb_shipment_error_process,
+			   p_log_level       => pkg_common_util.v_error_5,
+			   p_log_message     =>    'No ShipType or ContainerType mapping found for Container : '
+									|| v_fetchContainerErrors_tab(idx).container_no,
+			   p_created_by      => v_interface_name);
+		 END LOOP;
+
+		 COMMIT;
+
+
+	  --Sail type Updation at PO Level
+	  BEGIN
+
+		IF sail_type_fetch%ISOPEN 	THEN
+			CLOSE sail_type_fetch;
+		END IF;
+
+		OPEN sail_type_fetch;
+
+		LOOP
+			FETCH sail_type_fetch BULK COLLECT INTO v_sail_type_fetch_tab
+			LIMIT pkg_common_util.v_batch_size;
+
+			EXIT WHEN v_sail_type_fetch_tab.COUNT=0;
+
+			 FOR sail_ids IN 1..v_sail_type_fetch_tab.COUNT
+			 LOOP
+				BEGIN
+
+					SELECT 	/*+CACHE_RESULT*/ sail_type_id INTO lv_sail_type_id
+					FROM	t_sailtype ts
+					WHERE 	TRIM(REPLACE(UPPER(ts.sail_type_desc),' ',''))=TRIM(REPLACE(UPPER(v_sail_type_fetch_tab(sail_ids).SAIL_TYPE_DESC),' ',''));
+
+					UPDATE 	t_inb_po_stg2 po_stg
+					SET 	sail_type_id = lv_sail_type_id
+					WHERE 	rowid = v_sail_type_fetch_tab(sail_ids).rowids;
+					COMMIT;
+
+				EXCEPTION
+				   WHEN OTHERS
+				   THEN
+                    dbms_output.put_line(SQLERRM);
+					  --log record into t_fia_error_log table for the failure records
+					  pkg_common_util.pr_error_log (
+						 p_event_id        => v_batch_event_id,
+						 p_shipment_no     => v_sail_type_fetch_tab(sail_ids).shipment_id,
+						 p_error_type      => pkg_common_util.v_technical_error,
+						 p_error_process   => pkg_common_util.v_inb_shipment_error_process,
+						 p_log_level       => pkg_common_util.v_error_5,
+						 p_log_message     => SUBSTR (SQLERRM, 1, 100),
+						 p_created_by      => v_interface_name);
+
+					  -- UPDATE status in PO staging table to preprocessing error at PO level
+					  UPDATE t_inb_po_stg2
+						 SET status = pkg_common_util.v_inb_stg_po_error,
+							 modification_date = SYSDATE,
+							 last_modified_by = v_last_modified_by
+					   WHERE rowid = v_sail_type_fetch_tab(sail_ids).rowids
+					   AND shipment_id = v_sail_type_fetch_tab(sail_ids).shipment_id
+					   AND shp_version = v_sail_type_fetch_tab(sail_ids).shp_version
+					   AND status = pkg_common_util.v_inb_stg_preprocess_start;
+					   COMMIT;
+
+					  -- UPDATE status in shipment staging table to preprocessing error at PO level
+					  UPDATE t_inb_shp_stg2
+						 SET status = pkg_common_util.v_inb_stg_po_error,
+							 modification_date = SYSDATE,
+							 last_modified_by = v_last_modified_by
+					   WHERE shipment_id = v_sail_type_fetch_tab(sail_ids).shipment_id
+					   AND msg_type = pkg_common_util.v_inb_shipment_msg_type
+					   AND shp_version = v_sail_type_fetch_tab(sail_ids).shp_version
+					   AND status = pkg_common_util.v_inb_stg_preprocess_start;
+					   COMMIT;
+				END;
+			 END LOOP;
+
+			 COMMIT;
+		END LOOP;
+		CLOSE sail_type_fetch;
+	  END;
+
+
+	  /*---------------------------------------- Validate Customer and Fetch ION ------------------------------*/
+
+	  BEGIN
+
+		IF fetchion%ISOPEN 	THEN
+			CLOSE fetchion;
+		END IF;
+
+		OPEN fetchion;
+
+		LOOP
+			FETCH fetchion BULK COLLECT INTO v_fetchion_tab
+			LIMIT pkg_common_util.v_batch_size;
+
+			EXIT WHEN v_fetchion_tab.COUNT = 0;
+
+			 FOR fetchion_rec IN 1..v_fetchion_tab.COUNT
+			 LOOP
+				--EXIT WHEN fetchion%NOTFOUND;
+				v_customer_id	:=NULL;
+				v_customer_code :=NULL;
+				v_ion			:=NULL;
+				lv_inv_sail_type_id:=NULL;
+				BEGIN
+					BEGIN
+						--Ocean Ship mode wont have sail type thats why i consider sail type id as -1 and if mode is air/truck then we should get it from customer child table
+						lv_inv_sail_type_id:=CASE WHEN v_fetchion_tab(fetchion_rec).mot_id=1 THEN -1 ELSE assoc_sail_type_val(v_fetchion_tab(fetchion_rec).sail_type_id) END;
+					EXCEPTION
+						WHEN OTHERS THEN
+							lv_inv_sail_type_id:=NULL;
+					END;
+
+					v_customer_code := v_fetchion_tab(FetchION_rec).customer_code;
+                    dbms_output.put_line(' before v_customer_code,pkg_common_util.v_y_status,v_fetchion_tab(fetchion_rec).mot_id,lv_inv_sail_type_id:'||v_customer_code||','||pkg_common_util.v_y_status||','||v_fetchion_tab(fetchion_rec).mot_id||','||lv_inv_sail_type_id);
+				   /* Find ION from T_Customer table if customerCode is valid */
+					 --RFC 220 we are picking ion where legal entuty is NULL in shipment level
+                    BEGIN
+				   EXECUTE IMMEDIATE 'SELECT c.customer_id, customer_code, cg.ion
+					 FROM t_customer c,
+					      t_customer_ion_group cg
+					WHERE customer_code = :1
+					AND   active_status = :2
+					AND  c.customer_id = cg.customer_id
+					AND  cg.mot_id = :3
+                    AND  NVL(cg.sail_type_id,-1) = :4
+					AND cg.legal_entity is null						
+					' INTO v_customer_id, v_customer_code, v_ion USING v_customer_code,pkg_common_util.v_y_status,v_fetchion_tab(fetchion_rec).mot_id,lv_inv_sail_type_id ;
+                    dbms_output.put_line('ION Number:'||v_ion);
+				/* If ION is not available , raise exception */
+                  EXCEPTION                                        
+                  WHEN OTHERS THEN v_ion:= NULL;
+                  RAISE ex_invalid_ion;
+                  END;
+
+				   IF v_ion IS NULL  THEN
+					  RAISE ex_invalid_ion;
+				   END IF;
+
+				   /* Updating ION to PO Staging table if ION is available in T_Customer table */
+				   UPDATE t_inb_po_stg2
+					  SET ION = v_ion
+					WHERE rowid = v_fetchion_tab(FetchION_rec).rows_id
+						  AND shipment_id = v_fetchion_tab(FetchION_rec).shipment_id
+						  AND customer_code = v_customer_code
+						  AND ion IS NULL
+						  AND status =  pkg_common_util.v_inb_stg_preprocess_start;
+					COMMIT;
+
+				EXCEPTION
+				   WHEN ex_invalid_ion
+				   THEN
+					/* Raises exception if Customer is not valid  */
+						v_ion := pkg_common_util.v_inb_shipment_default_ion;
+
+					   /* Add message to notifications */
+
+					  sp_insert_notifications (
+						 pi_notification_category   => pkg_common_util.v_inb_shpt_ion_missing,
+						 pi_notification_reason     => 'Customer Nbr present in customer table, but ION is missing while assigning ION to shipment-PO',
+						 pi_customer_no             => v_customer_code,
+						 pi_container_no            => v_fetchion_tab(FetchION_rec).container_no,
+						 pi_bl_no                   => v_fetchion_tab(FetchION_rec).bl_no,
+						 pi_po_no                   => v_fetchion_tab(FetchION_rec).po_no,
+						 pi_shipment_id             => v_fetchion_tab(FetchION_rec).shipment_id);
+
+					  pkg_common_util.pr_error_log (
+						 p_event_id        => v_batch_event_id,
+						 p_shipment_no     => v_fetchion_tab(FetchION_rec).shipment_id,
+						 p_error_type      => pkg_common_util.v_technical_error,
+						 p_error_process   => pkg_common_util.v_inb_shipment_error_process,
+						 p_log_level       => pkg_common_util.v_error_5,
+						 p_log_message     =>    'No entry for CustomerNo in Customer Table for customer_code: '
+											  || v_customer_code,
+						 p_created_by      => v_interface_name);
+
+					/* Updating default ION 99999999 to po staging table */
+					UPDATE t_inb_po_stg2
+						 SET ION = v_ion
+					   WHERE rowid = v_fetchion_tab(FetchION_rec).rows_id
+							 AND shipment_id = v_fetchion_tab(FetchION_rec).shipment_id
+							 AND customer_code = v_customer_code
+							 AND ion IS NULL
+							 AND status =  pkg_common_util.v_inb_stg_preprocess_start;
+					COMMIT;
+
+
+				 WHEN OTHERS THEN
+
+						pkg_common_util.pr_error_log (
+						 p_event_id        => v_batch_event_id,
+						 p_shipment_no     => v_fetchion_tab(FetchION_rec).shipment_id,
+						 p_error_type      => pkg_common_util.v_technical_error,
+						 p_error_process   => pkg_common_util.v_inb_shipment_error_process,
+						 p_log_level       => pkg_common_util.v_error_5,
+						 p_log_message     => SUBSTR(SQLERRM,1,300),
+						 p_created_by      => v_interface_name);
+
+				-- UPDATE status in PO staging table to preprocessing error at PO level
+					  UPDATE t_inb_po_stg2
+						 SET status = pkg_common_util.v_inb_stg_po_error,
+							 modification_date = SYSDATE,
+							 last_modified_by = v_last_modified_by
+					   WHERE
+					   rowid = v_fetchion_tab(FetchION_rec).rows_id
+					   AND shipment_id = v_fetchion_tab(FetchION_rec).shipment_id
+					   AND shp_version = v_fetchion_tab(FetchION_rec).shp_version
+					   AND status = pkg_common_util.v_inb_stg_preprocess_start;
+					   COMMIT;
+					  -- UPDATE status in shipment staging table to preprocessing error at PO level
+					  UPDATE t_inb_shp_stg2
+						 SET status = pkg_common_util.v_inb_stg_po_error,
+							 modification_date = SYSDATE,
+							 last_modified_by = v_last_modified_by
+					   WHERE shipment_id = v_fetchion_tab(FetchION_rec).shipment_id
+					   AND msg_type = pkg_common_util.v_inb_shipment_msg_type
+					   AND shp_version = v_fetchion_tab(FetchION_rec).shp_version
+					   AND status = pkg_common_util.v_inb_stg_preprocess_start;
+					   COMMIT;
+				END;
+			 END LOOP;
+
+			 COMMIT;
+
+	END LOOP;
+
+	CLOSE fetchion;
+	END;
+
+	  /* ------------------------------ Derive IncoTerm ----------------------------------- */
+
+	  BEGIN
+
+		IF fetchincoterm%ISOPEN 	THEN
+			CLOSE fetchincoterm;
+		END IF;
+
+		OPEN fetchincoterm;
+
+		LOOP
+			FETCH fetchincoterm BULK COLLECT INTO v_fetchincoterm_tab
+			LIMIT pkg_common_util.v_batch_size;
+
+			EXIT WHEN v_fetchincoterm_tab.COUNT=0;
+
+			 FOR fetchincoterm_rec IN 1..v_fetchincoterm_tab.COUNT
+			 LOOP
+				BEGIN
+
+					/* Calling function pr_incoterm_derive to get factoryId and IncotermId based on ManufacturerCode */
+				   pr_incoterm_derive (v_fetchincoterm_tab(FetchIncoTerm_rec).manufacturer_code,
+									   v_factory_id,
+									   v_incoterm_id); /* Derive Factory_Id and IncoTerm_Id */
+
+				   /*Updating IncoTermId and FactoryId to staging tables */
+
+				   UPDATE t_inb_po_stg2 po_stg
+					  SET factory_id = v_factory_id,
+						  incoterm_id = v_incoterm_id,
+						  incoterm_code =
+							 (SELECT incoterm_code
+								FROM t_incoterm
+							   WHERE incoterm_id = v_incoterm_id),
+						  final_dest_ctry_id =
+							 (SELECT country_id
+								FROM t_country tc
+							   WHERE tc.country_code =
+										po_stg.final_dest_ctry_code)
+					WHERE rowid = v_fetchincoterm_tab(FetchIncoTerm_rec).rowids
+						  AND po_no = v_fetchincoterm_tab(FetchIncoTerm_rec).po_no
+						  AND container_no = v_fetchincoterm_tab(FetchIncoTerm_rec).container_no
+						  AND shipment_id = v_fetchincoterm_tab(FetchIncoTerm_rec).shipment_id
+						  AND incoterm_id IS NULL
+						  AND status = pkg_common_util.v_inb_stg_preprocess_start;
+					COMMIT;
+
+				   UPDATE t_inb_container_stg2
+					  SET incoterm_id = v_incoterm_id,
+						  incoterm_code =
+							 (SELECT incoterm_code
+								FROM t_incoterm
+							   WHERE incoterm_id = v_incoterm_id)
+					WHERE
+						  shipment_id = v_fetchincoterm_tab(FetchIncoTerm_rec).shipment_id
+						  AND shp_version = v_fetchincoterm_tab(FetchIncoTerm_rec).shp_version
+						  AND container_no = v_fetchincoterm_tab(FetchIncoTerm_rec).container_no
+						  AND incoterm_id IS NULL
+						  AND status = pkg_common_util.v_inb_stg_preprocess_start;
+					COMMIT;
+
+				   UPDATE t_inb_shp_stg2
+					  SET incoterm_id = v_incoterm_id,
+						  incoterm_code =
+							 (SELECT incoterm_code
+								FROM t_incoterm
+							   WHERE incoterm_id = v_incoterm_id)
+					WHERE     shipment_id = v_fetchincoterm_tab(FetchIncoTerm_rec).shipment_id
+						  AND shp_version = v_fetchincoterm_tab(FetchIncoTerm_rec).shp_version
+						  AND incoterm_id IS NULL
+						  AND status = pkg_common_util.v_inb_stg_preprocess_start;
+					COMMIT;
+				EXCEPTION
+				   WHEN OTHERS
+				   THEN
+					  --log record into t_fia_error_log table for the failure records
+					  pkg_common_util.pr_error_log (
+						 p_event_id        => v_batch_event_id,
+						 p_shipment_no     => v_fetchincoterm_tab(FetchIncoTerm_rec).shipment_id,
+						 p_error_type      => pkg_common_util.v_technical_error,
+						 p_error_process   => pkg_common_util.v_inb_shipment_error_process,
+						 p_log_level       => pkg_common_util.v_error_5,
+						 p_log_message     => SUBSTR (SQLERRM, 1, 100),
+						 p_created_by      => v_interface_name);
+
+					  -- UPDATE status in PO staging table to preprocessing error at PO level
+					  UPDATE t_inb_po_stg2
+						 SET status = pkg_common_util.v_inb_stg_po_error,
+							 modification_date = SYSDATE,
+							 last_modified_by = v_last_modified_by
+					   WHERE rowid = v_fetchincoterm_tab(FetchIncoTerm_rec).rowids
+					   AND shipment_id = v_fetchincoterm_tab(FetchIncoTerm_rec).shipment_id
+					   AND shp_version = v_fetchincoterm_tab(FetchIncoTerm_rec).shp_version
+					   AND status = pkg_common_util.v_inb_stg_preprocess_start;
+					   COMMIT;
+
+					  -- UPDATE status in shipment staging table to preprocessing error at PO level
+					  UPDATE t_inb_shp_stg2
+						 SET status = pkg_common_util.v_inb_stg_po_error,
+							 modification_date = SYSDATE,
+							 last_modified_by = v_last_modified_by
+					   WHERE shipment_id = v_fetchincoterm_tab(FetchIncoTerm_rec).shipment_id
+					   AND msg_type = pkg_common_util.v_inb_shipment_msg_type
+					   AND shp_version = v_fetchincoterm_tab(FetchIncoTerm_rec).shp_version
+					   AND status = pkg_common_util.v_inb_stg_preprocess_start;
+					   COMMIT;
+				END;
+			 END LOOP;
+
+			 COMMIT;
+		END LOOP;
+		CLOSE fetchincoterm;
+	  END;
+
+
+
+
+	  /* -------------------- Updating Shipped Date in Shipment Staging data ----------------------- */
+
+	  /* Update milestone date in shipment table */
+
+		 -- v_FetchShipments_tab.DELETE;
+
+		  EXECUTE IMMEDIATE
+		 'SELECT     shipment_id ,
+					 msg_type,    
+					 shp_version
+			  FROM   t_inb_shp_stg2
+			  WHERE  status = :1
+		  '
+		 BULK COLLECT INTO v_FetchShipments_tab
+		 USING pkg_common_util.v_inb_stg_preprocess_start;
+
+			BEGIN
+			   /* Updating shipped Date as Milestone MS_DATE_UTC  if Milestone type is Transport_Atd_origin */
+			   FORALL idx IN 1 .. v_FetchShipments_tab.COUNT SAVE EXCEPTIONS
+				  UPDATE t_inb_shp_stg2 shp_stg
+					 SET shipped_date =
+							(SELECT ms_date_utc
+							   FROM t_inb_milestone_stg2 tim
+							  WHERE     tim.shipment_id = shp_stg.shipment_id
+									AND tim.shp_version = shp_stg.shp_version
+									AND ms_type_name = pkg_common_util.v_inb_transport_atd_origin
+									AND ROWNUM = 1)
+				   WHERE     shipment_id =
+								v_fetchshipments_tab (idx).shipment_id
+						 AND shp_version = v_fetchshipments_tab (idx).shp_version
+						 AND msg_type = v_fetchshipments_tab (idx).msg_type
+						 AND EXISTS
+								(SELECT *
+								   FROM t_inb_milestone_stg2 tim
+								  WHERE     tim.shipment_id =
+											   shp_stg.shipment_id
+										AND tim.shp_version = shp_stg.shp_version
+										AND ms_type_name =
+											   pkg_common_util.v_inb_transport_atd_origin);
+				COMMIT;
+			   /* Updating shipped Date as Est_Depar_Date  if Milestone type is not Transport_Atd_origin */
+			   FORALL idx IN 1 .. v_FetchShipments_tab.COUNT SAVE EXCEPTIONS
+				  UPDATE t_inb_shp_stg2 shp_stg
+					 SET shipped_date = est_depar_date
+				   WHERE     shipment_id =
+								v_fetchshipments_tab (idx).shipment_id
+							 AND shp_version = v_fetchshipments_tab (idx).shp_version
+						 AND NOT EXISTS
+									(
+									   SELECT *
+									   FROM t_inb_milestone_stg2 tim
+									   WHERE     tim.shipment_id = shp_stg.shipment_id
+												 AND ms_type_name = pkg_common_util.v_inb_transport_atd_origin
+												 AND tim.shp_version = shp_stg.shp_version
+									)
+												   ;
+				COMMIT;
+			EXCEPTION
+			   WHEN OTHERS
+			   THEN
+				  FOR ind IN 1 .. SQL%BULK_EXCEPTIONS.COUNT
+				  LOOP
+					 v_idx := SQL%BULK_EXCEPTIONS (ind).ERROR_INDEX;
+					 v_errno := SQL%BULK_EXCEPTIONS (ind).ERROR_CODE;
+					 v_err_msg := SQLERRM (-v_errno);
+
+					 --log record into t_fia_error_log table for the failure records
+					 pkg_common_util.pr_error_log (
+						p_event_id        => v_batch_event_id,
+						p_shipment_no     => v_fetchshipments_tab (v_idx).shipment_id,
+						p_error_type      => pkg_common_util.v_technical_error,
+						p_error_process   => pkg_common_util.v_inb_shipment_error_process,
+						p_log_level       => pkg_common_util.v_error_5,
+						p_log_message     => v_err_msg,
+						p_created_by      => v_interface_name);
+				  END LOOP;
+			END;
+
+			COMMIT;
+
+
+
+	  /*Update MS Destination country Code in Milestone Staging table */
+	  OPEN fetchmilestone;
+
+	  LOOP
+		 FETCH fetchmilestone
+			BULK COLLECT INTO v_fetchmilestone_tab
+			LIMIT pkg_common_util.v_inb_batch_size;
+
+		 EXIT WHEN v_fetchmilestone_tab.COUNT = 0;
+
+		 BEGIN
+			FORALL idx IN 1 .. v_fetchmilestone_tab.COUNT SAVE EXCEPTIONS
+			   UPDATE t_inb_milestone_stg2 ms_stg
+				  SET ms_ctry_id =
+						 (SELECT country_id
+							FROM t_country tc
+						   WHERE tc.country_code = ms_stg.ms_ctry_code)
+				WHERE
+					rowid = v_fetchmilestone_tab (idx).rowids
+					AND shipment_id =
+							 v_fetchmilestone_tab (idx).shipment_id
+					  AND container_no =
+							 v_fetchmilestone_tab (idx).container_no
+					  AND milestone_type_code =
+							 v_fetchmilestone_tab (idx).milestone_type_code;
+				COMMIT;
+		 EXCEPTION
+			WHEN OTHERS
+			THEN
+			   FOR ind IN 1 .. SQL%BULK_EXCEPTIONS.COUNT
+			   LOOP
+				  v_idx := SQL%BULK_EXCEPTIONS (ind).ERROR_INDEX;
+				  v_errno := SQL%BULK_EXCEPTIONS (ind).ERROR_CODE;
+				  v_err_msg := SQLERRM (-v_errno);
+
+				  --log record into t_fia_error_log table for the failure records
+				  pkg_common_util.pr_error_log (
+					 p_event_id        => v_batch_event_id,
+					 p_shipment_no     => v_fetchmilestone_tab (v_idx).shipment_id,
+					 p_error_type      => pkg_common_util.v_technical_error,
+					 p_error_process   => pkg_common_util.v_inb_shipment_error_process,
+					 p_log_level       => pkg_common_util.v_error_5,
+					 p_log_message     => v_err_msg,
+					 p_created_by      => v_interface_name);
+			   END LOOP;
+		 END;
+
+		 COMMIT;
+	  END LOOP;
+
+
+	  /* --------------------------- Preprocessing Successful - Updating Status -----------------------*/
+
+
+
+		v_no_of_rec_proces := 0 ;
+	   OPEN cur_shipment_data;
+	   LOOP
+			FETCH cur_shipment_data BULK COLLECT INTO nt_shipment_data_val	LIMIT 100;
+			EXIT WHEN nt_shipment_data_val.COUNT = 0;
+		BEGIN
+
+		  /*Updating Status to Success in Milestone Staging table */
+		  FORALL idx IN 1 .. nt_shipment_data_val.COUNT SAVE EXCEPTIONS
+		  UPDATE /*+ NO_INDEX(ms_stg  ,IDX_INB_MS_STG_STATUS) GATHER_PLAN_STATISTICS */
+				t_inb_milestone_stg2 ms_stg
+			 SET status = pkg_common_util.v_inb_stg_preprocess_completed,
+				 modification_date = SYSDATE,
+				 last_modified_by = v_last_modified_by
+		   WHERE shipment_id =  nt_shipment_data_val(idx).shipment_id
+				 AND shp_version = nt_shipment_data_val(idx).shp_version
+				 AND status =  pkg_common_util.v_inb_stg_preprocess_start
+				 ;
+
+
+
+		  /*Updating Status to Success in PO Staging table */
+		  FORALL idx IN 1 .. nt_shipment_data_val.COUNT SAVE EXCEPTIONS
+		  UPDATE /*+ NO_INDEX(po_stg ,IDX_INB_PO_STG_STATUS) GATHER_PLAN_STATISTICS */
+				t_inb_po_stg2 po_stg
+			 SET status = pkg_common_util.v_inb_stg_preprocess_completed,
+				 modification_date = SYSDATE,
+				 last_modified_by = v_last_modified_by
+		   WHERE shipment_id     =  nt_shipment_data_val(idx).shipment_id
+				 AND shp_version = nt_shipment_data_val(idx).shp_version
+				 AND status =  pkg_common_util.v_inb_stg_preprocess_start
+				 ;
+			COMMIT;
+
+		/*Updating Status to Success in Container Staging table */
+		  FORALL idx IN 1 .. nt_shipment_data_val.COUNT SAVE EXCEPTIONS
+		  UPDATE /*+ NO_INDEX(cont_stg  ,IDX_INB_CONT_STG_STATUS) GATHER_PLAN_STATISTICS */
+				t_inb_container_stg2 cont_stg
+			 SET status = pkg_common_util.v_inb_stg_preprocess_completed,
+				 modification_date = SYSDATE,
+				 last_modified_by = v_last_modified_by
+		   WHERE shipment_id     =  nt_shipment_data_val(idx).shipment_id
+				 AND shp_version = nt_shipment_data_val(idx).shp_version
+				 AND status =  pkg_common_util.v_inb_stg_preprocess_start;
+		COMMIT;
+		  /*Updating Status to Success in Shipment Staging table */
+		  FORALL idx IN 1 .. nt_shipment_data_val.COUNT SAVE EXCEPTIONS
+		  UPDATE /*+ NO_INDEX(shp_stg ,IDX_INB_SHP_STG_STATUS) GATHER_PLAN_STATISTICS */
+				t_inb_shp_stg2 shp_stg
+			 SET status = pkg_common_util.v_inb_stg_preprocess_completed,
+				 modification_date = SYSDATE,
+				 last_modified_by = v_last_modified_by
+		   WHERE shipment_id     =  nt_shipment_data_val(idx).shipment_id
+				AND shp_version = nt_shipment_data_val(idx).shp_version
+				AND msg_type = nt_shipment_data_val(idx).msg_type
+				AND status =  pkg_common_util.v_inb_stg_preprocess_start;
+
+		  COMMIT;
+
+		 FOR i IN 1 .. nt_shipment_data_val.COUNT
+		 LOOP
+			-- count no.of records successfully that are successfully completed Shipment Preprocessing
+			v_no_of_rec_proces :=
+			   v_no_of_rec_proces + SQL%BULK_ROWCOUNT (i);
+		 END LOOP;
+		 COMMIT;
+
+		EXCEPTION
+			WHEN OTHERS THEN
+				NULL;
+		END;
+	END LOOP;
+	CLOSE cur_shipment_data;
+
+	  /* Updating the event with completion status */
+	  pkg_common_util.pr_event_log (
+		 p_event_id           => v_batch_event_id,
+		 p_process_id         => v_job_id,
+		 p_proc_name          => v_batch_procedure_name,
+		 p_no_of_rec_proce    => v_no_of_rec_proces,
+		 p_status             => pkg_common_util.v_status_end,
+		 p_process_name       => v_interface_name,
+		 p_last_modified_by   => v_last_modified_by);
+   EXCEPTION
+	  WHEN OTHERS
+	  THEN
+		 /* Updating the event with error status in case of exception*/
+		 pkg_common_util.pr_event_log (
+			p_event_id           => v_batch_event_id,
+			p_process_id         => v_job_id,
+			p_proc_name          => v_batch_procedure_name,
+			p_no_of_rec_proce    => 0,
+			p_status             => pkg_common_util.v_status_error,
+			p_error_message      => SUBSTR(DBMS_UTILITY.format_error_backtrace||'-'||SQLERRM,1,1000),
+			p_process_name       => v_interface_name,
+			p_last_modified_by   => v_last_modified_by);
+   END pr_preprocess_shipments;
+
+   PROCEDURE pr_load_containers
+   IS
+	  /*--------------------------------------------------------------------------------------
+			   NAME:       PR_LOAD_CONTAINERS
+			   PURPOSE:    This procedure is used to load the Container data
+						   from Staging tables to FIP main Tables
+			   REVISIONS:
+			   VER            DATE                   AUTHOR             DESCRIPTION
+			   ---------  ----------            ---------------     -------------------------
+			   1.0        04/03/2022              Udayasree       Created this Procedure.
+	  -----------------------------------------------------------------------------------------*/
+
+	  TYPE  LoadContainers IS RECORD (
+		  SHPT_ID              INTEGER,
+		  SHIPMENT_ID          VARCHAR2(255 CHAR)       ,
+		  SHP_VERSION          NUMBER,
+		  CONTAINER_NO         VARCHAR2(255 CHAR)       ,
+		  SERVICE_TYPE         VARCHAR2(20 CHAR),
+		  CONTAINER_TYPE       VARCHAR2(30 CHAR),
+		  CONTAINER_TYPE_NAME  VARCHAR2(100 CHAR),
+		  ACTUAL_WEIGHT        NUMBER,
+		  VOLUME               NUMBER,
+		  SHIPTYPE_CODE        VARCHAR2(20 CHAR),
+		  CONTAINER_TYPE_ID    INTEGER,
+		  SHIPTYPE_ID          INTEGER,
+		  INCOTERM_ID          INTEGER,
+		  INCOTERM_CODE        VARCHAR2(50 CHAR),
+          FUNCTION_CODE        VARCHAR2(10));
+
+	 TYPE loadcontainers_tab IS TABLE OF LoadContainers;
+
+	  v_loadcontainers_tab   loadcontainers_tab;
+   BEGIN
+
+	EXECUTE IMMEDIATE 'TRUNCATE TABLE t_inb_load_container_gtt2';
+
+	EXECUTE IMMEDIATE 'TRUNCATE TABLE t_inb_load_shpt_data_gtt2';
+
+	INSERT INTO t_inb_load_shpt_data_gtt2 (shipment_id , shpt_id , shp_version )
+	SELECT shipment_id , shpt_id , shp_version FROM t_inb_shipment
+	WHERE active_status = pkg_common_util.v_y_status
+	  AND status = pkg_common_util.v_inb_load_shipment_completed ;
+
+
+	INSERT INTO t_inb_load_container_gtt2
+	SELECT /*+ ALL_ROWS */
+				shipment.shpt_id,
+				cont_stg.shipment_id,
+				cont_stg.shp_version,
+				cont_stg.container_no,
+				cont_stg.service_type,
+				cont_stg.container_type,
+				cont_stg.container_type_name,
+				cont_stg.actual_weight,
+				cont_stg.VOLUME,
+				cont_stg.shiptype_code,
+				cont_stg.container_type_id,
+				cont_stg.shiptype_id,
+				cont_stg.incoterm_id,
+				cont_stg.incoterm_code,
+                cont_stg.function_code
+		   FROM t_inb_container_stg2 cont_stg, t_inb_load_shpt_data_gtt2 shipment
+		  WHERE     cont_stg.shipment_id   = shipment.shipment_id
+				AND cont_stg.shp_version   = shipment.shp_version
+				AND cont_stg.status = pkg_common_util.v_inb_stg_preprocess_completed
+                AND upper(cont_stg.function_code) <>'CANCEL'
+				;
+
+
+	  EXECUTE IMMEDIATE 'SELECT * FROM t_inb_load_container_gtt2' BULK COLLECT INTO v_loadcontainers_tab ;
+
+      /* FOR idx IN 1 .. v_loadcontainers_tab.COUNT
+			LOOP
+           dbms_output.Put_line('Cont shipment '|| v_loadcontainers_tab (idx).shipment_id);
+         end loop;*/
+
+   FOR cnt_stg in (select * from t_inb_container_stg2 where status = pkg_common_util.v_inb_stg_preprocess_completed and
+   upper(function_code)='CANCEL')
+   loop
+
+   delete from t_inb_container c where c.container_no=cnt_stg.container_no and c.shipment_id=cnt_stg.shipment_id;
+   delete from t_inb_po po where  po.container_no=cnt_stg.container_no and po.shipment_id=cnt_stg.shipment_id;
+   delete from t_inb_milestone m where  m.container_no=cnt_stg.container_no and m.shipment_id=cnt_stg.shipment_id;
+   commit;
+   update t_inb_container_Stg2 c set active_status='N' , status=pkg_common_util.v_inb_stg_preprocess_con_cal
+   where c.container_no=cnt_stg.container_no and c.shipment_id=cnt_stg.shipment_id;
+   update t_inb_po  set active_status='N' , status=pkg_common_util.v_inb_stg_preprocess_con_cal 
+   where container_no=cnt_stg.container_no and shipment_id=cnt_stg.shipment_id;
+   update t_inb_milestone set active_status='N' , status=pkg_common_util.v_inb_stg_preprocess_con_cal 
+   where container_no=cnt_stg.container_no and shipment_id=cnt_stg.shipment_id; 
+  -- null;
+  commit;
+   end loop;
+
+
+	  BEGIN
+
+FOR idx IN 1 .. v_loadcontainers_tab.COUNT
+			LOOP
+
+         IF upper(v_loadcontainers_tab(idx).function_code)='CANCEL'
+         THEN
+
+         --v_inb_stg_preprocess_con_cal
+      --  update t_inb_container_stg2 set status=
+         null;
+         END IF;
+		/* merge into t_inb_container c
+            using dual
+            on(c.shipment_id=v_loadcontainers_tab(idx).shipment_id and c.container_no=v_loadcontainers_tab(idx).container_no)
+            when matched then
+            update set c.service_type=v_loadcontainers_tab (idx).service_type,c.actual_weight=v_loadcontainers_tab(idx).actual_weight,
+            c.volume=v_loadcontainers_tab (idx).volume,c.container_type_id=v_loadcontainers_tab (idx).container_type_id,
+            c.shiptype_id=v_loadcontainers_tab (idx).service_type,c.incoterm_id=v_loadcontainers_tab (idx).incoterm_id
+            when not matched then */
+
+            INSERT INTO t_inb_container    (cont_id,
+											shpt_id,
+											shipment_id,
+											shp_version,
+											container_no,
+											service_type,
+											actual_weight,
+											volume,
+											container_type_id,
+											shiptype_id,
+											status,
+											active_status,
+											incoterm_id,
+											creation_date,
+											modification_date,
+											last_modified_by)
+					VALUES (seq_inb_cont_id.NEXTVAL,
+							v_loadcontainers_tab (idx).shpt_id,
+							v_loadcontainers_tab (idx).shipment_id,
+							v_loadcontainers_tab (idx).shp_version,
+							v_loadcontainers_tab (idx).container_no,
+							v_loadcontainers_tab (idx).service_type,
+							v_loadcontainers_tab (idx).actual_weight,
+							v_loadcontainers_tab (idx).volume,
+							v_loadcontainers_tab (idx).container_type_id,
+							v_loadcontainers_tab (idx).shiptype_id,
+							pkg_common_util.v_inb_load_container_completed,
+							pkg_common_util.v_y_status,
+							v_loadcontainers_tab (idx).incoterm_id,
+							SYSDATE,
+							SYSDATE,
+							v_last_modified_by);
+           end loop;
+           commit;
+		 EXCEPTION
+			WHEN OTHERS
+			THEN
+			   FOR ind IN 1 .. SQL%BULK_EXCEPTIONS.COUNT
+			   LOOP
+				  v_idx := SQL%BULK_EXCEPTIONS (ind).ERROR_INDEX;
+				  v_errno := SQL%BULK_EXCEPTIONS (ind).ERROR_CODE;
+				  v_err_msg := SQLERRM (-v_errno);
+
+				  -- Updating error status of Container Loading in Container Staging table */
+				  UPDATE t_inb_container_stg2
+					 SET status = pkg_common_util.v_inb_load_container_error,
+						 modification_date = SYSDATE,
+						 last_modified_by = v_last_modified_by
+				   WHERE shipment_id = v_loadcontainers_tab (v_idx).shipment_id
+				   AND   container_no = v_loadcontainers_tab (v_idx).container_no
+				   AND   shp_version = v_loadcontainers_tab (v_idx).shp_version
+				   AND  status = pkg_common_util.v_inb_stg_preprocess_completed ;
+
+				  -- Updating error status of Container Loading in Shipment Staging table */
+				  UPDATE t_inb_shp_stg2
+					 SET status = pkg_common_util.v_inb_load_container_error,
+						 modification_date = SYSDATE,
+						 last_modified_by = v_last_modified_by
+				   WHERE shipment_id = v_loadcontainers_tab (v_idx).shipment_id
+				   AND   shp_version = v_loadcontainers_tab (v_idx).shp_version
+				   AND msg_type    = pkg_common_util.v_inb_shipment_msg_type
+				   AND status = pkg_common_util.v_inb_stg_preprocess_completed ;
+
+				  --log record into t_fia_error_log table for the failure records
+				  pkg_common_util.pr_error_log (
+					 p_event_id        => v_batch_event_id,
+					 p_shipment_no     => v_loadcontainers_tab (v_idx).shipment_id,
+					 p_error_type      => pkg_common_util.v_technical_error,
+					 p_error_process   => pkg_common_util.v_inb_shipment_error_process,
+					 p_log_level       => pkg_common_util.v_error_5,
+					 p_log_message     => v_err_msg,
+					 p_created_by      => v_interface_name);
+			   END LOOP;
+		 END;
+
+--END loop;
+
+
+		-- COMMIT;
+
+
+		 FORALL idx IN 1 .. v_loadcontainers_tab.COUNT
+			-- Updating success status of Container Loading in Container Staging table */
+			UPDATE /*+ NO_INDEX(t1 ,IDX_INB_CONT_STG_STATUS) GATHER_PLAN_STATISTICS */
+				  t_inb_container_stg2 t1
+			   SET status = pkg_common_util.v_inb_load_container_completed,
+				   modification_date = SYSDATE,
+				   last_modified_by = v_last_modified_by
+			 WHERE     shipment_id = v_loadcontainers_tab (idx).shipment_id
+				   AND shp_version = v_loadcontainers_tab (idx).shp_version
+				   AND container_no = v_loadcontainers_tab (idx).container_no
+				   AND status =  pkg_common_util.v_inb_stg_preprocess_completed ;
+		COMMIT;
+
+		 FORALL idx IN 1 .. v_loadcontainers_tab.COUNT
+			-- Updating success status of Container Loading in Shipment Staging table */
+			UPDATE /*+ NO_INDEX(t1 ,IDX_INB_SHP_STG_STATUS) GATHER_PLAN_STATISTICS */
+				  t_inb_shp_stg2 t1
+			   SET status = pkg_common_util.v_inb_load_container_completed,
+				   modification_date = SYSDATE,
+				   last_modified_by = v_last_modified_by
+			 WHERE     shipment_id = v_loadcontainers_tab (idx).shipment_id
+				   AND shp_version = v_loadcontainers_tab (idx).shp_version
+				   AND msg_type    = pkg_common_util.v_inb_shipment_msg_type
+				   AND status      = pkg_common_util.v_inb_load_shipment_completed;
+		 COMMIT;
+
+   END pr_load_containers;
+
+
+
+   PROCEDURE pr_load_po
+   IS
+	  /*--------------------------------------------------------------------------------------------
+			   NAME:       PR_LOAD_PO
+			   PURPOSE:    This procedure is used to load the PO data
+						   from Staging tables to FIP main Tables
+			   REVISIONS:
+			   VER            DATE                   AUTHOR             DESCRIPTION
+			   ---------  ----------            ---------------     -------------------------
+			   1.0        28/10/2015             Venkata Sudheer       Created this Procedure.
+	  ---------------------------------------------------------------------------------------------*/
+
+	  TYPE loadpo IS RECORD
+	  (
+	  SHPT_ID               INTEGER,
+	  CONT_ID               INTEGER,
+	  SHIPMENT_ID           VARCHAR2(255 CHAR)      ,
+	  SHP_VERSION           NUMBER,
+	  CONTAINER_NO          VARCHAR2(255 CHAR)      ,
+	  PO_NO                 VARCHAR2(255 CHAR)      ,
+	  BL_NO                 VARCHAR2(255 CHAR),
+	  MANUFACTURER_CODE     VARCHAR2(30 CHAR),
+	  MCC_FLAG              VARCHAR2(10 CHAR),
+	  LEG_INDICATOR         VARCHAR2(10 CHAR),
+	  MCC_HUB_CODE          VARCHAR2(20 CHAR),
+	  VOLUME                NUMBER,
+	  WEIGHT                NUMBER,
+	  QTY                   NUMBER,
+	  FINAL_DEST_NAME       VARCHAR2(255 CHAR),
+	  FINAL_DEST_CITY_CODE  VARCHAR2(20 CHAR),
+	  FINAL_DEST_CTRY_CODE  VARCHAR2(20 CHAR),
+	  CUSTOMER_CODE         VARCHAR2(50 CHAR),
+	  PRODUCT_CODE          VARCHAR2(30 CHAR),
+	  DIVISION_ID           VARCHAR2(30 CHAR),
+	  ION                   VARCHAR2(30 CHAR),
+	  FINAL_DEST_CTRY_ID    INTEGER,
+	  STATUS                NUMBER,
+	  FACTORY_ID            INTEGER,
+	  INCOTERM_ID           INTEGER,
+	  INCOTERM_CODE         VARCHAR2(50 CHAR),
+	  CUSTOMER_ORDER_NO     VARCHAR2(30 CHAR)      ,
+	  CREATION_DATE         DATE,
+	  MODIFICATION_DATE     DATE,
+	  LAST_MODIFIED_BY      VARCHAR2(255 CHAR),
+	  ACTIVE_STATUS         VARCHAR2(1 CHAR),
+	  INVOICED_COST         NUMBER,
+      SAIL_TYPE_ID          NUMBER,
+	  SO_NO                 VARCHAR2(255 CHAR),
+	  r_id					VARCHAR2(50)
+	);
+
+	  TYPE loadpo_tab IS TABLE OF loadpo;
+
+	  v_loadpo_tab   loadpo_tab;
+
+   BEGIN
+
+	  EXECUTE IMMEDIATE 'TRUNCATE TABLE t_inb_load_shpt_data_gtt2';
+
+	  EXECUTE IMMEDIATE 'TRUNCATE TABLE t_inb_load_po_gtt2';
+
+	  INSERT INTO t_inb_load_shpt_data_gtt2
+	  (shipment_id , container_no , shpt_id , cont_id , shp_version )
+	  SELECT shipment.shipment_id , container.container_no , shipment.shpt_id , container.cont_id , shipment.shp_version FROM
+	  t_inb_shipment shipment , t_inb_container container
+	  WHERE shipment.shpt_id = container.shpt_id
+	  AND   shipment.status  = pkg_common_util.v_inb_load_Shipment_completed
+	  AND   container.status = pkg_common_util.v_inb_load_Container_completed
+	  AND shipment.active_status = pkg_common_util.v_y_status
+	  AND container.active_status = pkg_common_util.v_y_status
+	  AND shipment.shp_version = container.shp_version;
+
+	  INSERT INTO t_inb_load_po_gtt2
+	  SELECT /*+ ALL_ROWS */
+				shpt_data.shpt_id,
+				shpt_data.cont_id,
+				po_stg.shipment_id,
+				po_stg.shp_version,
+				po_stg.container_no,
+				po_stg.po_no,
+				po_stg.bl_no,
+				po_stg.manufacturer_code,
+				po_stg.mcc_flag,
+				po_stg.leg_indicator,
+				po_stg.mcc_hub_code,
+				po_stg.volume,
+				po_stg.weight,
+				po_stg.qty,
+				po_stg.final_dest_name,
+				po_stg.final_dest_city_code,
+				po_stg.final_dest_ctry_code,
+				po_stg.customer_code,
+				po_stg.product_code,
+				po_stg.division_id,
+				po_stg.ion,
+				po_stg.final_dest_ctry_id,
+				po_stg.status,
+				po_stg.factory_id,
+				po_stg.incoterm_id,
+				po_stg.incoterm_code,
+				po_stg.customer_order_no,
+				po_stg.creation_date,
+				po_stg.modification_date,
+				po_stg.last_modified_by,
+				po_stg.active_status,
+				po_stg.invoiced_cost,
+				po_stg.sail_type_id,
+				po_stg.so_no,
+				po_stg.rowid
+		   FROM t_inb_po_stg2 po_stg,
+				t_inb_load_shpt_data_gtt2 shpt_data
+		  WHERE     po_stg.shipment_id = shpt_data.shipment_id
+				AND po_stg.container_no = shpt_data.container_no
+				AND po_stg.status = pkg_common_util.v_inb_stg_preprocess_completed
+				AND po_stg.shp_version = shpt_data.shp_version;
+
+
+
+	  EXECUTE IMMEDIATE 'SELECT * FROM t_inb_load_po_gtt2' BULK COLLECT INTO v_loadpo_tab;
+
+		 BEGIN
+         FOR idx IN 1 .. v_loadpo_tab.COUNT
+			LOOP
+
+		/* merge into t_inb_po po
+            using dual
+            on(po.shipment_id=v_loadpo_tab(idx).shipment_id and po.container_no=v_loadpo_tab(idx).container_no and po.po_no=v_loadpo_tab(idx).po_no)
+            when matched then
+            update set po.leg_indicator=v_loadpo_tab(idx).leg_indicator,po.container_no=v_loadpo_tab (idx).container_no,
+            po.po_no=v_loadpo_tab (idx).po_no,po.customer_order_no=v_loadpo_tab (idx).customer_order_no,po.bl_no=v_loadpo_tab (idx).bl_no,
+            po.factory_id=v_loadpo_tab (idx).factory_id,po.mcc_flag=v_loadpo_tab (idx).mcc_flag,po.leg_indicator=v_loadpo_tab (idx).leg_indicator,
+            po.mcc_hub_code=v_loadpo_tab (idx).mcc_hub_code,po.volume=v_loadpo_tab (idx).volume,po.weight=v_loadpo_tab (idx).weight,
+            po.qty=v_loadpo_tab (idx).qty,po.final_dest_name=v_loadpo_tab (idx).final_dest_name,
+            po.final_dest_city_code=v_loadpo_tab (idx).final_dest_city_code,
+            po.customer_code=v_loadpo_tab (idx).customer_code,po.product_code=v_loadpo_tab (idx).product_code,po.division_id=v_loadpo_tab (idx).division_id,
+            po.ion=v_loadpo_tab (idx).ion,po.final_dest_ctry_id=v_loadpo_tab (idx).final_dest_ctry_id,po.incoterm_id=v_loadpo_tab (idx).incoterm_id,
+            po.invoiced_cost=v_invoiced_cost
+            when not matched then */
+            insert into  t_inb_po   (po_id,
+									 shpt_id,
+									 cont_id,
+									 shipment_id,
+									 shp_version,
+									 container_no,
+									 po_no,
+									 customer_order_no,
+									 bl_no,
+									 factory_id,
+									 mcc_flag,
+									 leg_indicator,
+									 mcc_hub_code,
+									 volume,
+									 weight,
+									 qty,
+									 final_dest_name,
+									 final_dest_city_code,
+									 customer_code,
+									 product_code,
+									 division_id,
+									 ion,
+									 final_dest_ctry_id,
+									 incoterm_id,
+									 invoiced_cost,
+									 status,
+									 active_status,
+									 creation_date,
+									 modification_date,
+									 last_modified_by,
+									 sail_type_id,
+									 so_no)
+					VALUES (seq_inb_po_id.NEXTVAL,
+							v_loadpo_tab (idx).shpt_id,
+							v_loadpo_tab (idx).cont_id,
+							v_loadpo_tab (idx).shipment_id,
+							v_loadpo_tab (idx).shp_version,
+							v_loadpo_tab (idx).container_no,
+							v_loadpo_tab (idx).po_no,
+							v_loadpo_tab (idx).customer_order_no,
+							v_loadpo_tab (idx).bl_no,
+							v_loadpo_tab (idx).factory_id,
+							v_loadpo_tab (idx).mcc_flag,
+							v_loadpo_tab (idx).leg_indicator,
+							v_loadpo_tab (idx).mcc_hub_code,
+							v_loadpo_tab (idx).volume,
+							v_loadpo_tab (idx).weight,
+							v_loadpo_tab (idx).qty,
+							v_loadpo_tab (idx).final_dest_name,
+							v_loadpo_tab (idx).final_dest_city_code,
+							v_loadpo_tab (idx).customer_code,
+							v_loadpo_tab (idx).product_code,
+							v_loadpo_tab (idx).division_id,
+							v_loadpo_tab (idx).ion,
+							v_loadpo_tab (idx).final_dest_ctry_id,
+							v_loadpo_tab (idx).incoterm_id,
+							v_invoiced_cost,
+							pkg_common_util.v_inb_load_po_completed,
+							pkg_common_util.v_y_status,
+							SYSDATE,
+							SYSDATE,
+							v_last_modified_by,
+							v_loadpo_tab (idx).sail_type_id,
+							v_loadpo_tab (idx).so_no);
+                            end loop;
+                            commit;
+			/*FORALL idx IN 1 .. v_loadpo_tab.COUNT SAVE EXCEPTIONS
+			   INSERT INTO t_inb_po (po_id,
+									 shpt_id,
+									 cont_id,
+									 shipment_id,
+									 shp_version,
+									 container_no,
+									 po_no,
+									 customer_order_no,
+									 bl_no,
+									 factory_id,
+									 mcc_flag,
+									 leg_indicator,
+									 mcc_hub_code,
+									 volume,
+									 weight,
+									 qty,
+									 final_dest_name,
+									 final_dest_city_code,
+									 customer_code,
+									 product_code,
+									 division_id,
+									 ion,
+									 final_dest_ctry_id,
+									 incoterm_id,
+									 invoiced_cost,
+									 status,
+									 active_status,
+									 creation_date,
+									 modification_date,
+									 last_modified_by,
+									 sail_type_id,
+									 so_no)
+					VALUES (seq_inb_po_id.NEXTVAL,
+							v_loadpo_tab (idx).shpt_id,
+							v_loadpo_tab (idx).cont_id,
+							v_loadpo_tab (idx).shipment_id,
+							v_loadpo_tab (idx).shp_version,
+							v_loadpo_tab (idx).container_no,
+							v_loadpo_tab (idx).po_no,
+							v_loadpo_tab (idx).customer_order_no,
+							v_loadpo_tab (idx).bl_no,
+							v_loadpo_tab (idx).factory_id,
+							v_loadpo_tab (idx).mcc_flag,
+							v_loadpo_tab (idx).leg_indicator,
+							v_loadpo_tab (idx).mcc_hub_code,
+							v_loadpo_tab (idx).volume,
+							v_loadpo_tab (idx).weight,
+							v_loadpo_tab (idx).qty,
+							v_loadpo_tab (idx).final_dest_name,
+							v_loadpo_tab (idx).final_dest_city_code,
+							v_loadpo_tab (idx).customer_code,
+							v_loadpo_tab (idx).product_code,
+							v_loadpo_tab (idx).division_id,
+							v_loadpo_tab (idx).ion,
+							v_loadpo_tab (idx).final_dest_ctry_id,
+							v_loadpo_tab (idx).incoterm_id,
+							v_invoiced_cost,
+							pkg_common_util.v_inb_load_po_completed,
+							pkg_common_util.v_y_status,
+							SYSDATE,
+							SYSDATE,
+							v_last_modified_by,
+							v_loadpo_tab (idx).sail_type_id,
+							v_loadpo_tab (idx).so_no);
+		COMMIT;*/
+		 EXCEPTION
+			WHEN OTHERS
+			THEN
+			   FOR ind IN 1 .. SQL%BULK_EXCEPTIONS.COUNT
+			   LOOP
+				  v_idx := SQL%BULK_EXCEPTIONS (ind).ERROR_INDEX;
+				  v_errno := SQL%BULK_EXCEPTIONS (ind).ERROR_CODE;
+				  v_err_msg := SQLERRM (-v_errno);
+
+				  -- Updating error status of PO Loading in PO Staging table */
+				  UPDATE t_inb_po_stg2
+					 SET status = pkg_common_util.v_inb_load_po_error,
+						 modification_date = SYSDATE,
+						 last_modified_by = v_last_modified_by
+				   WHERE rowid = v_loadpo_tab (v_idx).r_id
+				   AND shipment_id  = v_loadpo_tab (v_idx).shipment_id
+				   AND   shp_version  = v_loadpo_tab (v_idx).shp_version
+				   AND   po_no           = v_loadpo_tab (v_idx).po_no
+				   AND   container_no = v_loadpo_tab (v_idx).container_no
+				   AND   bl_no        = v_loadpo_tab (v_idx).bl_no
+				   AND   status = pkg_common_util.v_inb_stg_preprocess_completed;
+
+				  -- Updating error status of PO Loading in Shipment Staging table */
+				  UPDATE t_inb_shp_stg2
+					 SET status = pkg_common_util.v_inb_load_po_error,
+						 modification_date = SYSDATE,
+						 last_modified_by = v_last_modified_by
+				   WHERE shipment_id = v_loadpo_tab (v_idx).shipment_id
+				   AND   shp_version  = v_loadpo_tab (v_idx).shp_version
+				   AND   msg_type    = pkg_common_util.v_inb_shipment_msg_type
+				   AND   status = pkg_common_util.v_inb_stg_preprocess_completed;
+
+				  --log record into t_fia_error_log table for the failure records
+				  pkg_common_util.pr_error_log (
+					 p_event_id        => v_batch_event_id,
+					 p_shipment_no     => v_loadpo_tab (v_idx).shipment_id,
+					 p_error_type      => pkg_common_util.v_technical_error,
+					 p_error_process   => pkg_common_util.v_inb_shipment_error_process,
+					 p_log_level       => pkg_common_util.v_error_5,
+					 p_log_message     => v_err_msg,
+					 p_created_by      => v_interface_name);
+			   END LOOP;
+		 END;
+
+		 COMMIT;
+
+		 FORALL idx IN 1 .. v_loadpo_tab.COUNT
+			-- Updating success status of PO Loading in PO Staging table */
+			UPDATE /*+ NO_INDEX(t1 ,IDX_INB_PO_STG_STATUS) GATHER_PLAN_STATISTICS */
+				  t_inb_po_stg2 t1
+			   SET status = pkg_common_util.v_inb_load_po_completed,
+				   modification_date = SYSDATE,
+				   last_modified_by = v_last_modified_by
+			 WHERE rowid = v_loadpo_tab (idx).r_id
+			       AND shipment_id = v_loadpo_tab (idx).shipment_id
+				   AND shp_version = v_loadpo_tab (idx).shp_version
+				   AND po_no = v_loadpo_tab (idx).po_no
+				   AND container_no = v_loadpo_tab (idx).container_no
+				   AND bl_no = v_loadpo_tab (idx).bl_no
+				   AND status = pkg_common_util.v_inb_stg_preprocess_completed;
+
+			FORALL idx IN 1 .. v_loadpo_tab.COUNT
+			-- Updating success status of PO Loading in Shipment Staging table */
+			UPDATE /*+ NO_INDEX(t1 ,IDX_INB_SHP_STG_STATUS) GATHER_PLAN_STATISTICS */
+				  t_inb_shp_stg2 t1
+			   SET status = pkg_common_util.v_inb_load_po_completed,
+				   modification_date = SYSDATE,
+				   last_modified_by = v_last_modified_by
+			 WHERE     shipment_id = v_loadpo_tab (idx).shipment_id
+				   AND shp_version = v_loadpo_tab (idx).shp_version
+				   AND msg_type    = pkg_common_util.v_inb_shipment_msg_type
+				   AND status       = pkg_common_util.v_inb_load_container_completed;
+
+
+
+		 COMMIT;
+
+   END pr_load_po;
+
+
+
+   PROCEDURE pr_load_milestones
+   IS
+	  /*--------------------------------------------------------------------------------------
+			   NAME:       PR_LOAD_MILESTONES
+			   PURPOSE:    This procedure is used to load the Milestone data
+						   from Staging tables to FIP main Tables
+			   REVISIONS:
+			   VER            DATE                   AUTHOR             DESCRIPTION
+			   ---------  ----------            ---------------     -------------------------
+			   1.0        28/10/2015             Venkata Sudheer       Created this Procedure.
+	  -----------------------------------------------------------------------------------------*/
+
+	  TYPE loadms IS RECORD
+	  (
+	  SHPT_ID              INTEGER,
+	  CONT_ID              INTEGER,
+	  SHIPMENT_ID          VARCHAR2(255 CHAR)       ,
+	  SHP_VERSION          NUMBER,
+	  CONTAINER_NO         VARCHAR2(255 CHAR)       ,
+	  MILESTONE_TYPE_CODE  VARCHAR2(30 CHAR)        ,
+	  MS_TYPE_NAME         VARCHAR2(255 CHAR),
+	  MS_CITY_CODE         VARCHAR2(30 CHAR),
+	  MS_CTRY_CODE         VARCHAR2(30 CHAR),
+	  MS_DATE_UTC          DATE,
+	  MS_DATE_LOCAL        DATE,
+	  MS_CTRY_ID           INTEGER,
+	  STATUS               NUMBER,
+	  CREATION_DATE        DATE,
+	  MODIFICATION_DATE    DATE,
+	  LAST_MODIFIED_BY     VARCHAR2(255 CHAR),
+	  ACTIVE_STATUS        VARCHAR2(1 CHAR)
+	 );
+
+	  TYPE loadms_tab IS TABLE OF loadms;
+	  v_loadms_tab   loadms_tab;
+
+	  CURSOR cur_t_inb_load_ms_gtt
+	  IS
+	  SELECT * FROM t_inb_load_ms_gtt2;
+
+	  TYPE nt_t_inb_load_ms_gtt IS TABLE OF cur_t_inb_load_ms_gtt%ROWTYPE;
+	  nt_t_inb_load_ms_gtt_val			nt_t_inb_load_ms_gtt;
+
+
+
+   BEGIN
+
+		EXECUTE IMMEDIATE 'TRUNCATE TABLE t_inb_load_shpt_data_gtt2';
+
+		EXECUTE IMMEDIATE 'TRUNCATE TABLE t_inb_load_ms_gtt2';
+
+	  INSERT INTO t_inb_load_shpt_data_gtt2 (shipment_id , container_no , shpt_id , cont_id , shp_version )
+	  SELECT shipment.shipment_id , container.container_no , shipment.shpt_id , container.cont_id , shipment.shp_version FROM
+			 t_inb_shipment shipment ,
+			 t_inb_container container
+	  WHERE shipment.shpt_id = container.shpt_id
+	  AND shipment.status  = pkg_common_util.v_inb_load_Shipment_completed
+	  AND   container.status = pkg_common_util.v_inb_load_Container_completed
+	  AND shipment.active_status = pkg_common_util.v_y_status
+	  AND container.active_status = pkg_common_util.v_y_status
+	  AND shipment.shp_version = container.shp_version
+	  AND EXISTS
+					   (SELECT *
+						  FROM t_inb_shp_stg2 shp_stg
+						 WHERE     shp_stg.shipment_id = shipment.shipment_id
+							   AND shp_stg.shp_version = shipment.shp_version
+							   AND (   (    msg_type = pkg_common_util.v_inb_shipment_msg_type
+										AND shp_stg.status IN
+											   (pkg_common_util.v_inb_load_container_completed,
+												pkg_common_util.v_inb_load_po_completed))
+									OR (    msg_type = pkg_common_util.v_inb_milestone_msg_type
+										AND shp_stg.status =
+											   pkg_common_util.v_inb_stg_preprocess_completed)));
+
+		INSERT INTO t_inb_load_ms_gtt2
+		SELECT /*+ ALL_ROWS */
+				shpt_data.shpt_id,
+				shpt_data.cont_id,
+				ms_stg.shipment_id,
+				ms_stg.shp_version,
+				ms_stg.container_no,
+				ms_stg.milestone_type_code,
+				ms_stg.ms_type_name,
+				ms_stg.ms_city_code,
+				ms_stg.ms_ctry_code,
+				ms_stg.ms_date_utc,
+				ms_stg.ms_date_local,
+				ms_stg.ms_ctry_id,
+				ms_stg.status,
+				ms_stg.creation_date,
+				ms_stg.modification_date,
+				ms_stg.last_modified_by,
+				ms_stg.active_status
+		   FROM t_inb_milestone_stg2 ms_stg,
+				t_inb_load_shpt_data_gtt2 shpt_data
+		  WHERE     ms_stg.shipment_id = shpt_data.shipment_id
+				AND ms_stg.container_no = shpt_data.container_no
+				AND ms_stg.status = pkg_common_util.v_inb_stg_preprocess_completed;
+
+
+		EXECUTE IMMEDIATE 'SELECT * FROM t_inb_load_ms_gtt2' BULK COLLECT INTO v_loadms_tab;
+
+		 BEGIN
+			FOR idx IN 1 .. v_loadms_tab.COUNT
+			LOOP
+			BEGIN
+			MERGE INTO t_inb_milestone
+					   USING DUAL
+						  ON (shipment_id = v_loadms_tab(idx).shipment_id
+							  AND shp_version = v_loadms_tab(idx).shp_version
+							  AND container_no = v_loadms_tab(idx).container_no
+							  AND milestone_type_code = v_loadms_tab(idx).milestone_type_code
+							  AND active_status = pkg_common_util.v_y_status
+							  )
+				  WHEN MATCHED
+				  THEN
+					 UPDATE SET
+						ms_date_utc= v_loadms_tab (idx).ms_date_utc,
+						--ms_date_local=   v_loadms_tab (idx).ms_date_local,
+						modification_date = SYSDATE,
+						status = pkg_common_util.v_inb_load_milestone_completed,
+						--active_status = pkg_common_util.v_y_status,
+						last_modified_by = v_last_modified_by
+				  WHEN NOT MATCHED
+				  THEN
+				 INSERT                    (ms_id,
+											shpt_id,
+											cont_id,
+											shipment_id,
+											shp_version,
+											container_no,
+											milestone_type_code,
+											ms_type_name,
+											ms_city_code,
+											ms_date_utc,
+											--ms_date_local,
+											ms_ctry_id,
+											status,
+											active_status,
+											creation_date,
+											modification_date,
+											last_modified_by)
+					VALUES (seq_inb_ms_id.NEXTVAL,
+							v_loadms_tab (idx).shpt_id,
+							v_loadms_tab (idx).cont_id,
+							v_loadms_tab (idx).shipment_id,
+							v_loadms_tab (idx).shp_version,
+							v_loadms_tab (idx).container_no,
+							v_loadms_tab (idx).milestone_type_code,
+							v_loadms_tab (idx).ms_type_name,
+							v_loadms_tab (idx).ms_city_code,
+							v_loadms_tab (idx).ms_date_utc,
+							--v_loadms_tab (idx).ms_date_local,
+							v_loadms_tab (idx).ms_ctry_id,
+							pkg_common_util.v_inb_load_milestone_completed,
+							pkg_common_util.v_y_status,
+							SYSDATE,
+							SYSDATE,
+							v_last_modified_by);
+		 EXCEPTION
+			WHEN OTHERS
+			THEN
+
+				  v_err_msg := SQLERRM;
+
+				  -- Updating error status of Milestone Loading in Milestone Staging table */
+				  UPDATE t_inb_milestone_stg2
+					 SET status = pkg_common_util.v_inb_load_milestone_error,
+						 modification_date = SYSDATE,
+						 last_modified_by = v_last_modified_by
+				   WHERE shipment_id = v_loadms_tab(idx).shipment_id
+				   AND   shp_version = v_loadms_tab(idx).shp_version
+				   AND   status = pkg_common_util.v_inb_stg_preprocess_completed;
+
+				  -- Updating error status of Milestone Loading in Shipment Staging table */
+				  UPDATE t_inb_shp_stg2
+					 SET status = pkg_common_util.v_inb_load_milestone_error,
+						 modification_date = SYSDATE,
+						 last_modified_by = v_last_modified_by
+				   WHERE shipment_id = v_loadms_tab (idx).shipment_id
+				   AND   shp_version = v_loadms_tab (idx).shp_version
+					AND   status = pkg_common_util.v_inb_stg_preprocess_completed;
+
+				  --log record into t_fia_error_log table for the failure records
+				  pkg_common_util.pr_error_log (
+					 p_event_id        => v_batch_event_id,
+					 p_shipment_no     => v_loadms_tab (idx).shipment_id,
+					 p_error_type      => pkg_common_util.v_technical_error,
+					 p_error_process   => pkg_common_util.v_inb_shipment_error_process,
+					 p_log_level       => pkg_common_util.v_error_5,
+					 p_log_message     => v_err_msg,
+					 p_created_by      => v_interface_name);
+				 COMMIT;
+				END;
+			   END LOOP;
+
+
+		 END;
+
+		 FORALL idx IN 1 .. v_loadms_tab.COUNT
+			   -- Updating success status of Milestone Loading in Milestone Staging table */
+			UPDATE /*+ NO_INDEX(t1 ,IDX_INB_MS_STG_STATUS) GATHER_PLAN_STATISTICS */
+				  t_inb_milestone_stg2 t1
+			   SET status = pkg_common_util.v_inb_load_milestone_completed,
+				   modification_date = SYSDATE,
+				   last_modified_by = v_last_modified_by
+			 WHERE     shipment_id  = v_loadms_tab (idx).shipment_id
+				   AND container_no = v_loadms_tab (idx).container_no
+				   AND milestone_type_code = v_loadms_tab (idx).milestone_type_code
+				   AND shp_version = v_loadms_tab (idx).shp_version
+				   AND status = pkg_common_util.v_inb_stg_preprocess_completed;
+
+
+			FORALL idx IN 1 .. v_loadms_tab.COUNT
+			-- Updating success status of Milestone Loading in Shipment Staging table */
+			UPDATE /*+ NO_INDEX(t1 ,IDX_INB_SHP_STG_STATUS) GATHER_PLAN_STATISTICS */
+				  t_inb_shp_stg2 t1
+			   SET status = pkg_common_util.v_inb_load_milestone_completed,
+				   modification_date = SYSDATE,
+				   last_modified_by = v_last_modified_by
+			 WHERE     shipment_id = v_loadms_tab (idx).shipment_id
+				 AND   shp_version = v_loadms_tab (idx).shp_version
+				 AND (   (    msg_type = pkg_common_util.v_inb_shipment_msg_type
+										AND t1.status IN
+											   (pkg_common_util.v_inb_load_container_completed,
+												pkg_common_util.v_inb_load_po_completed))
+									OR (    msg_type = pkg_common_util.v_inb_milestone_msg_type
+										AND t1.status =
+											   pkg_common_util.v_inb_stg_preprocess_completed))
+				AND   status = pkg_common_util.v_inb_stg_preprocess_completed							   ;
+
+
+		 COMMIT;
+
+   END pr_load_milestones;
+
+
+   PROCEDURE pr_consolidate_containers
+   IS
+	  /*-------------------------------------------------------------------------------------*
+			   NAME:       PR_CONSOLIDATE_CONTAINERS
+			   PURPOSE:    This procedure is used to load the Consolidated
+						   Container data to FIP main Table
+			   REVISIONS:
+			   VER            DATE                   AUTHOR             DESCRIPTION
+			   ---------  ----------            ---------------     -------------------------
+			   1.0        28/10/2015             Venkata Sudheer       Created this Procedure.
+	  ----------------------------------------------------------------------------------------*/
+	  p_shipment_id             VARCHAR2 (30);
+
+	  TYPE consol_containers IS RECORD
+	 (
+	  CONT_SHP_DATE      DATE,
+	  CONT_ID            INTEGER,
+	  SHPT_ID            INTEGER,
+	  SHIPMENT_ID        VARCHAR2(255 CHAR)      ,
+	  SHP_VERSION        NUMBER,
+	  CONTAINER_NO       VARCHAR2(255 CHAR)      ,
+	  SERVICE_TYPE       VARCHAR2(20 CHAR),
+	  ACTUAL_WEIGHT      NUMBER,
+	  VOLUME             NUMBER,
+	  CONTAINER_TYPE_ID  INTEGER,
+	  SHIPTYPE_ID        INTEGER,
+	  INCOTERM_ID        INTEGER,
+	  STATUS             NUMBER,
+	  ACTIVE_STATUS      VARCHAR2(1 CHAR),
+	  CREATION_DATE      DATE,
+	  MODIFICATION_DATE  DATE,
+	  LAST_MODIFIED_BY   VARCHAR2(255 CHAR)
+	 );
+
+
+	  TYPE consol_containers_tab IS TABLE OF consol_containers;
+
+	  v_consol_containers_tab   consol_containers_tab;
+   BEGIN
+
+		EXECUTE IMMEDIATE 'TRUNCATE TABLE T_INB_LOAD_CONSOL_CONT_GTT2';
+
+		INSERT INTO T_INB_LOAD_CONSOL_CONT_GTT2
+		SELECT /*+ ALL_ROWS */
+			shipment.shipped_date cont_shp_date,
+			container.cont_id,
+			container.shpt_id,
+			container.shipment_id,
+			container.shp_version,
+			container.container_no,
+			container.service_type,
+			container.actual_weight,
+			container.volume,
+			container.container_type_id,
+			container.shiptype_id,
+			container.incoterm_id,
+			container.status,
+			container.active_status,
+			container.creation_date,
+			container.modification_date,
+			container.last_modified_by
+		   FROM t_inb_container container, t_inb_shipment shipment
+		  WHERE     EXISTS
+					   (SELECT shipment_id
+						  FROM t_inb_shp_stg2 shp_stg
+						 WHERE     shp_stg.shipment_id = shipment.shipment_id
+							   AND status IN (pkg_common_util.v_inb_load_container_completed,pkg_common_util.v_inb_load_po_completed,pkg_common_util.v_inb_load_milestone_completed)
+							   AND shipment.shp_version = shp_stg.shp_version
+                               )
+				AND container.shipment_id NOT LIKE
+					   '%' || pkg_common_util.v_inb_shipment_id_spl
+				AND container.STATUS =
+					   pkg_common_util.v_inb_load_container_completed
+				AND container.shpt_id = shipment.shpt_id
+				AND shipment.shp_version = container.shp_version
+				AND container.active_status = pkg_common_util.v_y_status
+				AND shipment.active_status = pkg_common_util.v_y_status;
+
+		EXECUTE IMMEDIATE 'SELECT * FROM T_INB_LOAD_CONSOL_CONT_GTT2' BULK COLLECT INTO v_consol_containers_tab;
+
+		 BEGIN
+			FOR idx IN 1 .. v_consol_containers_tab.COUNT
+			LOOP
+			   BEGIN
+				  MERGE INTO t_inb_consol_container
+					   USING DUAL
+						  ON (    container_no =
+									 v_consol_containers_tab (idx).container_no
+							  AND cont_shp_date =
+									 v_consol_containers_tab (idx).cont_shp_date)
+				  WHEN MATCHED
+				  THEN
+					 UPDATE SET
+						actual_weight =
+							 actual_weight
+						   + v_consol_containers_tab (idx).actual_weight,
+						volume = volume + v_consol_containers_tab (idx).volume,
+						modification_date = SYSDATE
+				  WHEN NOT MATCHED
+				  THEN
+					 INSERT     (cont_shp_date,
+								 container_no,
+								 incoterm_id,
+								 service_type,
+								 container_type,
+								 shiptype_id,
+								 actual_weight,
+								 volume,
+								 active_status,
+								 creation_date,
+								 modification_date,
+								 last_modified_by)
+						 VALUES (
+								   v_consol_containers_tab (idx).cont_shp_date,
+								   v_consol_containers_tab (idx).container_no,
+								   v_consol_containers_tab (idx).incoterm_id,
+								   v_consol_containers_tab (idx).service_type,
+								   (SELECT container_code from T_container
+								   WHERE container_id = v_consol_containers_tab(idx).container_type_id),
+								   v_consol_containers_tab (idx).shiptype_id,
+								   v_consol_containers_tab (idx).actual_weight,
+								   v_consol_containers_tab (idx).volume,
+								   pkg_common_util.v_y_status,
+								   SYSDATE,
+								   SYSDATE,
+								   v_last_modified_by);
+
+				  COMMIT;
+			   EXCEPTION
+				  WHEN OTHERS
+				  THEN
+					 --log record into t_fia_error_log table for the failure records
+					 pkg_common_util.pr_error_log (
+						p_event_id        => v_batch_event_id,
+						p_shipment_no     => v_consol_containers_tab (idx).shipment_id,
+						p_error_type      => pkg_common_util.v_technical_error,
+						p_error_process   => pkg_common_util.v_inb_shipment_error_process,
+						p_log_level       => pkg_common_util.v_error_5,
+						p_log_message     =>    'Error while inserting Consolidated Container data to Main table '
+											 || SUBSTR (SQLERRM, 1, 100),
+						p_created_by      => v_interface_name);
+
+					 -- Updating error status of Container Consolidation
+					 UPDATE t_inb_shp_stg2
+						SET status =
+							   pkg_common_util.v_inb_load_cons_cont_error,
+							modification_date = SYSDATE,
+							last_modified_by = v_last_modified_by
+					  WHERE shipment_id =
+							   v_consol_containers_tab (idx).shipment_id
+					   AND msg_type    = pkg_common_util.v_inb_shipment_msg_type ;
+
+					 UPDATE t_inb_container_stg2
+						SET status =
+							   pkg_common_util.v_inb_load_cons_cont_error,
+							modification_date = SYSDATE,
+							last_modified_by = v_last_modified_by
+					  WHERE container_no =
+							   v_consol_containers_tab (idx).container_no;
+
+					 UPDATE t_inb_shipment
+						SET status =
+							   pkg_common_util.v_inb_load_cons_cont_error,
+							modification_date = SYSDATE,
+							last_modified_by = v_last_modified_by
+					  WHERE shipment_id =
+							   v_consol_containers_tab (idx).shipment_id;
+
+					 UPDATE t_inb_container
+						SET status =
+							   pkg_common_util.v_inb_load_cons_cont_error,
+							modification_date = SYSDATE,
+							last_modified_by = v_last_modified_by
+					  WHERE container_no =
+							   v_consol_containers_tab (idx).container_no;
+			   END;
+			END LOOP;
+		 END;
+   END pr_consolidate_containers;
+
+
+   PROCEDURE pr_consolidate_bl
+   IS
+	  /*---------------------------------------------------------------------------------------------
+			   NAME:       PR_CONSOLIDATE_BL
+			   PURPOSE:    This procedure is used to load the Consolidated BL data to FIP main Table
+			   REVISIONS:
+			   VER            DATE                   AUTHOR             DESCRIPTION
+			   ---------  ----------            ---------------     -------------------------
+			   1.0        28/10/2015             Venkata Sudheer       Created this Procedure.
+	  -----------------------------------------------------------------------------------------------*/
+	  p_shipment_id     VARCHAR2 (30);
+
+	  TYPE consol_bl IS RECORD
+	  (
+		PO_ID                 INTEGER,
+  SHPT_ID               INTEGER,
+  CONT_ID               INTEGER,
+  SHIPMENT_ID           VARCHAR2(255 CHAR)  ,
+  SHP_VERSION           NUMBER,
+  CONTAINER_NO          VARCHAR2(255 CHAR)  ,
+  PO_NO                 VARCHAR2(255 CHAR)  ,
+  CUSTOMER_ORDER_NO     VARCHAR2(30 CHAR)   ,
+  BL_NO                 VARCHAR2(30 CHAR),
+  MCC_FLAG              VARCHAR2(10 CHAR),
+  LEG_INDICATOR         VARCHAR2(10 CHAR),
+  MCC_HUB_CODE          VARCHAR2(20 CHAR),
+  VOLUME                NUMBER,
+  WEIGHT                NUMBER,
+  QTY                   NUMBER,
+  FINAL_DEST_NAME       VARCHAR2(255 CHAR),
+  FINAL_DEST_CITY_CODE  VARCHAR2(20 CHAR),
+  CUSTOMER_CODE         VARCHAR2(50 CHAR),
+  PRODUCT_CODE          VARCHAR2(30 CHAR),
+  FACTORY_ID            INTEGER,
+  DIVISION_ID           VARCHAR2(30 CHAR),
+  ION                   VARCHAR2(30 CHAR),
+  FINAL_DEST_CTRY_ID    INTEGER,
+  INCOTERM_ID           INTEGER,
+  INVOICED_COST         NUMBER,
+  STATUS                NUMBER,
+  ACTIVE_STATUS         VARCHAR2(1 CHAR),
+  CREATION_DATE         DATE,
+  MODIFICATION_DATE     DATE,
+  LAST_MODIFIED_BY      VARCHAR2(255 CHAR)
+  );
+
+
+	  TYPE consol_bl_tab IS TABLE OF consol_bl;
+
+	  v_consol_bl_tab   consol_bl_tab;
+   BEGIN
+	  EXECUTE IMMEDIATE 'TRUNCATE TABLE T_INB_LOAD_CONSOL_BL_GTT2';
+
+		INSERT INTO T_INB_LOAD_CONSOL_BL_GTT2
+		 SELECT /*+ ALL_ROWS */
+					po_id,
+					shpt_id,
+					cont_id,
+					shipment_id,
+					shp_version,
+					container_no,
+					po_no,
+					customer_order_no,
+					bl_no,
+					mcc_flag,
+					leg_indicator,
+					mcc_hub_code,
+					volume,
+					weight,
+					qty,
+					final_dest_name,
+					final_dest_city_code,
+					customer_code,
+					product_code,
+					factory_id,
+					division_id,
+					ion,
+					final_dest_ctry_id,
+					incoterm_id,
+					invoiced_cost,
+					status,
+					active_status,
+					creation_date,
+					modification_date,
+					last_modified_by FROM t_inb_po po
+					WHERE EXISTS ( SELECT shipment_id FROM t_inb_shp_stg2 shp_stg
+								   WHERE  shp_stg.shipment_id = po.shipment_id
+								   AND status IN (pkg_common_util.v_inb_load_container_completed,pkg_common_util.v_inb_load_po_completed,pkg_common_util.v_inb_load_milestone_completed))
+					AND shipment_id NOT LIKE '%'||pkg_common_util.v_inb_shipment_id_spl
+					AND status = pkg_common_util.v_inb_load_po_completed
+					AND active_status = pkg_common_util.v_y_status;
+
+		EXECUTE IMMEDIATE 'SELECT * FROM T_INB_LOAD_CONSOL_BL_GTT2' BULK COLLECT INTO v_consol_bl_tab;
+
+		 BEGIN
+			FOR idx IN 1 .. v_consol_bl_tab.COUNT
+			LOOP
+			   BEGIN
+				  MERGE INTO t_inb_consol_bl
+					   USING DUAL
+						  ON (bl_no = v_consol_bl_tab (idx).bl_no)
+				  WHEN MATCHED
+				  THEN
+					 UPDATE SET
+						weight = weight + v_consol_bl_tab (idx).weight,
+						volume = volume + v_consol_bl_tab (idx).volume,
+						qty = qty + v_consol_bl_tab (idx).qty,
+						modification_date = SYSDATE
+				  WHEN NOT MATCHED
+				  THEN
+					 INSERT     (bl_no,
+								 incoterm_id,
+								 weight,
+								 volume,
+								 qty,
+								 active_status,
+								 creation_date,
+								 modification_date,
+								 last_modified_by)
+						 VALUES (v_consol_bl_tab (idx).bl_no,
+								 v_consol_bl_tab (idx).incoterm_id,
+								 v_consol_bl_tab (idx).weight,
+								 v_consol_bl_tab (idx).volume,
+								 v_consol_bl_tab (idx).qty,
+								 pkg_common_util.v_y_status,
+								 SYSDATE,
+								 SYSDATE,
+								 v_last_modified_by);
+			   EXCEPTION
+				  WHEN OTHERS
+				  THEN
+					 --log record into t_fia_error_log table for the failure records
+					 pkg_common_util.pr_error_log (
+						p_event_id        => v_batch_event_id,
+						p_shipment_no     => v_consol_bl_tab (idx).shipment_id,
+						p_error_type      => pkg_common_util.v_technical_error,
+						p_error_process   => pkg_common_util.v_inb_shipment_error_process,
+						p_log_level       => pkg_common_util.v_error_5,
+						p_log_message     =>    'Error while inserting Consolidated BL data to Main table '
+											 || SUBSTR (SQLERRM, 1, 100),
+						p_created_by      => v_interface_name);
+
+					 -- Updating error status of Container Consolidation
+					 UPDATE t_inb_shp_stg2
+						SET status = pkg_common_util.v_inb_load_cons_bl_error,
+							modification_date = SYSDATE,
+							last_modified_by = v_last_modified_by
+					  WHERE shipment_id = v_consol_bl_tab (idx).shipment_id
+					  AND msg_type    = pkg_common_util.v_inb_shipment_msg_type;
+
+					 UPDATE t_inb_po_stg2
+						SET status = pkg_common_util.v_inb_load_cons_bl_error,
+							modification_date = SYSDATE,
+							last_modified_by = v_last_modified_by
+					  WHERE bl_no = v_consol_bl_tab (idx).bl_no;
+
+					 UPDATE t_inb_shipment
+						SET status = pkg_common_util.v_inb_load_cons_bl_error,
+							modification_date = SYSDATE,
+							last_modified_by = v_last_modified_by
+					  WHERE shipment_id = v_consol_bl_tab (idx).shipment_id;
+
+					 UPDATE t_inb_po
+						SET status = pkg_common_util.v_inb_load_cons_bl_error,
+							modification_date = SYSDATE,
+							last_modified_by = v_last_modified_by
+					  WHERE bl_no = v_consol_bl_tab (idx).bl_no;
+			   END;
+			END LOOP;
+
+			COMMIT;
+		 END;
+
+   END pr_consolidate_bl;
+
+   PROCEDURE pr_load_shipments
+   IS
+	  /*---------------------------------------------------------------------------------------
+			   NAME:       PR_LOAD_SHIPMENTS
+			   PURPOSE:    This procedure is used to load the Shipment data
+						   from Staging tables to FIP main Tables
+			   REVISIONS:
+			   VER            DATE                   AUTHOR             DESCRIPTION
+			   ---------  ----------            ---------------     -------------------------
+			   1.0        04/03/2022             Udayasree       Created this Procedure.
+	  -----------------------------------------------------------------------------------------*/
+	  /* Collection of the Duplicate ShipmentIds */
+		TYPE dup_shipments IS RECORD
+		(
+		shipment_id t_inb_shipment.shipment_id%TYPE,
+		shp_version t_inb_shipment.shp_version%TYPE,
+		msg_type t_inb_shp_stg2.msg_type%TYPE
+		);
+
+	   TYPE dup_shipments_tab IS TABLE OF dup_shipments;
+
+	  v_dup_shipments_tab           dup_shipments_tab;
+	  v_dup_shipments_status        dup_shipments_tab;
+
+	  /* Collection of already existing ShipmentIDs but with different Outbound File generation Count */
+
+	  CURSOR updt_shipments
+	  IS
+		 SELECT /*+ ALL_ROWS */
+			   *
+		   FROM t_inb_shp_stg2 shp_stg
+		  WHERE     status = pkg_common_util.v_inb_stg_preprocess_completed
+				AND msg_type = pkg_common_util.v_inb_shipment_msg_type
+				AND EXISTS
+					   (SELECT *
+						  FROM t_inb_shipment shipment
+						 WHERE     shipment.shipment_id = shp_stg.shipment_id
+							   AND shipment.shp_version < shp_stg.shp_version
+                               );
+
+	  TYPE updt_shipments_tab IS TABLE OF updt_shipments%ROWTYPE
+		 INDEX BY PLS_INTEGER;
+
+	  v_updt_shipments_tab          updt_shipments_tab;
+
+	  CURSOR mcc_container_data
+	  IS
+	  SELECT shipment_id , container_no , shp_version
+	  FROM  t_inb_container_stg2 cont_stg
+	  WHERE EXISTS
+					   (SELECT *
+						  FROM t_inb_shp_stg2 shp_stg
+						 WHERE     shp_stg.shipment_id = cont_stg.shipment_id
+							   AND shp_stg.shp_version = cont_stg.shp_version
+							   AND msg_type = pkg_common_util.v_inb_shipment_msg_type
+							   AND shp_stg.status   = pkg_common_util.v_inb_stg_preprocess_completed)
+	  AND status   = pkg_common_util.v_inb_stg_preprocess_completed
+	  AND cont_stg.shiptype_id =
+					   (SELECT shiptype_id
+						  FROM t_shiptype ts
+						 WHERE     ts.shiptype_code = pkg_common_util.v_inb_shiptype_code_mcc
+							   AND ts.shiptype_id = cont_stg.shiptype_id);
+
+
+	  /* Collection of Shipments which are matching with BLNo and ContainerNo */
+	  CURSOR comasn_match ( v_shipment_id VARCHAR2, v_container_no VARCHAR2, v_shp_version NUMBER)
+	  IS
+	  SELECT DISTINCT SHIPMENT_ID , SHP_VERSION
+		FROM t_inb_po_stg2 po_stg
+		WHERE container_no = v_container_no
+		AND   shipment_id  = v_shipment_id
+		AND   shp_version  = v_shp_version
+		AND   status       = pkg_common_util.v_inb_stg_preprocess_completed
+		AND   EXISTS ( SELECT * FROM t_inb_po po
+					   WHERE po.bl_no = po_stg.bl_no
+					   AND   po.container_no = po_stg.container_no
+					   AND   po.active_status = pkg_common_util.v_y_status );
+
+	  TYPE comasn_match_tab IS TABLE OF comasn_match%ROWTYPE
+		 INDEX BY PLS_INTEGER;
+
+	  v_comasn_match_tab            comasn_match_tab;
+
+	  /* Collection of Old ShipmentIDs which are matching with BLNo and ContainerNo for making the entries inactive */
+	  CURSOR comasn_inactive ( v_shipment_id VARCHAR2, v_container_no VARCHAR2, v_shp_version NUMBER)
+	  IS
+		 SELECT DISTINCT po.shipment_id shipment_id_old,po.shp_version old_ship_version, po_stg.SHIPMENT_ID shipment_id_new,
+				po_stg.shp_version new_ship_version
+		   FROM t_inb_po po,
+				t_inb_po_stg2 po_stg
+		  WHERE     po_stg.shipment_id  =  v_shipment_id
+				AND po_stg.container_no =  v_container_no
+				AND po_stg.bl_no = po.bl_no
+				AND po_stg.container_no = po.container_no
+				AND po.active_status = pkg_common_util.v_y_status
+				AND EXISTS
+					   (SELECT *
+						  FROM t_inb_shipment shipment
+						 WHERE     shipment.shipment_id = po_stg.shipment_id
+							   AND status =
+									  pkg_common_util.v_inb_load_shipment_completed)
+				AND po.shipment_id NOT LIKE
+					   '%' || pkg_common_util.v_inb_shipment_id_spl
+				AND po.shipment_id <> po_stg.shipment_id;
+
+
+
+	  TYPE comasn_inactive_tab IS TABLE OF comasn_inactive%ROWTYPE
+		 INDEX BY PLS_INTEGER;
+
+	  v_comasn_inactive_tab         comasn_inactive_tab;
+
+	  /* Collection of Shipment data for loading to main tables */
+	  CURSOR shipments_to_load
+	  IS
+		 SELECT /*+ ALL_ROWS */
+			   *
+		   FROM t_inb_shp_stg2 shp_stg
+		  WHERE   /*(shipment_id ,event_datetime)
+                    IN (select shipment_id,max(event_datetime) 
+                        from t_inb_shp_stg2 where status = pkg_common_util.v_inb_stg_preprocess_completed
+				AND msg_type = pkg_common_util.v_inb_shipment_msg_type
+                        group by shipment_id) AND */
+                status = pkg_common_util.v_inb_stg_preprocess_completed
+				AND msg_type = pkg_common_util.v_inb_shipment_msg_type;
+
+	  TYPE shipments_to_load_tab IS TABLE OF shipments_to_load%ROWTYPE
+		 INDEX BY PLS_INTEGER;
+
+	  v_shipments_to_load_tab       shipments_to_load_tab;
+
+	  /* Collection of data to update final status of loading */
+	  CURSOR shipments_status_updt
+	  IS
+		 SELECT shipment_id , shp_version
+		   FROM t_inb_shp_stg2 shp_stg
+		   WHERE ((    msg_type = pkg_common_util.v_inb_shipment_msg_type AND shp_stg.status IN ( pkg_common_util.v_inb_load_po_completed ,pkg_common_util.v_inb_load_milestone_completed) )
+			  OR (     msg_type = pkg_common_util.v_inb_milestone_msg_type AND shp_stg.status =pkg_common_util.v_inb_load_milestone_completed ) );
+
+
+	  TYPE shipments_status_updt_tab
+		 IS TABLE OF shipments_status_updt%ROWTYPE
+		 INDEX BY PLS_INTEGER;
+
+	  v_shipments_status_updt_tab   shipments_status_updt_tab;
+   BEGIN
+	  /* ------------------------ Recording Event Details -----------------------------*/
+
+	  v_batch_procedure_name := 'PR_LOAD_SHIPMENTS';
+	  v_b_no_of_rec_proces := 0;
+	  v_job_id := v_process_id;
+	  v_batch_event_id := sq_event_id.NEXTVAL;
+	  v_last_modified_by := pkg_common_util.v_inb_shipment_modified;
+
+	  pkg_common_util.pr_event_log (
+		 p_event_id           => v_batch_event_id,
+		 p_process_id         => v_job_id,
+		 p_proc_name          => v_batch_procedure_name,
+		 p_no_of_rec_proce    => v_b_no_of_rec_proces,
+		 p_status             => pkg_common_util.v_status_start,
+		 p_process_name       => v_interface_name,
+		 p_last_modified_by   => v_last_modified_by);
+
+	 /* --------------- Load all the shipments which are not duplicate and not having COMASN match ----------- */
+
+	  BEGIN
+
+		 OPEN shipments_to_load;
+
+		 LOOP
+			FETCH shipments_to_load
+			   BULK COLLECT INTO v_shipments_to_load_tab
+			   LIMIT pkg_common_util.v_inb_batch_size;
+
+			EXIT WHEN v_shipments_to_load_tab.COUNT = 0;
+
+			BEGIN
+			   /* Insert Active entry in Shipment Main Table */
+	--update active status as N in shipments which are having the shipment id is same and event_date time is than entry in main shipments table	and add active_status flag as well in all shipments conditions	  
+			--   FORALL idx IN 1 .. v_shipments_to_load_tab.COUNT
+			--	 SAVE EXCEPTIONS
+
+            update t_inb_shp_stg2 t set active_status='N' ,status=pkg_common_util.v_inb_stg_preprocess_duplicate where exists
+            (select stg.shipment_id from t_inb_shipment stg where stg.shipment_id=t.shipment_id and stg.shp_version=t.shp_version and to_utc_timestamp_tz(t.event_datetime) < to_utc_timestamp_tz(stg.event_datetime))
+            and t.status = pkg_common_util.v_inb_stg_preprocess_completed;
+            commit; 
+
+              /*  merge into t_inb_shipment t
+                 using ( SELECT 
+			   *
+		   FROM t_inb_shp_stg2 shp_stg
+		  WHERE   (shipment_id ,event_datetime)
+                    IN (select shipment_id,max(event_datetime) 
+                        from t_inb_shp_stg2 where status = pkg_common_util.v_inb_stg_preprocess_completed
+				AND msg_type = pkg_common_util.v_inb_shipment_msg_type
+                        group by shipment_id)
+                AND status = pkg_common_util.v_inb_stg_preprocess_completed
+				AND msg_type = pkg_common_util.v_inb_shipment_msg_type
+                and shp_stg.active_status <> pkg_common_util.v_n_status) stg
+                 on(t.SHIPMENT_ID=stg.shipment_id)
+                 when matched then
+                 update set t.forwarder_id=stg.forwarder_id,t.origin_city_id=stg.origin_city_id,t.pol_city_id=stg.pol_city_id,
+                 t.pod_city_id=stg.pod_city_id,t.bl_dest_ctry_id=stg.bl_dest_ctry_id,t.ship_mode_id=stg.ship_mode_id,
+                 t.est_depar_date=stg.est_depar_date,t.shipped_date=stg.shipped_date,t.incoterm_id=stg.incoterm_id,
+                 t.creation_date=sysdate,t.modification_date=sysdate,t.last_modified_by=v_last_modified_by,
+                 t.est_pod_date=stg.est_pod_date,t.event_datetime=stg.event_datetime
+                 when not matched then */
+				  INSERT INTO t_inb_shipment (shpt_id,
+											  shipment_id,
+											  shp_version,
+											  forwarder_id,
+											  origin_city_id,
+											  pol_city_id,
+											  pod_city_id,
+											  bl_dest_city_id,
+											  asn_file_name,
+											  carrier_id,
+											  origin_ctry_id,
+											  pol_ctry_id,
+											  pod_ctry_id,
+											  bl_dest_ctry_id,
+											  status,
+											  active_status,
+											  ship_mode_id,
+											  est_depar_date,
+											  shipped_date,
+											  incoterm_id,
+											  creation_date,
+											  modification_date,
+											  last_modified_by,
+											  est_pod_date--,
+											  --sail_type_id
+                                              ,EVENT_DATETIME
+                                              ,container_per_asn
+                                              ,job_id
+											  )
+					 --  VALUES (
+				SELECT			 seq_inb_shpt_id.NEXTVAL,
+								 stg.shipment_id,
+								 stg.shp_version,
+								 stg.forwarder_id,
+								 stg.origin_city_id,
+								 stg.pol_city_id,
+								 stg.pod_city_id,
+								 stg.bl_dest_city_id,
+								 stg.asn_file_name,
+								 stg.carrier_id,
+								 stg.origin_ctry_id,
+							     stg.pol_ctry_id,
+								 stg.pod_ctry_id,
+								 stg.bl_dest_ctry_id,
+								 pkg_common_util.v_inb_load_shipment_completed,
+								 pkg_common_util.v_y_status,
+								 stg.ship_mode_id,
+								 stg.est_depar_date,
+								 stg.shipped_date,
+								 stg.incoterm_id,
+								 SYSDATE,
+								 SYSDATE,
+								 v_last_modified_by,
+								 stg.est_pod_date--,
+								-- v_shipments_to_load_tab (idx).sail_type_id
+                                ,stg.EVENT_DATETIME
+                                ,stg.container_per_asn
+                                ,v_shp_job_id  
+								-- );
+                            FROM t_inb_shp_stg2 stg
+                            WHERE   status = pkg_common_util.v_inb_stg_preprocess_completed
+                            AND msg_type = pkg_common_util.v_inb_shipment_msg_type
+                            AND NVL(stg.active_status,' ') <> pkg_common_util.v_n_status;
+commit;
+   /*  merge into t_inb_shipment t
+                 using DUAL
+                  on(t.SHIPMENT_ID=v_shipments_to_load_tab.shipment_id)
+                  when matched then
+                 update set t.origin_city_id=v_shipments_to_load_tab.origin_city_id
+                 when not matched then
+				  INSERT (t.shpt_id,
+											  shipment_id,
+											  shp_version,
+											  forwarder_id,
+											  origin_city_id,
+											  pol_city_id,
+											  pod_city_id,
+											  bl_dest_city_id,
+											  asn_file_name,
+											  carrier_id,
+											  origin_ctry_id,
+											  pol_ctry_id,
+											  pod_ctry_id,
+											  bl_dest_ctry_id,
+											  status,
+											  active_status,
+											  ship_mode_id,
+											  est_depar_date,
+											  shipped_date,
+											  incoterm_id,
+											  creation_date,
+											  modification_date,
+											  last_modified_by,
+											  est_pod_date--,
+											  --sail_type_id
+                                              ,job_id
+											  )
+					   VALUES (
+                       seq_inb_shpt_id.NEXTVAL,
+								 v_shipments_to_load_tab (idx).shipment_id,
+								 v_shipments_to_load_tab (idx).shp_version,
+								 v_shipments_to_load_tab (idx).forwarder_id,
+								 v_shipments_to_load_tab (idx).origin_city_id,
+								 v_shipments_to_load_tab (idx).pol_city_id,
+								 v_shipments_to_load_tab (idx).pod_city_id,
+								 v_shipments_to_load_tab (idx).bl_dest_city_id,
+								 v_shipments_to_load_tab (idx).asn_file_name,
+								 v_shipments_to_load_tab (idx).carrier_id,
+								 v_shipments_to_load_tab (idx).origin_ctry_id,
+								 v_shipments_to_load_tab (idx).pol_ctry_id,
+								 v_shipments_to_load_tab (idx).pod_ctry_id,
+								 v_shipments_to_load_tab (idx).bl_dest_ctry_id,
+								 pkg_common_util.v_inb_load_shipment_completed,
+								 pkg_common_util.v_y_status,
+								 v_shipments_to_load_tab (idx).ship_mode_id,
+								 v_shipments_to_load_tab (idx).est_depar_date,
+								 v_shipments_to_load_tab (idx).shipped_date,
+								 v_shipments_to_load_tab (idx).incoterm_id,
+								 SYSDATE,
+								 SYSDATE,
+								 v_last_modified_by,
+								 v_shipments_to_load_tab (idx).est_pod_date--,
+								-- v_shipments_to_load_tab (idx).sail_type_id
+                                 ,v_shp_job_id
+								 );*/
+
+			EXCEPTION
+			   WHEN OTHERS
+			   THEN
+				  FOR ind IN 1 .. SQL%BULK_EXCEPTIONS.COUNT
+				  LOOP
+					 v_idx := SQL%BULK_EXCEPTIONS (ind).ERROR_INDEX;
+					 v_errno := SQL%BULK_EXCEPTIONS (ind).ERROR_CODE;
+					 v_err_msg := SQLERRM (-v_errno);
+
+					 -- Updating error status of Shipment Loading
+					 UPDATE t_inb_shp_stg2
+						SET status = pkg_common_util.v_inb_load_shipment_error,
+							modification_date = SYSDATE,
+							last_modified_by = v_last_modified_by
+					  WHERE shipment_id =
+							   v_shipments_to_load_tab (v_idx).shipment_id
+							AND event_datetime = v_shipments_to_load_tab (v_idx).event_datetime   ;
+
+					 --log record into t_fia_error_log table for the failure records
+					 pkg_common_util.pr_error_log (
+						p_event_id        => v_batch_event_id,
+						p_shipment_no     => v_shipments_to_load_tab (v_idx).shipment_id,
+						p_error_type      => pkg_common_util.v_technical_error,
+						p_error_process   => pkg_common_util.v_inb_shipment_error_process,
+						p_log_level       => pkg_common_util.v_error_5,
+						p_log_message     => v_err_msg,
+						p_created_by      => v_interface_name);
+				  END LOOP;
+
+				  COMMIT;
+			END;
+
+			FORALL idx IN 1 .. v_shipments_to_load_tab.COUNT SAVE EXCEPTIONS
+			UPDATE t_inb_shp_stg2
+						SET status = pkg_common_util.v_inb_load_shipment_completed
+			WHERE shipment_id = v_shipments_to_load_tab (idx).shipment_id
+			  AND shp_version = v_shipments_to_load_tab (idx).shp_version
+			  AND status = pkg_common_util.v_inb_stg_preprocess_completed
+			  AND msg_type = pkg_common_util.v_inb_shipment_msg_type;
+
+
+		 END LOOP;
+	  END;
+
+	  /* --------------- Load all the Containers data for which Shipments are not duplicate and not having COMASN match ----------- */
+	  pr_load_containers;
+
+	  /* --------------- Consolidate Containers with Comasn1 and Comasn2 ----------- */
+	  pr_consolidate_containers;
+
+	  /* --------------- Load all the PO Data for which Shipments are not duplicate and not having COMASN match ----------- */
+	  pr_load_po;
+
+	  /* --------------- Consolidate BLs  with Comasn1 and Comasn2 ----------- */
+	  pr_consolidate_bl;
+
+
+	  /* --------------- Load all the Milestone Data for which Shipments are not duplicate and not having COMASN match ----------- */
+	  pr_load_milestones;
+
+
+	  /* -------------- Updating the Final Status to Main Tables and Staging Tables ------------ */
+	   v_no_of_rec_proces := 0 ;
+	   OPEN shipments_status_updt;
+
+	   LOOP
+	   FETCH shipments_status_updt BULK COLLECT INTO v_shipments_status_updt_tab
+	   LIMIT 100;
+
+	   EXIT WHEN v_shipments_status_updt_tab.COUNT = 0;
+	   BEGIN
+
+      /*Updating active_status in Main tables*/
+
+      FORALL idx IN 1 .. v_shipments_status_updt_tab.COUNT
+	  UPDATE t_inb_shipment shp
+      SET active_status= CASE WHEN (SELECT  MAX(Shp_version) FROM t_inb_shipment shp2 WHERE shp2.Shipment_id=shp.Shipment_id) = shp.Shp_version THEN 'Y' ELSE 'N' END
+	  WHERE (shipment_id = v_shipments_status_updt_tab(idx).shipment_id OR shipment_id = v_shipments_status_updt_tab(idx).shipment_id||pkg_common_util.v_inb_shipment_id_spl)
+      AND shipment_id = (SELECT DISTINCT shipment_id FROM t_inb_shipment WHERE status = pkg_common_util.v_inb_load_shipment_completed);
+
+      FORALL idx IN 1 .. v_shipments_status_updt_tab.COUNT
+	  UPDATE t_inb_container cont
+      SET active_status= CASE WHEN (SELECT  MAX(Shp_version) FROM t_inb_shipment shp2 WHERE shp2.Shipment_id=cont.Shipment_id)  = cont.Shp_version THEN 'Y' ELSE 'N' END
+	  WHERE (shipment_id = v_shipments_status_updt_tab(idx).shipment_id OR shipment_id = v_shipments_status_updt_tab(idx).shipment_id||pkg_common_util.v_inb_shipment_id_spl)
+      AND shipment_id = (SELECT DISTINCT shipment_id FROM t_inb_container WHERE status = pkg_common_util.v_inb_load_container_completed);
+
+      FORALL idx IN 1 .. v_shipments_status_updt_tab.COUNT
+	  UPDATE t_inb_po po
+      SET active_status= CASE WHEN (SELECT  MAX(Shp_version) FROM t_inb_shipment shp2 WHERE shp2.Shipment_id=po.Shipment_id) = po.Shp_version THEN 'Y' ELSE 'N' END
+	  WHERE (shipment_id = v_shipments_status_updt_tab(idx).shipment_id OR shipment_id = v_shipments_status_updt_tab(idx).shipment_id||pkg_common_util.v_inb_shipment_id_spl)
+      AND shipment_id = (SELECT DISTINCT shipment_id FROM t_inb_po WHERE status = pkg_common_util.v_inb_load_po_completed);
+
+      FORALL idx IN 1 .. v_shipments_status_updt_tab.COUNT
+	  UPDATE t_inb_milestone Mils
+      SET active_status= CASE WHEN (SELECT  MAX(Shp_version) FROM t_inb_shipment shp2 WHERE shp2.Shipment_id=Mils.Shipment_id) = Mils.Shp_version THEN 'Y' ELSE 'N' END
+	  WHERE (shipment_id = v_shipments_status_updt_tab(idx).shipment_id OR shipment_id = v_shipments_status_updt_tab(idx).shipment_id||pkg_common_util.v_inb_shipment_id_spl)
+      AND shipment_id = (SELECT DISTINCT shipment_id FROM t_inb_milestone WHERE status = pkg_common_util.v_inb_load_milestone_completed);
+
+	  /* Updating the success status in Staging and Main tables for all the successful records*/
+
+	  FORALL idx IN 1 .. v_shipments_status_updt_tab.COUNT SAVE EXCEPTIONS
+	  UPDATE /*+ NO_INDEX(shp_stg  ,IDX_INB_SHP_STG_STATUS) GATHER_PLAN_STATISTICS */
+			 t_inb_shp_stg2 shp_stg
+		 SET status = pkg_common_util.v_inb_load_Shipment_Loaded,
+			 modification_date = SYSDATE,
+			 last_modified_by = v_last_modified_by
+	   WHERE shipment_id = v_shipments_status_updt_tab(idx).shipment_id
+	   AND   shp_version = v_shipments_status_updt_tab(idx).shp_version
+	   AND 	 status IN (pkg_common_util.v_inb_load_po_completed ,pkg_common_util.v_inb_load_milestone_completed,
+	   pkg_common_util.v_inb_load_milestone_completed);
+
+
+	 FOR i IN 1 .. v_shipments_status_updt_tab.COUNT
+	 LOOP
+		-- count no.of records successfully that are successfully completed Shipment Loading
+		v_no_of_rec_proces :=
+		   v_no_of_rec_proces + SQL%BULK_ROWCOUNT (i);
+	 END LOOP;
+
+	  FORALL idx IN 1 .. v_shipments_status_updt_tab.COUNT
+	  UPDATE /*+ NO_INDEX(shipment ,IDX_INB_SHP_STATUS) GATHER_PLAN_STATISTICS */
+			t_inb_shipment shipment
+		 SET status = pkg_common_util.v_inb_load_Shipment_Loaded,
+			 modification_date = SYSDATE,
+			 last_modified_by = v_last_modified_by
+	  WHERE (shipment_id = v_shipments_status_updt_tab(idx).shipment_id OR shipment_id = v_shipments_status_updt_tab(idx).shipment_id||pkg_common_util.v_inb_shipment_id_spl)
+	  AND   shp_version = v_shipments_status_updt_tab(idx).shp_version
+	  AND   status      = pkg_common_util.v_inb_load_shipment_completed;
+
+	  FORALL idx IN 1 .. v_shipments_status_updt_tab.COUNT
+	  UPDATE /*+ NO_INDEX(cont_stg ,IDX_INB_CONT_STG_STATUS) GATHER_PLAN_STATISTICS */
+			t_inb_container_stg2 cont_stg
+		 SET status = pkg_common_util.v_inb_load_Shipment_Loaded,
+			 modification_date = SYSDATE,
+			 last_modified_by = v_last_modified_by
+	  WHERE  shipment_id = v_shipments_status_updt_tab(idx).shipment_id
+	  AND    shp_version = v_shipments_status_updt_tab(idx).shp_version
+	  AND    status      = pkg_common_util.v_inb_load_container_completed;
+
+	  FORALL idx IN 1 .. v_shipments_status_updt_tab.COUNT
+	  UPDATE /*+ NO_INDEX(container ,IDX_INB_CONT_STATUS) GATHER_PLAN_STATISTICS */
+			t_inb_container container
+		 SET status = pkg_common_util.v_inb_load_Shipment_Loaded,
+			 modification_date = SYSDATE,
+			 last_modified_by = v_last_modified_by
+	  WHERE (shipment_id = v_shipments_status_updt_tab(idx).shipment_id OR shipment_id = v_shipments_status_updt_tab(idx).shipment_id||pkg_common_util.v_inb_shipment_id_spl)
+	  AND    shp_version = v_shipments_status_updt_tab(idx).shp_version
+	  AND    status      = pkg_common_util.v_inb_load_container_completed;
+
+	  FORALL idx IN 1 .. v_shipments_status_updt_tab.COUNT
+	  UPDATE /*+ NO_INDEX(po_stg ,IDX_INB_PO_STG_STATUS) GATHER_PLAN_STATISTICS */
+			t_inb_po_stg2 po_stg
+		 SET status = pkg_common_util.v_inb_load_Shipment_Loaded,
+			 modification_date = SYSDATE,
+			 last_modified_by = v_last_modified_by
+	  WHERE  shipment_id = v_shipments_status_updt_tab(idx).shipment_id
+	  AND    shp_version = v_shipments_status_updt_tab(idx).shp_version
+	  AND    status      = pkg_common_util.v_inb_load_po_completed;
+
+
+	  FORALL idx IN 1 .. v_shipments_status_updt_tab.COUNT
+	  UPDATE /*+ NO_INDEX(po ,IDX_INB_PO_STATUS) GATHER_PLAN_STATISTICS */
+			t_inb_po po
+		 SET status = pkg_common_util.v_inb_load_Shipment_Loaded,
+			 modification_date = SYSDATE,
+			 last_modified_by = v_last_modified_by
+	  WHERE (shipment_id = v_shipments_status_updt_tab(idx).shipment_id OR shipment_id = v_shipments_status_updt_tab(idx).shipment_id||pkg_common_util.v_inb_shipment_id_spl)
+	  AND    shp_version = v_shipments_status_updt_tab(idx).shp_version
+	  AND    status      = pkg_common_util.v_inb_load_po_completed;
+
+	  FORALL idx IN 1 .. v_shipments_status_updt_tab.COUNT
+	  UPDATE /*+ NO_INDEX(ms_stg ,IDX_INB_MS_STG_STATUS) GATHER_PLAN_STATISTICS */
+			t_inb_milestone_stg2 ms_stg
+		 SET status = pkg_common_util.v_inb_load_Shipment_Loaded,
+			 modification_date = SYSDATE,
+			 last_modified_by = v_last_modified_by
+	  WHERE  shipment_id = v_shipments_status_updt_tab(idx).shipment_id
+	  AND    shp_version = v_shipments_status_updt_tab(idx).shp_version
+	  AND    status      = pkg_common_util.v_inb_load_milestone_completed;
+
+	  FORALL idx IN 1 .. v_shipments_status_updt_tab.COUNT
+	  UPDATE /*+ NO_INDEX(milestone ,IDX_INB_MLSTN_STATUS) GATHER_PLAN_STATISTICS */
+			t_inb_milestone milestone
+		 SET status = pkg_common_util.v_inb_load_Shipment_Loaded,
+			 modification_date = SYSDATE,
+			 last_modified_by = v_last_modified_by
+	  WHERE (shipment_id = v_shipments_status_updt_tab(idx).shipment_id OR shipment_id = v_shipments_status_updt_tab(idx).shipment_id||pkg_common_util.v_inb_shipment_id_spl)
+	  AND    shp_version = v_shipments_status_updt_tab(idx).shp_version
+	  AND    status      = pkg_common_util.v_inb_load_milestone_completed;
+
+	  COMMIT;
+
+	  END;
+	  END LOOP;
+
+	  -- Updating the event as completed
+	  pkg_common_util.pr_event_log (
+		 p_event_id           => v_batch_event_id,
+		 p_process_id         => v_job_id,
+		 p_proc_name          => v_batch_procedure_name,
+		 p_no_of_rec_proce    => v_no_of_rec_proces,
+		 p_status             => pkg_common_util.v_status_end,
+		 p_process_name       => v_interface_name,
+		 p_last_modified_by   => v_last_modified_by);
+   EXCEPTION
+	  WHEN OTHERS
+	  THEN
+		 --log record into t_fia_error_log table for the failure records
+		 pkg_common_util.pr_error_log (
+			p_event_id        => v_batch_event_id,
+			p_error_type      => pkg_common_util.v_technical_error,
+			p_error_process   => pkg_common_util.v_inb_shipment_error_process,
+			p_log_level       => pkg_common_util.v_error_5,
+			p_log_message     => SUBSTR (SQLERRM, 1, 100),
+			p_created_by      => v_interface_name);
+		 -- Updating the event as completed
+		 pkg_common_util.pr_event_log (
+			p_event_id           => v_batch_event_id,
+			p_process_id         => v_job_id,
+			p_proc_name          => v_batch_procedure_name,
+			p_no_of_rec_proce    => 0,
+			p_status             => pkg_common_util.v_status_error,
+			p_error_message      => SQLERRM,
+			p_process_name       => v_interface_name,
+			p_last_modified_by   => v_last_modified_by);
+   END pr_load_shipments;
+
+   PROCEDURE pr_shipment_process_controller
+   IS
+   /*-----------------------------------------------------------------------------------
+			NAME:       PR_SHIPMENT_PROCESS_CONTROLLER
+			PURPOSE:    This procedure is used to perform
+						Pre Processing and Loading of Shipment Inbound Data
+			REVISIONS:
+			VER            DATE                   AUTHOR             DESCRIPTION
+			---------  ----------            ---------------     -------------------------
+			1.0        04/03/2022                Udayasree       Created this Procedure
+   -----------------------------------------------------------------------------------------*/
+   BEGIN
+	  v_procedure_name := 'PR_SHIPMENT_PROCESS_CONTROLLER';
+	  v_event_id := sq_event_id.NEXTVAL;
+	  v_process_id := sq_job_id.NEXTVAL;
+      v_shp_job_id :=SHP_JOB_SEQ.NEXTVAL;
+
+
+	  -- Get status of Job
+	  v_status_flag :=
+		 pkg_common_util.fn_check_job (
+			pkg_common_util.v_inb_ship_comasn_job_id);
+	  -- Get enable flag of Job
+	  v_enable_flag :=
+		 pkg_common_util.fn_enable_flag (
+			pkg_common_util.v_inb_ship_comasn_job_id);
+
+	  -- If enable_flag is Y and current_status is N , then load shipments into Final tables
+	  IF v_status_flag = pkg_common_util.v_n_status
+	  THEN
+		 IF v_enable_flag = pkg_common_util.v_y_status
+		 THEN
+			--This will mark the job status to Y before start
+			pkg_common_util.pr_update_start_t_job (
+			   pkg_common_util.v_inb_ship_comasn_job_id,
+			   pkg_common_util.v_y_status);
+
+			-- Get the count from Shipment stg table
+			SELECT COUNT (*)
+			  INTO v_count
+			  FROM t_inb_shp_stg2
+			 WHERE status = pkg_common_util.v_inb_stg_preprocess_staging;
+
+			-- If count is 0, no records exists to load from stg to main tables
+			IF v_count = 0
+			THEN
+
+			   -- if no shipments available to process, log the event in t_fia_event_log table
+			   pkg_common_util.pr_event_log (
+				  p_event_id          => v_event_id,
+				  p_process_id        => v_process_id,
+				  p_proc_name         => v_procedure_name,
+				  p_no_of_rec_proce   => 0,
+				  p_status            => pkg_common_util.v_no_records_to_process,
+				  p_process_name      => v_interface_name);
+			ELSE
+
+			   -- log event into t_fia_event_log table with Started status
+			   pkg_common_util.pr_event_log (
+				  p_event_id          => v_event_id,
+				  p_process_id        => v_process_id,
+				  p_proc_name         => v_procedure_name,
+				  p_no_of_rec_proce   => v_count,
+				  p_status            => pkg_common_util.v_status_start,
+				  p_process_name      => v_interface_name);
+
+
+             /*Based on Message ID Updating the shp_version Column */
+
+            FOR idx IN (SELECT ROWID, shipment_id, message_id FROM t_inb_shp_Stg2  WHERE  status = pkg_common_util.v_inb_stg_preprocess_staging ORDER BY message_id) 
+            LOOP
+            UPDATE t_inb_shp_Stg2 SET shp_version = 
+            (
+            SELECT Rev_no+1 FROM(SELECT Shipment_id, MAX(NVL(shp_version,0))  AS Rev_no 
+            FROM t_inb_shp_Stg2 
+            WHERE  Shipment_id=idx.Shipment_id Group BY Shipment_id) 
+            )
+            WHERE Shipment_id=idx.Shipment_id AND message_id=idx.message_id AND rowid=idx.rowid
+            AND shp_version IS NULL
+            AND status = pkg_common_util.v_inb_stg_preprocess_staging;
+            END LOOP;
+
+            --- Updating SHP version  for t_inb_container_Stg2 staging table
+
+            UPDATE t_inb_container_Stg2 stg 
+            SET stg.shp_version= (SELECT shp_version FROM t_inb_shp_Stg2  WHERE Shipment_id=stg.Shipment_id AND Message_Id=stg.Message_Id)
+            WHERE shp_version IS NULL
+            AND status = pkg_common_util.v_inb_stg_preprocess_staging;
+
+           --- Updating SHP version  for t_inb_po_Stg2 staging table
+
+            UPDATE t_inb_po_Stg2 stg 
+            SET stg.shp_version= (SELECT shp_version FROM t_inb_shp_Stg2  WHERE Shipment_id=stg.Shipment_id AND Message_Id=stg.Message_Id)
+            WHERE shp_version IS NULL
+            AND status = pkg_common_util.v_inb_stg_preprocess_staging;
+
+            --- Updating SHP version  for t_inb_milestone_Stg2 staging table
+
+            UPDATE t_inb_milestone_Stg2 stg 
+            SET stg.shp_version= (SELECT shp_version FROM t_inb_shp_Stg2  WHERE Shipment_id=stg.Shipment_id AND Message_Id=stg.Message_Id)
+            WHERE shp_version IS NULL
+            AND status = pkg_common_util.v_inb_stg_preprocess_staging;
+            commit;
+
+
+			   /* Pre processing of Shipment data */
+			   pr_preprocess_shipments;
+
+			   /* Loading of Shipment data to main tables */
+			   pr_load_shipments; 
+
+			   /* Trigger mail and create ticket if any errors are found while processing */
+			   --Check if any errors are there in the error log table and send email notification for both success and failure
+				pkg_common_util.pr_email_message (
+					p_jobname          => pkg_common_util.v_mail_job_name_inb_shld,
+					p_error_process    => pkg_common_util.v_inb_shipment_error_process,
+					p_process_id       => v_process_id,
+					p_interface_name   => v_interface_name);
+
+				--Check if any errors are there in the error log table and create clear ticket for failure
+				pkg_common_util.pr_email_message_cl_tk (
+					p_jobname          => pkg_common_util.v_mail_job_name_inb_shld,
+					p_error_process    => pkg_common_util.v_inb_shipment_error_process,
+					p_process_id       => v_process_id,
+					p_interface_name   => v_interface_name);
+
+			   -- log event into t_fia_event_log table with Completed status
+			   pkg_common_util.pr_event_log (
+				  p_event_id          => v_event_id,
+				  p_process_id        => v_process_id,
+				  p_proc_name         => v_procedure_name,
+				  p_no_of_rec_proce   => v_count,
+				  p_status            => pkg_common_util.v_status_end,
+				  p_process_name      => v_interface_name);
+			END IF;
+
+
+			--This will mark the job status to N, once the loading is completed
+			pkg_common_util.pr_update_t_job (
+			   pkg_common_util.v_inb_ship_comasn_job_id,
+			   pkg_common_util.v_n_status);
+
+		 ELSE
+			-- if job enable flag is N this will log in the t_fia_event_log table that the job is disabled
+			pkg_common_util.pr_event_log (
+			   p_event_id          => v_event_id,
+			   p_process_id        => v_process_id,
+			   p_proc_name         => v_procedure_name,
+			   p_no_of_rec_proce   => 0,
+			   p_status            => pkg_common_util.v_status_job_disabled,
+			   p_process_name      => v_interface_name);
+		 END IF;
+
+
+	  ELSE
+
+
+		 -- if job enable flag is Y and status is Y, this will log in the event log that the job is already running
+		 pkg_common_util.pr_event_log (
+			p_event_id          => v_event_id,
+			p_process_id        => v_process_id,
+			p_proc_name         => v_procedure_name,
+			p_no_of_rec_proce   => 0,
+			p_status            => pkg_common_util.v_status_running,
+			p_process_name      => v_interface_name);
+
+
+	  END IF;
+   EXCEPTION
+	  WHEN OTHERS
+	  THEN
+
+		 v_err_msg :=  SUBSTR (
+										 SQLERRM
+									  || ' , '
+									  || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE (),
+									  0,
+									  300);
+		 -- log record into t_fia_error_log table for the failure records
+		 pkg_common_util.pr_error_log (
+			p_event_id        => v_event_id,
+			p_error_type      => pkg_common_util.v_technical_error,
+			p_error_process   => pkg_common_util.v_inb_shipment_error_process,
+			p_log_level       => pkg_common_util.v_error_5,
+			p_log_message     => v_err_msg,
+			p_created_by      => v_interface_name);
+
+		 -- update current status back to N, when there is an exception during the loading
+		 pkg_common_util.pr_update_t_job (
+			pkg_common_util.v_inb_ship_comasn_job_id,
+			pkg_common_util.v_n_status);
+
+		 -- log event into t_fia_event_log table with Error status
+		 pkg_common_util.pr_event_log (
+			p_event_id          => v_event_id,
+			p_process_id        => v_process_id,
+			p_proc_name         => v_procedure_name,
+			p_no_of_rec_proce   => v_count,
+			p_status            => pkg_common_util.v_status_error,
+			p_error_message     => v_err_msg,
+			p_process_name      => v_interface_name);
+   END pr_shipment_process_controller;
+END pkg_load_inb_shipments_cm;

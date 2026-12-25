@@ -1,0 +1,36 @@
+create or replace PACKAGE PKG_SAP_PUBLISH
+AS
+   /*-------------------------------------------------------------------------------------------------
+      NAME:       PKG_SAP_PUBLISH_CLONE
+      PURPOSE:    This package is used for posting the approved invoices to SAP
+
+      REVISIONS:
+      Ver        Date        Author           Description
+      ---------  ----------  ---------------  ------------------------------------
+      1.0        11/10/2015   Venkata Sudheer   Created this package Spec
+   -------------------------------------------------------------------------------------------------*/
+    /*
+    1. The header level data will be taken directly from the T_INB_INVOICE table
+    2. Insert the header level data into T_INB_PUBLISH_SAP_HDR table
+    */
+    gv_inb_sap_processing_error VARCHAR2(60) :='Publish to SAP/MIRO failed for this invoice';
+
+   PROCEDURE pr_publish_header;
+
+    /*
+    1. The line item level data will be taken from the invoice PO T_INB_INV_PO, PO Line Item level T_INB_INV_PO_LINE_ITEM data grouped on Carrier_Id, Invoice_No, GL_Acct_NO, ION
+    2. Insert the line item level data into T_INB_PUBLISH_SAP_LINE_ITM table
+    */
+   PROCEDURE pr_publish_sap_line_item;
+   PROCEDURE pr_publish_mro_line_item;
+   PROCEDURE pr_inv_inb_report_line_item;
+   PROCEDURE pr_publish_sap_hana_line_itm;
+
+   /* Controller script for job verification and start processing */
+   PROCEDURE pr_sap_publish_controller ;
+
+   FUNCTION fn_sap_publish_enable RETURN BOOLEAN;
+
+   FUNCTION FN_COMPANY_CODE(V_RECEIVER_CTRY_ID NUMBER, V_FINAL_DEST_CTRY_ID NUMBER) RETURN VARCHAR2;
+
+END PKG_SAP_PUBLISH;

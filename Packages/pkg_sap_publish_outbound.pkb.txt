@@ -1,0 +1,716 @@
+create or replace PACKAGE BODY pkg_sap_publish_outbound
+AS
+
+   v_interface_name         VARCHAR2 (30) := 'PKG_SAP_PUBLISH_OUTBOUND'; -- Package Name
+   v_last_modified_by       VARCHAR2 (30);
+   v_no_of_rec_proces       NUMBER;
+   v_process_id             NUMBER;
+   v_procedure_name         VARCHAR2 (30);
+   v_batch_procedure_name   VARCHAR2 (30);
+   v_err_msg                VARCHAR2 (4000);
+   v_idx                    NUMBER;
+   v_errno                  NUMBER;
+   v_event_id               NUMBER;
+   v_batch_event_id         NUMBER;
+   v_status_flag            VARCHAR2 (1);
+   v_enable_flag            VARCHAR2 (1);
+   v_count                  NUMBER;
+   lv_config_error_codes	VARCHAR2(120);
+   lv_status 				NUMBER;
+   lr_fia_conf_rec			t_fia_config%ROWTYPE;
+   v_outb_carriers_with_pdf VARCHAR2(60) := pkg_common_util.v_outb_carriers_with_pdf;
+
+   PROCEDURE pr_publish_header_outbound
+   IS
+
+      -- select all approved invoices whose carriers have agreed to send outbound invoice PDF's
+      CURSOR sap_records_header_outb1 IS
+        SELECT invoice_id,invoice_no,carrier_id,invoice_no AS reference_invoice_no,invoice_date,currency_id,invoice_file_name
+        FROM t_invoice_summary inv
+        WHERE approval_status = pkg_common_util.v_outb_status_approved  AND active_status = pkg_common_util.v_y_status AND
+        status=pkg_common_util.v_outb_inv_approved AND  -- approved invoices that have status=830 are ready for SAP posting
+        carrier_id in (select regexp_substr((select KEY_VALUE from T_FIA_CONFIG WHERE KEY_CATEGORY=v_outb_carriers_with_pdf),'[^,]+',1,level) from dual
+        connect by regexp_substr((select KEY_VALUE from T_FIA_CONFIG WHERE KEY_CATEGORY=v_outb_carriers_with_pdf),'[^,]+',1,level) is not null)
+        ;
+
+        TYPE sap_records_header_outb_tab IS TABLE OF sap_records_header_outb1%ROWTYPE;
+
+        v_sap_records_header_outb_tab   sap_records_header_outb_tab;
+
+          BEGIN
+
+          /* ------------------------------ Recording Event ------------------------------------- */
+
+          v_procedure_name := 'PR_PUBLISH_HEADER_OUTBOUND';
+          v_no_of_rec_proces := 0;
+          v_event_id := sq_event_id.NEXTVAL;
+          v_last_modified_by := pkg_common_util.v_inb_modified_by;
+
+         pkg_common_util.pr_event_log (
+         p_event_id           => v_event_id,
+         p_process_id         => v_process_id,
+         p_proc_name          => v_procedure_name,
+         p_no_of_rec_proce    => v_no_of_rec_proces,
+         p_status             => pkg_common_util.v_status_start,
+         p_process_name       => v_interface_name,
+         p_last_modified_by   => v_interface_name);
+
+         --Configured error codes fetching
+		lv_status:=pkg_common_util.fn_get_fia_config_det
+				(
+					pi_key_category		=> 'OUTBOUND_INVOICE_LOADING_ERROR',
+					pi_key_name			=> 'OUTBOUND_LOADING_ERROR',
+					po_config_rec		=> lr_fia_conf_rec
+				);
+		lv_config_error_codes:=lr_fia_conf_rec.key_value;
+
+      /*     Publishing SAP Header record from Invoice header table */
+      OPEN sap_records_header_outb1;
+
+      LOOP
+        FETCH sap_records_header_outb1
+            BULK COLLECT INTO v_sap_records_header_outb_tab
+            LIMIT pkg_common_util.v_inb_batch_size;
+
+         EXIT WHEN v_sap_records_header_outb_tab.COUNT = 0;
+
+         BEGIN
+
+              --DBMS_OUTPUT.PUT_LINE('::::: BEGIN PROCESSING HEADER PROCEDURE:::: ');
+              -- Updating status for invoices in t_invoice_summary to SAP publishing start
+
+               FORALL idx IN 1 .. v_sap_records_header_outb_tab.COUNT
+                 UPDATE t_invoice_summary
+                  SET status = pkg_common_util.v_outb_sap_publish_start
+                  WHERE invoice_id = v_sap_records_header_outb_tab (idx).invoice_id;
+
+              COMMIT;
+
+
+              /* Insertion of records to SAP Header table */
+              FORALL idx IN 1 .. v_sap_records_header_outb_tab.COUNT SAVE EXCEPTIONS
+                  INSERT INTO t_inb_publish_sap_hdr (carrier_forwarder_code,
+                                                     invoice_no,
+                                                     invoice_date,
+                                                     currency,
+                                                     reference_invoice_no,
+                                                     invoice_file_name,
+                                                     inb_outb_identifier,
+                                                     company_code,
+                                                     is_published,
+                                                     creation_date,
+                                                     modification_date,
+                                                     last_modified_by,
+                                                     status,
+                                                     srv_prvdr_sap_vendor_code,
+                                                     service_provider,
+                                                     total_cost)
+                            VALUES
+
+                    ((SELECT carrier_code || '_DE' FROM t_carrier tc WHERE tc.carrier_id = v_sap_records_header_outb_tab (idx).carrier_id),   -- Carrier_forwarder_code=vendor_id=carrier_code+"DE"
+                    v_sap_records_header_outb_tab (idx).invoice_no,        -- Invoice No.
+                    v_sap_records_header_outb_tab (idx).invoice_date,      -- Invoice date
+                    (SELECT currency FROM t_currency tc WHERE tc.currency_id = v_sap_records_header_outb_tab (idx).currency_id),   -- Currency_id
+                    v_sap_records_header_outb_tab (idx).reference_invoice_no,      -- Reference Invoice No.
+                    v_sap_records_header_outb_tab (idx).invoice_file_name,      -- Invoice file name
+                    pkg_common_util.id_for_sap_outb_invoice,        --to indicate that it is an outbound invoice
+                    pkg_common_util.v_default_company_code,               -- Company Code always '0610'
+                    pkg_common_util.v_y_status,         -- Is_Published
+                    SYSDATE,                           -- Creation Date
+                    SYSDATE,                          -- Modification Date
+                    v_last_modified_by,                   -- Last modified by
+                    pkg_common_util.v_outb_sap_publish_start,      --  Status
+                    (SELECT distinct TCV.VENDOR_NBR
+                     FROM T_INVOICE_ORDER ORD JOIN T_INVOICE_SHIPMENTS SHIP ON ORD.INV_ID = SHIP.INV_ID
+                     LEFT OUTER JOIN T_CARRIER_VENDOR TCV ON TCV.CARRIER_ID=ORD.CARRIER_ID AND TCV.WAREHOUSE_ID=ORD.WAREHOUSE_ID
+                     LEFT OUTER JOIN T_SHIPFLOW FLOW ON FLOW.FLOW_ID = ORD.FLOW_ID
+                     LEFT OUTER JOIN T_COUNTRY COUNTRY ON SHIP.TO_COUNTRY_ID = COUNTRY_ID
+                     WHERE ORD.ACTIVE_STATUS = pkg_common_util.v_y_status AND ORD.INVOICE_NO = v_sap_records_header_outb_tab (idx).invoice_no
+                     AND ORD.CARRIER_ID=v_sap_records_header_outb_tab (idx).carrier_id
+                     GROUP BY TCV.VENDOR_NBR, ORD.INVOICE_NO, ORD.IS_COSTCENTER, ORD.INTERNAL_ORDER_NO, FLOW.FLOW_DESCRIPTION, COUNTRY.TAX_CODE, ORD.WAREHOUSE_ID
+                     HAVING SUM (ORD.TOTAL_CHARGES) > 0.0),             -- SAP_VENDOR_CODE
+                     (select vendor_name from t_carrier_vendor CR where vendor_nbr=(SELECT distinct TCV.VENDOR_NBR
+                     FROM T_INVOICE_ORDER ORD JOIN T_INVOICE_SHIPMENTS SHIP ON ORD.INV_ID = SHIP.INV_ID
+                     LEFT OUTER JOIN T_CARRIER_VENDOR TCV ON TCV.CARRIER_ID=ORD.CARRIER_ID AND TCV.WAREHOUSE_ID=ORD.WAREHOUSE_ID
+                     LEFT OUTER JOIN T_SHIPFLOW FLOW ON FLOW.FLOW_ID = ORD.FLOW_ID
+                     LEFT OUTER JOIN T_COUNTRY COUNTRY ON SHIP.TO_COUNTRY_ID = COUNTRY_ID
+                     WHERE ORD.ACTIVE_STATUS = pkg_common_util.v_y_status AND ORD.INVOICE_NO = v_sap_records_header_outb_tab (idx).invoice_no
+                     AND ORD.CARRIER_ID=v_sap_records_header_outb_tab (idx).carrier_id
+					 AND CR.WAREHOUSE_ID = ORD.WAREHOUSE_ID
+                     GROUP BY TCV.VENDOR_NBR, ORD.INVOICE_NO, ORD.IS_COSTCENTER, ORD.INTERNAL_ORDER_NO, FLOW.FLOW_DESCRIPTION, COUNTRY.TAX_CODE, ORD.WAREHOUSE_ID
+                     HAVING SUM (ORD.TOTAL_CHARGES) > 0.0) and CARRIER_ID=v_sap_records_header_outb_tab (idx).carrier_id ),            -- VENDOR_NAME
+                     (SELECT SUM(SUM (ORD.TOTAL_CHARGES))
+                     FROM T_INVOICE_ORDER ORD JOIN T_INVOICE_SHIPMENTS SHIP ON ORD.INV_ID = SHIP.INV_ID
+                     LEFT OUTER JOIN T_CARRIER_VENDOR TCV ON TCV.CARRIER_ID=ORD.CARRIER_ID AND TCV.WAREHOUSE_ID=ORD.WAREHOUSE_ID
+                     LEFT OUTER JOIN T_SHIPFLOW FLOW ON FLOW.FLOW_ID = ORD.FLOW_ID
+                     LEFT OUTER JOIN T_COUNTRY COUNTRY ON SHIP.TO_COUNTRY_ID = COUNTRY_ID
+                     WHERE ORD.ACTIVE_STATUS = pkg_common_util.v_y_status AND ORD.INVOICE_NO = v_sap_records_header_outb_tab (idx).invoice_no
+                     AND ORD.CARRIER_ID=v_sap_records_header_outb_tab (idx).carrier_id
+                     GROUP BY TCV.VENDOR_NBR, ORD.INVOICE_NO, ORD.IS_COSTCENTER, ORD.INTERNAL_ORDER_NO, FLOW.FLOW_DESCRIPTION, COUNTRY.TAX_CODE, ORD.WAREHOUSE_ID
+                     HAVING SUM (ORD.TOTAL_CHARGES) > 0.0)                -- TOTAL AMOUNT
+                  );
+
+              COMMIT;
+
+              FOR i IN 1 .. v_sap_records_header_outb_tab.COUNT
+                LOOP
+                 -- count no.of records successfully inserted into SAP Header table
+                 v_no_of_rec_proces :=
+                    v_no_of_rec_proces + SQL%BULK_ROWCOUNT (i);
+                END LOOP;
+
+                --DBMS_OUTPUT.PUT_LINE('No.of records successfully inserted into SAP Header table: '||v_no_of_rec_proces);
+
+              EXCEPTION
+              WHEN OTHERS
+              THEN
+              /* Handles the exception of multiple values returned from mapping tables or unique constraint issues */
+              FOR ind IN 1 .. SQL%BULK_EXCEPTIONS.COUNT
+               LOOP
+                  v_idx := SQL%BULK_EXCEPTIONS (ind).ERROR_INDEX;
+                  v_errno := SQL%BULK_EXCEPTIONS (ind).ERROR_CODE;
+                  v_err_msg := SQLERRM (-v_errno);
+
+                  --DBMS_OUTPUT.PUT_LINE('BULK EXCEPTIONS :'||v_err_msg);
+
+                  -- UPDATE status in invoice summary table to sap publishing error
+                  UPDATE T_INVOICE_SUMMARY
+                     SET
+                         status = pkg_common_util.v_outb_sap_publish_error,
+                         modification_date = SYSDATE,
+                         last_modified_by = v_last_modified_by
+                   WHERE invoice_id = v_sap_records_header_outb_tab (v_idx).invoice_id;
+
+                   --//6.10.1 Send notification to Carriers
+				IF INSTR(lv_config_error_codes,pkg_common_util.v_outb_sap_publish_error)>0 THEN
+
+					pkg_load_inbound_invoices.sp_notification_rec_insertion
+					(
+						pi_invoice_no				=> v_sap_records_header_outb_tab (v_idx).invoice_no,
+						pi_carrier_id				=> v_sap_records_header_outb_tab (v_idx).carrier_id,
+						pi_notification_category	=> pkg_common_util.v_inb_publish_cat,
+						pi_notification_reason		=> pkg_common_util.v_inb_sap_processing_error,
+            pi_market_user_id			=> null
+					);
+        --DBMS_OUTPUT.PUT_LINE('SEND CARRIER NOTIFICATION :'||v_sap_records_header_outb_tab (v_idx).invoice_no);
+					COMMIT;
+				END IF;
+
+        --log record into t_fia_error_log table for the failure records
+                  pkg_common_util.pr_error_log (
+                     p_event_id        => v_event_id,
+                     p_invoice_no      => v_sap_records_header_outb_tab (v_idx).invoice_no,
+                     p_carrier_id      => v_sap_records_header_outb_tab (v_idx).carrier_id,
+                     p_error_type      => pkg_common_util.v_technical_error,
+                     p_error_process   => pkg_common_util.v_error_process_sap_load,
+                     p_log_level       => pkg_common_util.v_error_5,
+                     p_log_message     => v_err_msg,
+                     p_created_by      => v_interface_name);
+                     --DBMS_OUTPUT.PUT_LINE('pr_publish_header_outbound: pr_error_log: event_id:'||v_event_id);
+                END LOOP;
+               COMMIT;
+
+             END;
+            END LOOP;
+
+      -- Updating the event as completed
+      pkg_common_util.pr_event_log (
+         p_event_id           => v_event_id,
+         p_process_id         => v_process_id,
+         p_proc_name          => v_procedure_name,
+         p_no_of_rec_proce    => v_no_of_rec_proces,
+         p_status             => pkg_common_util.v_status_end,
+         p_process_name       => v_interface_name,
+         p_last_modified_by   => v_interface_name);
+         --DBMS_OUTPUT.PUT_LINE('pr_publish_header_outbound: pr_event_log: event_id:'||v_event_id);
+
+         EXCEPTION
+      WHEN OTHERS
+      THEN
+         -- Updating the event status to error
+         pkg_common_util.pr_event_log (
+            p_event_id           => v_event_id,
+            p_process_id         => v_process_id,
+            p_proc_name          => v_procedure_name,
+            p_no_of_rec_proce    => v_no_of_rec_proces,
+            p_status             => pkg_common_util.v_status_error,
+            p_process_name       => v_interface_name,
+            p_last_modified_by   => v_interface_name);
+
+    END pr_publish_header_outbound;
+
+
+   PROCEDURE pr_publish_line_item_outbound
+   IS
+
+      CURSOR order_shipments IS
+      SELECT carrier_forwarder_code,invoice_no,account,ion,currency,SUM(cost) as cost,material_tax_code,carrier_id FROM
+        (SELECT TC.CARRIER_CODE AS carrier_forwarder_code,
+        ORD.INVOICE_NO AS invoice_no,
+        CASE ORD.IS_COSTCENTER
+        WHEN 'Y' THEN SUBSTR(ORD.INTERNAL_ORDER_NO,1,6)
+        WHEN 'N' THEN SUBSTR(ORD.INTERNAL_ORDER_NO,1,6)
+        END AS ACCOUNT,
+        CASE ORD.IS_COSTCENTER
+        WHEN 'Y' THEN SUBSTR(ORD.INTERNAL_ORDER_NO,7,14)
+        WHEN 'N' THEN SUBSTR(ORD.INTERNAL_ORDER_NO,7,14)
+        END AS ION,
+        TCURRENCY.CURRENCY AS currency,
+        SUM (ORD.TOTAL_CHARGES) AS cost,
+        COUNTRY.TAX_CODE AS material_tax_code,
+        TCV.CARRIER_ID AS carrier_id
+        FROM T_INVOICE_ORDER ORD JOIN T_INVOICE_SHIPMENTS SHIP ON ORD.INV_ID = SHIP.INV_ID
+        LEFT OUTER JOIN T_CARRIER_VENDOR TCV ON TCV.CARRIER_ID=ORD.CARRIER_ID AND TCV.WAREHOUSE_ID=ORD.WAREHOUSE_ID
+        LEFT OUTER JOIN T_SHIPFLOW FLOW ON FLOW.FLOW_ID = ORD.FLOW_ID
+        LEFT OUTER JOIN T_COUNTRY COUNTRY ON SHIP.TO_COUNTRY_ID = COUNTRY_ID
+        LEFT OUTER JOIN T_CARRIER TC ON TC.CARRIER_ID=TCV.CARRIER_ID
+        LEFT OUTER JOIN T_INVOICE_SUMMARY INVOICESUMMARY ON INVOICESUMMARY.INVOICE_NO=ORD.INVOICE_NO
+        LEFT OUTER JOIN T_CURRENCY TCURRENCY ON TCURRENCY.CURRENCY_ID=INVOICESUMMARY.CURRENCY_ID
+        WHERE ORD.INVOICE_NO in (select invoice_no from T_INB_PUBLISH_SAP_HDR where
+              IS_PUBLISHED=pkg_common_util.v_y_status and status=pkg_common_util.v_outb_sap_publish_start)  -- get approved invoices
+        AND ORD.CARRIER_ID in (select regexp_substr((select KEY_VALUE from T_FIA_CONFIG WHERE KEY_CATEGORY=v_outb_carriers_with_pdf),'[^,]+',1,level) from dual
+        connect by regexp_substr((select KEY_VALUE from T_FIA_CONFIG WHERE KEY_CATEGORY=v_outb_carriers_with_pdf),'[^,]+',1,level) is not null)   -- carriers who agree to send PDF's
+        AND ORD.ACTIVE_STATUS = pkg_common_util.v_y_status
+        GROUP BY TCV.VENDOR_NBR, ORD.INVOICE_NO, ORD.IS_COSTCENTER, ORD.INTERNAL_ORDER_NO, FLOW.FLOW_DESCRIPTION, COUNTRY.TAX_CODE,
+                  ORD.WAREHOUSE_ID,TC.CARRIER_CODE ,TCV.CARRIER_ID,TCURRENCY.CURRENCY
+        HAVING SUM (ORD.TOTAL_CHARGES) > 0.0 ORDER BY ORD.INVOICE_NO, ORD.INTERNAL_ORDER_NO,COUNTRY.TAX_CODE)
+        GROUP BY carrier_forwarder_code,invoice_no,account,ion,currency,material_tax_code,carrier_id
+        ;
+
+        TYPE order_shipments_tab IS TABLE OF order_shipments%ROWTYPE;
+        v_order_shipments_tab order_shipments_tab;
+
+        -- sap_records_header_outb_rec sap_records_header_outb%ROWTYPE;
+
+   BEGIN
+
+   /* ------------------------------ Recording Event ------------------------------------- */
+
+      /*  Logging an event in the event log table */
+      v_procedure_name := 'PR_PUBLISH_LINE_ITEM_OUTBOUND';
+      v_no_of_rec_proces := 0;
+      v_event_id := sq_event_id.NEXTVAL;
+      v_last_modified_by := pkg_common_util.v_inb_modified_by;
+
+      pkg_common_util.pr_event_log (
+         p_event_id           => v_event_id,
+         p_process_id         => v_process_id,
+         p_proc_name          => v_procedure_name,
+         p_no_of_rec_proce    => v_no_of_rec_proces,
+         p_status             => pkg_common_util.v_status_start,
+         p_process_name       => v_interface_name,
+         p_last_modified_by   => v_interface_name);
+
+
+        OPEN order_shipments;
+        LOOP
+         FETCH order_shipments BULK COLLECT INTO v_order_shipments_tab;
+         EXIT WHEN v_order_shipments_tab.COUNT=0;
+
+            BEGIN
+
+            --DBMS_OUTPUT.PUT_LINE(':::::::BEGIN PROCESSING LINE ITEM PROCEDURE:::::::');
+            /* Inserting data to SAP line item table */
+                FORALL idx IN 1 .. v_order_shipments_tab.COUNT SAVE EXCEPTIONS
+                  INSERT INTO t_inb_publish_sap_line_itm (carrier_forwarder_code,
+                                                  invoice_no,
+                                                  gl_acct_no,
+                                                  ion,
+                                                  currency,
+                                                  cost,
+                                                  is_published,
+                                                  creation_date,
+                                                  modification_date,
+                                                  last_modified_by,
+                                                  status,
+                                                  material_tax_code,
+                                                  inb_outb_identifier)
+                   VALUES ( v_order_shipments_tab(idx).carrier_forwarder_code || '_DE',  --carrier_forwarder_code in header table=vendor_id=carrier_code+'_DE'
+                            v_order_shipments_tab(idx).invoice_no,              --invoice_no
+                            v_order_shipments_tab(idx).account,         -- gl_accnt_no
+                            v_order_shipments_tab(idx).ion,         --ION
+                            v_order_shipments_tab(idx).currency,     -- currency_id
+                            v_order_shipments_tab(idx).cost,              -- cost
+                            pkg_common_util.v_n_status,         -- Is Published ?
+                            SYSDATE,                              -- Created Date
+                            SYSDATE,                         -- Modification Date
+                            pkg_common_util.v_inb_modified_by, -- Modified By - default value FIA
+                            pkg_common_util.v_outb_sap_publish_completed,       --status
+                            v_order_shipments_tab(idx).material_tax_code,        --material_tax_code
+                            pkg_common_util.id_for_sap_outb_invoice     -- to indicate outbound_invoice
+                   );
+            COMMIT;
+
+                    FOR i IN 1 .. v_order_shipments_tab.COUNT
+                      LOOP
+                      -- count no.of records successfully inserted into SAP Line item table
+                      v_no_of_rec_proces :=
+                       v_no_of_rec_proces + SQL%BULK_ROWCOUNT (i);
+                      END LOOP;
+
+                     --DBMS_OUTPUT.PUT_LINE('No.of records successfully inserted into SAP line item table: '||v_no_of_rec_proces);
+
+                     -- Update status in Header table to SAP Publishing completed
+                     UPDATE t_inb_publish_sap_hdr
+                     SET status = pkg_common_util.v_outb_sap_publish_completed,
+                     modification_date = SYSDATE,
+                     last_modified_by = v_last_modified_by,
+                     is_published = pkg_common_util.v_n_status
+                     WHERE     status = pkg_common_util.v_outb_sap_publish_start
+                     AND is_published = pkg_common_util.v_y_status;
+
+                     COMMIT;
+
+                     --DBMS_OUTPUT.PUT_LINE('Updated status in Header table to SAP Publishing completed');
+
+                     -- Update status in Invoice Summary table to SAP Publishing completed
+                     UPDATE t_invoice_summary
+                     SET status = pkg_common_util.v_outb_sap_publish_completed,
+                     modification_date = SYSDATE,
+                     last_modified_by = v_last_modified_by
+                     WHERE     status = pkg_common_util.v_outb_sap_publish_start
+                     AND active_status = pkg_common_util.v_y_status;
+
+                     COMMIT;
+                     --DBMS_OUTPUT.PUT_LINE('Updated status in Invoice_Summary table to SAP Publishing completed');
+
+
+           -- BEGIN SAP_ERROR_REC
+
+          FOR CUR_VAR IN (SELECT invoice_no, carrier_forwarder_code, carrier_id
+           FROM t_inb_publish_sap_hdr hdr, t_carrier tc
+           WHERE NOT EXISTS
+                           (SELECT *
+                              FROM t_inb_publish_sap_line_itm line_item
+                             WHERE     line_item.invoice_no = hdr.invoice_no
+                                   AND line_item.carrier_forwarder_code =
+                                          hdr.carrier_forwarder_code)
+                AND is_published = pkg_common_util.v_y_status
+                AND hdr.carrier_forwarder_code = tc.carrier_code || '_DE')
+
+         LOOP
+
+            /* Deletion of SAP header records for which insertionof SAP line item has failed */
+               --DBMS_OUTPUT.PUT_LINE('** Deletion of SAP header records for which insertion of SAP line item has failed **');
+               DELETE t_inb_publish_sap_hdr
+                WHERE     invoice_no = CUR_VAR.invoice_no
+                      AND status = pkg_common_util.v_outb_sap_publish_start
+                      AND carrier_forwarder_code =
+                             CUR_VAR.carrier_forwarder_code
+                      AND is_published = pkg_common_util.v_y_status;
+
+            COMMIT;
+
+            /* Update of Invoice to SAP publish error for which insertionof SAP line item has failed */
+               --DBMS_OUTPUT.PUT_LINE('** Updating Invoice to SAP publish error for which insertion of SAP line item has failed **');
+               UPDATE t_invoice_summary
+                  SET status = pkg_common_util.v_outb_sap_publish_error,
+                      modification_date = SYSDATE,
+                      last_modified_by = v_last_modified_by
+                WHERE     invoice_no = CUR_VAR.invoice_no
+                      AND carrier_id = CUR_VAR.carrier_id
+                      AND status = pkg_common_util.v_outb_sap_publish_start
+                      AND active_status = pkg_common_util.v_y_status;
+
+            COMMIT;
+
+			--841 Notifications to SAP sending failed records at invoice header
+			--//6.10.1 Send notification to Carriers
+			IF INSTR(lv_config_error_codes,pkg_common_util.v_outb_sap_publish_error)>0 THEN
+
+				INSERT INTO t_inb_notifications
+				(
+					msg_id,notification_category,invoice_no,carrier,
+					notification_reason,created_date,email_flag
+        )
+				VALUES
+				(
+					SEQ_INB_NOTIFICATIONS.NEXTVAL,pkg_common_util.v_inb_publish_cat,CUR_VAR.invoice_no,
+					fn_get_common_description(CUR_VAR.carrier_id,'CARRIER'),
+					pkg_common_util.v_inb_sap_processing_error,sysdate,'N'
+        );
+
+        --DBMS_OUTPUT.PUT_LINE('::::Inserted in t_inb_notifications::::');
+				COMMIT;
+        END IF;
+
+         END LOOP;
+
+          -- END SAP_ERROR_REC
+
+          -- Updating the event as completed
+      pkg_common_util.pr_event_log (
+         p_event_id           => v_event_id,
+         p_process_id         => v_process_id,
+         p_proc_name          => v_procedure_name,
+         p_no_of_rec_proce    => v_no_of_rec_proces,
+         p_status             => pkg_common_util.v_status_end,
+         p_process_name       => v_interface_name,
+         p_last_modified_by   => v_interface_name);
+         --DBMS_OUTPUT.PUT_LINE('in pr_publish_line_item_outbound: pr_event_log:'||v_event_id);
+
+            EXCEPTION
+            WHEN OTHERS
+            THEN
+                v_err_msg := SQLERRM;
+                --DBMS_OUTPUT.PUT_LINE('::::ERROR 1 ::::'|| v_err_msg);
+
+                /* Handles the exception of unique constraint or any other issues */
+               FOR ind IN 1 .. SQL%BULK_EXCEPTIONS.COUNT
+               LOOP
+                  v_idx := SQL%BULK_EXCEPTIONS (ind).ERROR_INDEX;
+                  v_errno := SQL%BULK_EXCEPTIONS (ind).ERROR_CODE;
+                  v_err_msg := SQLERRM (-v_errno);
+
+                  --DBMS_OUTPUT.PUT_LINE('Bulk exceptions:line item insertion:'|| v_err_msg);
+
+                  -- UPDATE status in t_invoice_summary table to sap publishing error
+                  UPDATE t_invoice_summary
+                     SET status = pkg_common_util.v_outb_sap_publish_error,
+                         modification_date = SYSDATE,
+                         last_modified_by = v_last_modified_by
+                   WHERE     invoice_no =
+                                v_order_shipments_tab(v_idx).invoice_no
+                         AND carrier_id =
+                                v_order_shipments_tab (v_idx).carrier_id
+                         AND status = pkg_common_util.v_outb_sap_publish_start
+                         AND active_status = pkg_common_util.v_y_status;
+
+                         --DBMS_OUTPUT.PUT_LINE('updated status in t_invoice_summary table to sap publishing error');
+
+                  -- Deleting SAP header entry for which the loading of line item has failed
+                  DELETE t_inb_publish_sap_hdr
+                   WHERE     invoice_no =
+                                v_order_shipments_tab(v_idx).invoice_no
+                         AND status = pkg_common_util.v_outb_sap_publish_start
+                         AND carrier_forwarder_code =
+                                v_order_shipments_tab(v_idx).carrier_forwarder_code || '_DE'
+                         AND is_published = pkg_common_util.v_y_status;
+
+                --DBMS_OUTPUT.PUT_LINE('Deleting SAP header entry for which the loading of line item has failed');
+
+                  --log record into t_fia_error_log table for the failure records,SELECT carrier_code FROM t_carrier tc WHERE tc.carrier_id = v_order_shipments_tab(idx).carrier_id
+                  pkg_common_util.pr_error_log (
+                     p_event_id        => v_event_id,
+                     p_invoice_no      => v_order_shipments_tab (v_idx).invoice_no,
+                     p_carrier_id      => fn_get_common_description (
+                                            v_order_shipments_tab(v_idx).carrier_forwarder_code,
+                                            'CARRIER_ID'),
+                     p_error_type      => pkg_common_util.v_technical_error,
+                     p_error_process   => pkg_common_util.v_error_process_sap_load,
+                     p_log_level       => pkg_common_util.v_error_5,
+                     p_log_message     => v_err_msg,
+                     p_created_by      => v_interface_name);
+                     --DBMS_OUTPUT.PUT_LINE('pr_publish_line_item_outbound: pr_error_log: event_id:'||v_event_id);
+
+				--841 Notifications to SAP sending failed records at invoice header
+				IF INSTR(lv_config_error_codes,pkg_common_util.v_outb_sap_publish_error)>0 THEN
+
+					pkg_load_inbound_invoices.sp_notification_rec_insertion
+					(
+						pi_invoice_no				=> v_order_shipments_tab (v_idx).invoice_no,
+						pi_carrier_id				=> v_order_shipments_tab (v_idx).carrier_id,
+						pi_notification_category	=> pkg_common_util.v_inb_publish_cat,
+						pi_notification_reason		=> pkg_common_util.v_inb_sap_processing_error,
+						pi_market_user_id			=> null
+					);
+				END IF;
+
+            IF order_shipments%ISOPEN THEN
+             CLOSE order_shipments;
+            END IF;
+
+               END LOOP;
+               COMMIT;
+
+
+          --DBMS_OUTPUT.PUT_LINE('STARDJVU UJ');
+
+         END;
+
+        END LOOP;
+        CLOSE order_shipments;
+
+         COMMIT;
+      EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         --DBMS_OUTPUT.PUT_LINE('::::EXCEPTION::::'||SQLCODE||'::::'||v_err_msg);
+
+         -- Updating the event status to error
+         pkg_common_util.pr_event_log (
+            p_event_id           => v_event_id,
+            p_process_id         => v_process_id,
+            p_proc_name          => v_procedure_name,
+            p_no_of_rec_proce    => v_no_of_rec_proces,
+            p_status             => pkg_common_util.v_status_error,
+            p_process_name       => v_interface_name,
+            p_last_modified_by   => v_interface_name);
+            --DBMS_OUTPUT.PUT_LINE('in pr_publish_line_item_outbound: pr_event_log:'||v_event_id);
+
+
+   END pr_publish_line_item_outbound;
+
+   PROCEDURE pr_sap_publish_controller_outb
+   IS
+
+   BEGIN
+
+      --DBMS_OUTPUT.PUT_LINE(':::::::: BEGIN OUTBOUND INVOICE SAP POSTING ::::::::');
+
+      v_batch_procedure_name := 'PR_SAP_PUBLISH_CONTROLLER_OUTB';
+      v_batch_event_id := sq_event_id.NEXTVAL;
+      v_process_id := sq_job_id.NEXTVAL;
+
+      -- Get status of Job
+      v_status_flag :=
+         pkg_common_util.fn_check_job (pkg_common_util.v_publish_sap_job_id);
+      -- Get enable flag of Job
+      v_enable_flag :=
+         pkg_common_util.fn_enable_flag (
+            pkg_common_util.v_publish_sap_job_id);
+
+      -- If enable_flag is Y and current_status is N , then load Invoices to Final tables
+      IF v_status_flag = pkg_common_util.v_n_status
+      THEN
+         IF v_enable_flag = pkg_common_util.v_y_status
+         THEN
+            --This will mark the job status to Y before start
+            pkg_common_util.pr_update_start_t_job (
+               pkg_common_util.v_publish_sap_job_id,
+               pkg_common_util.v_y_status);
+
+            -- Get the approved invoices count from Invoice Table
+            SELECT COUNT (*)
+              INTO v_count
+              FROM t_invoice_summary inv
+              WHERE approval_status = pkg_common_util.v_outb_status_approved  AND active_status = pkg_common_util.v_y_status  AND
+              status=pkg_common_util.v_outb_inv_approved AND
+              carrier_id in (select regexp_substr((select KEY_VALUE from T_FIA_CONFIG WHERE KEY_CATEGORY=v_outb_carriers_with_pdf),'[^,]+',1,level) from dual
+              connect by regexp_substr((select KEY_VALUE from T_FIA_CONFIG WHERE KEY_CATEGORY=v_outb_carriers_with_pdf),'[^,]+',1,level) is not null)
+              --AND invoice_no in ('274000578470','274000647828','274000678845')
+              ;
+
+            -- If count is 0, no records exists to load from stg to main tables
+            IF v_count = 0
+            THEN
+               -- if no shipments available to process, log the event in t_fia_event_log table
+               pkg_common_util.pr_event_log (
+                  p_event_id          => v_batch_event_id,
+                  p_process_id        => v_process_id,
+                  p_proc_name         => v_batch_procedure_name,
+                  p_no_of_rec_proce   => 0,
+                  p_status            => pkg_common_util.v_no_records_to_process,
+                  p_process_name      => v_interface_name);
+            ELSE
+               -- log event into t_fia_event_log table with Started status
+               pkg_common_util.pr_event_log (
+                  p_event_id           => v_batch_event_id,
+                  p_process_id         => v_process_id,
+                  p_proc_name          => v_batch_procedure_name,
+                  p_no_of_rec_proce    => v_count,
+                  p_status             => pkg_common_util.v_status_start,
+                  p_process_name       => v_interface_name,
+                  p_last_modified_by   => v_interface_name);
+
+                  --DBMS_OUTPUT.PUT_LINE('1. in pr_sap_publish_controller_outb: pr_event_log: event_id:'||v_batch_event_id);
+
+               /*
+               1. The header level data will be taken directly from the T_INVOICE_SUMMARY table
+               2. Insert the header level data into T_INB_PUBLISH_SAP_HDR table
+               */
+               pr_publish_header_outbound;
+
+               /*
+                   1. Insert the line item level data into T_INB_PUBLISH_SAP_LINE_ITM table
+               */
+               pr_publish_line_item_outbound;
+
+
+               --Check if any errors are there in the error log table and send email notification for both success and failure
+               pkg_common_util.pr_email_message (
+                  p_jobname          => pkg_common_util.v_mail_job_name_sap,
+                  p_error_process    => pkg_common_util.v_error_process_sap_load,
+                  p_process_id       => v_process_id,
+                  p_interface_name   => v_interface_name);
+
+                   --DBMS_OUTPUT.PUT_LINE('in pr_sap_publish_controller_outb: pr_email_message:'||pkg_common_util.v_mail_job_name_sap);
+
+               --Check if any errors are there in the error log table and create clear ticket for failure
+               pkg_common_util.pr_email_message_cl_tk (
+                  p_jobname          => pkg_common_util.v_mail_job_name_sap,
+                  p_error_process    => pkg_common_util.v_error_process_sap_load,
+                  p_process_id       => v_process_id,
+                  p_interface_name   => v_interface_name);
+
+                --DBMS_OUTPUT.PUT_LINE('in pr_sap_publish_controller_outb: pr_email_message_cl_tk:'||pkg_common_util.v_mail_job_name_sap);
+
+               -- log event into t_fia_event_log table with Completed status
+               pkg_common_util.pr_event_log (
+                  p_event_id           => v_batch_event_id,
+                  p_process_id         => v_process_id,
+                  p_proc_name          => v_batch_procedure_name,
+                  p_no_of_rec_proce    => v_count,
+                  p_status             => pkg_common_util.v_status_end,
+                  p_process_name       => v_interface_name,
+                  p_last_modified_by   => v_interface_name);
+
+                  --DBMS_OUTPUT.PUT_LINE('2. in pr_sap_publish_controller_outb: pr_event_log:'||v_batch_event_id|| ':'||pkg_common_util.v_status_end);
+
+            END IF;
+
+            --This will mark the job status to N, once the loading is completed
+            pkg_common_util.pr_update_t_job (
+               pkg_common_util.v_publish_sap_job_id,
+               pkg_common_util.v_n_status);
+         ELSE
+            -- if job enable flag is N this will log in the t_fia_event_log table that the job is disabled
+            pkg_common_util.pr_event_log (
+               p_event_id           => v_batch_event_id,
+               p_process_id         => v_process_id,
+               p_proc_name          => v_batch_procedure_name,
+               p_no_of_rec_proce    => 0,
+               p_status             => pkg_common_util.v_status_job_disabled,
+               p_process_name       => v_interface_name,
+               p_last_modified_by   => v_interface_name);
+
+               --DBMS_OUTPUT.PUT_LINE('3. in pr_sap_publish_controller_outb: pr_event_log:'||v_batch_event_id || ':'||pkg_common_util.v_status_job_disabled);
+
+         END IF;
+      ELSE
+         -- if job enable flag is Y and status is Y, this will log in the event log that the job is already running
+         pkg_common_util.pr_event_log (
+            p_event_id           => v_batch_event_id,
+            p_process_id         => v_process_id,
+            p_proc_name          => v_batch_procedure_name,
+            p_no_of_rec_proce    => 0,
+            p_status             => pkg_common_util.v_status_running,
+            p_process_name       => v_interface_name,
+            p_last_modified_by   => v_interface_name);
+            --DBMS_OUTPUT.PUT_LINE('4. in pr_sap_publish_controller_outb: pr_event_log:'||v_batch_event_id || ':'||pkg_common_util.v_status_running);
+      END IF;
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         --DBMS_OUTPUT.PUT_LINE('::::ERROR 2::::'|| v_err_msg);
+         -- log record into t_fia_error_log table for the failure records
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_batch_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_error_process_sap_load,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+
+             --DBMS_OUTPUT.PUT_LINE('in pr_sap_publish_controller_outb: pr_error_log:'||v_batch_event_id);
+
+         -- update current status back to N, when there is an exception during the loading
+         pkg_common_util.pr_update_t_job (
+            pkg_common_util.v_publish_sap_job_id,
+            pkg_common_util.v_n_status);
+   END pr_sap_publish_controller_outb;
+
+
+END pkg_sap_publish_outbound;

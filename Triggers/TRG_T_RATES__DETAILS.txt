@@ -1,0 +1,126 @@
+create or replace TRIGGER FIA.TRG_T_RATES__DETAILS
+   AFTER INSERT OR
+         DELETE OR
+         UPDATE OF SHIP_RATE
+   ON FIA.T_RATES_DETAILS    FOR EACH ROW
+DECLARE
+   l_action   VARCHAR2 (1);
+   l_notes    VARCHAR2 (250);
+BEGIN
+   IF DELETING
+   THEN
+      l_action := 'D';
+      l_notes := 'Record is Deleted ';
+   ELSIF INSERTING
+   THEN
+      l_action := 'I';
+      l_notes := 'Record is Inserted ';
+   ELSIF UPDATING
+   THEN
+      l_action := 'M';
+      l_notes := 'Record is Updated';
+   END IF;
+
+   IF ( (l_action = 'D') OR (l_action = 'I'))
+   THEN
+      BEGIN
+         INSERT INTO T_AUDIT_MST_DATA (HISTORY_ID,
+                                        RATES_DET_ID,
+                                       TOLERANCE_ID,
+                                        VOLFAC_ID,
+                                        LOGIC_ID,
+                                        RATES_ADDSUR_ID,
+                                        RATES_EXP_ID,
+                                        RATES_ID,
+                                        CUSTOMER_ID,
+                                        INV_ID,
+                                       RATES_EXPDET_ID,
+                                       tbl_name,
+                                       cre_date,
+                                       action,
+                                       notes,
+                                       cre_by)
+              VALUES (
+                        T_AUDIT_MST_DATA_SEQ.NEXTVAL,
+                         DECODE (l_action,
+                                'D', :old.RATES_DET_ID,
+                                :new.RATES_DET_ID),
+                         '',
+                        '',
+                          '',
+                        '',
+                        '',
+                        '',
+                        '',
+                        '',
+                       '',
+                                
+                        'T_RATES_DETAILS',
+                        SYSDATE,
+                        l_action,
+                        l_notes,
+                        DECODE (l_action,
+                                'D', :old.LAST_MODIFIED_BY,
+                                :new.LAST_MODIFIED_BY));
+
+         RETURN;
+      END;
+   END IF;
+
+   IF l_action = 'M'
+   THEN
+      IF NVL (:old.SHIP_RATE, -1000) != NVL (:new.SHIP_RATE, -1000)
+      THEN
+         INSERT INTO T_AUDIT_MST_DATA (HISTORY_ID,
+                                        RATES_DET_ID,
+                                       TOLERANCE_ID,
+                                        VOLFAC_ID,
+                                        LOGIC_ID,
+                                        RATES_ADDSUR_ID,
+                                        RATES_EXP_ID,
+                                        RATES_ID,
+                                        CUSTOMER_ID,
+                                        INV_ID,
+                                        RATES_EXPDET_ID,
+                                       column_name,
+                                       old_val,
+                                       new_val,
+                                       tbl_name,
+                                       cre_date,
+                                       action,
+                                       notes,
+                                       cre_by)
+              VALUES (
+                        T_AUDIT_MST_DATA_SEQ.NEXTVAL,
+                        DECODE (l_action,
+                                'D', :old.RATES_DET_ID,
+                                :new.RATES_DET_ID),
+                      '',
+                        '',
+                         '',
+                        '',
+                        '',
+                        '',
+                        '',
+                        '',
+                        '',
+                        'SHIP_RATE',
+                        :old.SHIP_RATE,
+                        :new.SHIP_RATE,
+                        'T_RATES_DETAILS',
+                        SYSDATE,
+                        'U',
+                        l_notes,
+                        DECODE (l_action,
+                                'D', :old.LAST_MODIFIED_BY,
+                                :new.LAST_MODIFIED_BY));
+      END IF;
+     
+   END IF;
+EXCEPTION
+   WHEN OTHERS
+   THEN
+      Raise_Application_Error (-20020, SUBSTR (SQLERRM, 1, 80));
+END; 
+
+

@@ -1,0 +1,19 @@
+create or replace FUNCTION FN_INV_CURRENT_ASSIGNEE(
+pi_invoice_status  IN NUMBER,
+pi_is_cancelled_cn IN  VARCHAR,
+pi_status          IN  NUMBER
+)RETURN  VARCHAR2 DETERMINISTIC
+IS
+lv_current_assignee VARCHAR2(100);
+BEGIN
+SELECT /*+RESULT_CACHE*/ CURRENT_ASSIGNEE INTO lv_current_assignee
+							FROM T_INB_INV_CURRENT_ASSIGNEE c
+							WHERE NVL(c.INVOICE_STATUS,-1) = NVL(pi_invoice_status,-1)
+							AND NVL(c.IS_CANCELLED_CN,-1) = NVL(pi_is_cancelled_cn,-1)
+							AND INSTR(c.STATUS, pi_status) > 0
+							AND ROWNUM = 1 ;
+    RETURN lv_current_assignee;
+EXCEPTION
+    WHEN OTHERS THEN
+    RETURN 'Other';
+END FN_INV_CURRENT_ASSIGNEE;

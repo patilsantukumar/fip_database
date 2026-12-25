@@ -1,0 +1,282 @@
+create or replace PACKAGE BODY pkg_currency_conversion_upload IS
+
+PROCEDURE sp_curr_conv_validation_main IS
+
+lv_no_of_records		NUMBER;
+curr_id					NUMBER;
+
+BEGIN
+
+	
+
+	EXECUTE IMMEDIATE 'TRUNCATE TABLE T_INB_TMP_CURR_CONV_UPLD_ERR';
+	
+	--1) Logging process details
+	gv_batch_id:=TO_CHAR(SYSTIMESTAMP,'YYYYMMDDHH24MISSFF6');
+	
+	sp_error_logging
+	(
+		pi_log_message         => 'Batch id:'||gv_batch_id||' Process Start:'
+	);
+	
+	--2) T_INB_TMP_CURRENCY_CONV_UPLOAD table should not be empty before processing 
+	SELECT COUNT(1) INTO lv_no_of_records FROM T_INB_TMP_CURRENCY_CONV_UPLOAD;
+
+	IF lv_no_of_records = 0 THEN
+		sp_currency_error_login
+		(
+			pi_row_num			=> NULL,
+			pi_error_message	=> 'Upload excel should not be empty',
+			pi_type_message		=> 'Business Validation'
+		);
+
+		EXECUTE IMMEDIATE 'TRUNCATE TABLE T_INB_TMP_CURRENCY_CONV_UPLOAD';
+
+		sp_error_logging
+		(
+			pi_log_message         => 'Batch id:'||gv_batch_id||' Process Completed:'
+		);
+		RETURN;
+	END IF;
+	
+
+	 
+	FOR currency_entry IN (SELECT * FROM T_INB_TMP_CURRENCY_CONV_UPLOAD order by row_num)
+	LOOP
+		BEGIN
+			--4) Validating action column values
+			IF NVL(currency_entry.ACTION,'-') NOT IN ('I','U','D') THEN
+				sp_currency_error_login
+				(
+					pi_row_num			=> currency_entry.row_num,
+					pi_error_message	=> 'Operation should be I,U,D',
+					pi_type_message		=> 'Business Validation'
+				);
+			END IF;
+			
+			--5) Valid From and Valid To dates mandatory check
+			IF currency_entry.VALID_FROM IS NULL OR currency_entry.VALID_TO IS NULL THEN
+				sp_currency_error_login
+				(
+					pi_row_num			=> currency_entry.row_num,
+					pi_error_message	=> 'Valid From and Valid To dates should not be empty',
+					pi_type_message		=> 'Business Validation'
+				);
+			END IF;
+			
+			--6) Currency Code mandatory check
+			IF currency_entry.CURRENCY_CODE IS NULL THEN
+				sp_currency_error_login
+				(
+					pi_row_num			=> currency_entry.row_num,
+					pi_error_message	=> 'Currency Code should not be empty',
+					pi_type_message		=> 'Business Validation'
+				);
+			END IF;
+			
+			--7) Currency Conversion Rate mandatory check
+			IF currency_entry.CONVERSION_RATE IS NULL THEN
+				sp_currency_error_login
+				(
+					pi_row_num			=> currency_entry.row_num,
+					pi_error_message	=> 'Conversion Rate should not be empty',
+					pi_type_message		=> 'Business Validation'
+				);
+			END IF;
+			
+			--8) Valid From and Valid To date validity check
+			IF currency_entry.VALID_FROM >= currency_entry.VALID_TO THEN
+				sp_currency_error_login
+				(
+					pi_row_num			=> currency_entry.row_num,
+					pi_error_message	=> 'Valid To date must be future to Valid From date',
+					pi_type_message		=> 'Business Validation'
+				);
+			END IF;
+			
+			--9) Currency Conversion ID validation for Update and Delete
+			IF currency_entry.ACTION IN ('U','D') THEN
+				IF currency_entry.CURRENCY_CONV_ID IS NULL THEN
+					sp_currency_error_login
+					(
+						pi_row_num			=> currency_entry.row_num,
+						pi_error_message	=> 'Conversion Conversion Id should not be empty for update and delete actions',
+						pi_type_message		=> 'Business Validation'
+					);
+				ELSE
+					SELECT COUNT(1) INTO lv_no_of_records FROM T_CURRENCY c, T_CURRENCY_CONVERSION cc 
+					WHERE c.CURRENCY_ID = cc.CURRENCY_ID
+					AND c.currency = currency_entry.CURRENCY_CODE 
+					AND cc.currency_convr_id = currency_entry.CURRENCY_CONV_ID;
+					
+					
+					IF lv_no_of_records <> 1 THEN
+						sp_currency_error_login
+						(
+							pi_row_num			=> currency_entry.row_num,
+							pi_error_message	=> 'Incorrect Currency Conversion Id ('||currency_entry.CURRENCY_CONV_ID||')',
+							pi_type_message		=> 'Business Validation'
+						);
+					END IF;
+					
+					IF currency_entry.ACTION = 'U' THEN
+						--update entry should not overlap the dates of the existing entry for that currency
+						SELECT count(1) INTO lv_no_of_records FROM T_CURRENCY_CONVERSION cc, T_CURRENCY c 
+						WHERE c.currency_id = cc.currency_id
+						AND (currency_entry.VALID_FROM BETWEEN cc.FROM_DATE AND cc.TO_DATE 
+							OR currency_entry.VALID_TO BETWEEN cc.FROM_DATE AND cc.TO_DATE)
+						AND c.currency=currency_entry.CURRENCY_CODE and cc.ACTIVE_STATUS='Y'
+						AND currency_entry.CURRENCY_CONV_ID <> CURRENCY_CONVR_ID;
+						
+						IF lv_no_of_records <> 0 THEN
+							sp_currency_error_login
+							(
+							pi_row_num			=> currency_entry.row_num,
+							pi_error_message	=> 'Dates overlapped with existing entry for update. Currency Conversion Id: ('||currency_entry.CURRENCY_CONV_ID||')',
+							pi_type_message		=> 'Business Validation'
+						);
+						
+						END IF;
+					END IF;	
+				END IF;	
+				
+			--10) Currency Conversion ID validation for Insert	
+			ELSIF currency_entry.ACTION = 'I' THEN
+				IF currency_entry.CURRENCY_CONV_ID IS NOT NULL THEN
+					sp_currency_error_login
+					(
+						pi_row_num			=> currency_entry.row_num,
+						pi_error_message	=> 'Conversion Conversion Id is not empty for insert action for ('||currency_entry.CURRENCY_CODE||')',
+						pi_type_message		=> 'Business Validation'
+					);
+				END IF;
+				
+				SELECT COUNT(1) INTO lv_no_of_records FROM T_CURRENCY WHERE CURRENCY = currency_entry.CURRENCY_CODE AND ACTIVE_STATUS = 'Y';
+				
+				IF lv_no_of_records <> 1 THEN 
+					sp_currency_error_login
+					(
+						pi_row_num			=> currency_entry.row_num,
+						pi_error_message	=> 'Currency code ('||currency_entry.CURRENCY_CODE||') is invalid',
+						pi_type_message		=> 'Business Validation'
+					);
+				END IF;
+				
+				--11) No overlapping entry should present in T_CURRENCY_CONVERSION for same currency
+				SELECT count(1) INTO lv_no_of_records FROM T_CURRENCY_CONVERSION cc, T_CURRENCY c 
+				WHERE c.currency_id = cc.currency_id
+				AND (currency_entry.VALID_FROM BETWEEN cc.FROM_DATE AND cc.TO_DATE 
+					 OR currency_entry.VALID_TO BETWEEN cc.FROM_DATE AND cc.TO_DATE)
+				AND c.currency=currency_entry.CURRENCY_CODE and cc.ACTIVE_STATUS='Y';
+				
+				IF lv_no_of_records > 0 THEN 
+					sp_currency_error_login
+					(
+						pi_row_num			=> currency_entry.row_num,
+						pi_error_message	=> 'Entry for this currency code ('||currency_entry.CURRENCY_CODE||') is already present in master data',
+						pi_type_message		=> 'Business Validation'
+					);
+				END IF;
+				
+			END IF;
+			EXCEPTION WHEN OTHERS THEN
+				dbms_output.put_line('Exception while validating the rows of T_INB_TMP_CURRENCY_CONV_UPLOAD');
+		END;
+	END LOOP;
+	COMMIT;
+	
+	
+	--10) if all the validations passed, make entries in t_currency_conversion table
+	IF gv_error_status = 'N' THEN
+		FOR currency_entry IN (SELECT * FROM T_INB_TMP_CURRENCY_CONV_UPLOAD order by row_num)
+		LOOP
+			BEGIN
+				IF currency_entry.ACTION = 'D' THEN
+					UPDATE T_CURRENCY_CONVERSION SET ACTIVE_STATUS = 'N', 
+					LAST_MODIFIED_BY = currency_entry.LAST_MODIFIED, MODIFICATION_DATE = SYSDATE
+					WHERE CURRENCY_CONVR_ID = currency_entry.CURRENCY_CONV_ID;
+				
+				ELSIF currency_entry.ACTION = 'U' THEN
+					UPDATE T_CURRENCY_CONVERSION SET 
+					CONVERSION_RATE = currency_entry.CONVERSION_RATE, 
+					FROM_DATE = currency_entry.VALID_FROM, TO_DATE = currency_entry.VALID_TO, MODIFICATION_DATE = SYSDATE, 
+					LAST_MODIFIED_BY = currency_entry.LAST_MODIFIED, NOTES = currency_entry.NOTES 
+					WHERE CURRENCY_CONVR_ID = currency_entry.CURRENCY_CONV_ID;
+				
+				ELSIF currency_entry.ACTION = 'I' THEN
+					SELECT CURRENCY_ID into curr_id FROM T_CURRENCY where CURRENCY = upper(currency_entry.CURRENCY_CODE); 
+			
+					INSERT INTO T_CURRENCY_CONVERSION(CURRENCY_CONVR_ID, CURRENCY_ID, CONVERSION_RATE, 
+					FROM_DATE, TO_DATE, CREATION_DATE, MODIFICATION_DATE, 
+					LAST_MODIFIED_BY, ACTIVE_STATUS, NOTES, CREATED_BY)
+					VALUES(CURRENCY_SEQ.NEXTVAL, curr_id, currency_entry.CONVERSION_RATE, 
+					currency_entry.VALID_FROM, currency_entry.VALID_TO, SYSDATE, SYSDATE, 
+					currency_entry.LAST_MODIFIED,'Y', SUBSTR(currency_entry.NOTES,1,255), currency_entry.LAST_MODIFIED);
+				END IF;	
+				
+			EXCEPTION WHEN OTHERS THEN
+					dbms_output.put_line('Exception while updating the T_INB_TMP_CURRENCY_CONV_UPLOAD table');
+			END;
+		END LOOP;
+	END IF;	
+	COMMIT;
+	
+	--11) process is completed, truncate the data from temporary table 
+	EXECUTE IMMEDIATE 'TRUNCATE TABLE T_INB_TMP_CURRENCY_CONV_UPLOAD';
+	sp_error_logging
+	(
+		pi_log_message         => 'Batch id:'||gv_batch_id||' Process Completed:'
+	);
+	
+	EXCEPTION WHEN OTHERS THEN NULL;
+END sp_curr_conv_validation_main;
+
+
+
+
+
+PROCEDURE sp_currency_error_login
+(
+	pi_row_num					IN NUMBER,
+	pi_error_message			IN VARCHAR2,
+	pi_type_message				IN VARCHAR2
+)
+IS
+
+BEGIN
+	INSERT INTO T_INB_TMP_CURR_CONV_UPLD_ERR(seq_num, row_num,error_desc,valildate_check)
+	VALUES (row_seq.NEXTVAL,pi_row_num,SUBSTR(pi_error_message,1,500),pi_type_message);
+	gv_error_status:='Y';
+EXCEPTION
+	WHEN OTHERS THEN
+		NULL;
+END sp_currency_error_login;
+
+
+
+PROCEDURE sp_error_logging
+(
+	pi_log_message         IN VARCHAR2
+)
+IS
+	PRAGMA AUTONOMOUS_TRANSACTION;
+BEGIN
+	pkg_common_util.pr_error_log
+	(
+		p_event_id            => NULL,
+		p_fia_error_code      => NULL,
+		p_error_type          => pkg_common_util.v_technical_error,
+		p_error_process       => pkg_common_util.v_inb_err_process_inld,
+		p_log_level           => pkg_common_util.v_error_5,
+		p_log_message         => pi_log_message,
+		p_created_by          =>'PKG_CURRENCY_CONVERSION_UPLOAD'
+	);
+	COMMIT;
+
+EXCEPTION
+	WHEN OTHERS THEN
+		dbms_output.put_line('welcome error logging exception');
+END sp_error_logging;
+
+
+END pkg_currency_conversion_upload;

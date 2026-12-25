@@ -1,0 +1,1840 @@
+create or replace PACKAGE BODY pkg_out_invoice_loading_dhlexp
+AS
+
+      v_batch_event_id         NUMBER;
+      v_batch_procedure_name   VARCHAR2 (50);
+      v_b_no_of_rec_proces     NUMBER := 0;
+      v_job_id                   NUMBER;
+      v_enable_flag              VARCHAR2 (200);
+      v_package_name             VARCHAR2 (100) := 'PKG_OUT_INVOICE_LOADING_DHLEXP';
+      --v_package_name             VARCHAR2 (100) := 'PKG_PREPROCESS_INVOICES';
+      v_event_id                 NUMBER;
+      v_err_msg                  VARCHAR2 (4000);
+      c_status_start             VARCHAR2 (50) := 'STARTED';
+      c_status_end               VARCHAR2 (50) := 'COMPLETED';
+      v_procedure_name           VARCHAR2 (200);
+      v_no_of_rec_proces         NUMBER;
+      v_warehouse_code           VARCHAR2 (20);
+      v_active_flag              VARCHAR2 (1) := 'Y';
+      v_warehouse_id             INTEGER;
+      v_service_code_const       VARCHAR2 (20) := 'Service_Code';
+      v_newshpmt_no_prefix1      VARCHAR2 (2) := 'XI';
+      v_newshpmt_no_prefix2      VARCHAR2 (1) := 'R';
+      v_def_country_code         VARCHAR2 (10) := 'XX';
+      v_plt_type_code_1001       VARCHAR (5) := '1001';
+      v_mail_msg                 VARCHAR2 (4000);
+      v_batch_size               NUMBER := 1000;
+      v_ext_shipment_count       NUMBER;
+      v_dup_shipment_flag        INTEGER;
+      v_cost_category_dbl_bkd    INTEGER := NULL;
+      v_err_sts                  VARCHAR2 (20);
+      v_yes_const                VARCHAR2 (3) := 'Yes';
+      v_no_const                 VARCHAR2 (2) := 'No';
+      v_def_match_status         INTEGER := 99;
+      v_regionid_const           INTEGER := 2;
+      v_def_approval_status      VARCHAR2 (20) := 'Not Assigned';
+      v_def_reject_status        VARCHAR2 (20) := 'Incomplete';
+      v_def_sent_ams_status      VARCHAR2 (20) := 'Incomplete';
+      v_warehouse_count          INTEGER;
+      v_warehouse_consolidated   INTEGER := 4;
+
+      --variables specific to DHL_EXP
+      v_dhl_exp_carr_id              INTEGER;
+      v_dhl_exp_def_serv_code        VARCHAR2 (20) := 'DHLEDEF';
+      v_dhl_exp_shpload_end          VARCHAR2 (100) := 'DHL Express Shipments Loaded';
+      v_dhl_exp_crtload_end          VARCHAR2 (100) := 'DHL Express Cartons Loaded';
+      v_dhl_exp_sumload_end          VARCHAR2 (100) := 'DHL Express Summary Info Loaded';
+
+
+  PROCEDURE pr_dhl_exp_main
+  IS
+           v_invoice_cnt NUMBER;
+  BEGIN
+      --DBMS_OUTPUT.PUT_LINE('STAJ!!');
+      v_batch_procedure_name := 'PR_DHL_EXP_MAIN';
+      v_b_no_of_rec_proces := 0;
+      v_job_id := sq_job_id.NEXTVAL;
+      v_batch_event_id := sq_event_id.NEXTVAL;
+      --Get the status of enable flag
+      v_enable_flag :=  pkg_common_util.fn_enable_flag (33);
+
+
+
+      IF v_enable_flag = pkg_common_util.v_y_status
+      THEN
+
+         --get the current running status
+         pkg_common_util.v_check_job := pkg_common_util.fn_check_job (33);
+
+         IF pkg_common_util.v_check_job = pkg_common_util.v_n_status
+         THEN
+
+            --STAJ review***
+            EXECUTE IMMEDIATE 'select count(*) from t_inv_shpmt_dhle_stg where loading_status='||pkg_common_util.v_stg_complete_status||'' INTO v_invoice_cnt;
+            --DBMS_OUTPUT.PUT_LINE('STAJ!! cnt::'||v_invoice_cnt);
+
+            IF v_invoice_cnt=0 THEN
+
+              --DBMS_OUTPUT.PUT_LINE('STAJ!! no records to process');
+              pkg_common_util.pr_event_log (
+               p_event_id          => v_batch_event_id,
+               p_process_id        => v_job_id,
+               p_proc_name         => v_batch_procedure_name,
+               p_no_of_rec_proce   => v_b_no_of_rec_proces,
+               p_status            => pkg_common_util.v_no_records_to_process,
+               p_process_name      => v_package_name);
+
+            ELSE
+            --STAJ review**
+            pkg_common_util.pr_event_log (
+               p_event_id          => v_batch_event_id,
+               p_process_id        => v_job_id,
+               p_proc_name         => v_batch_procedure_name,
+               p_no_of_rec_proce   => v_b_no_of_rec_proces,
+               p_status            => pkg_common_util.v_status_start,
+               p_process_name      => v_package_name);
+            --This will mark the job status to Y
+            pkg_common_util.pr_update_start_t_job (33, pkg_common_util.v_y_status);
+            COMMIT;
+            -- call pre-process and load to main procedures for DHLE outbound
+            preprocess_dhl_exp_inv;
+            pr_load_dhl_exp_inv;
+            COMMIT;
+            pkg_common_util.pr_event_log (
+               p_event_id          => v_batch_event_id,
+               p_process_id        => v_job_id,
+               p_proc_name         => v_batch_procedure_name,
+               p_no_of_rec_proce   => v_b_no_of_rec_proces,
+               p_status            => pkg_common_util.v_status_end,
+               p_process_name      => v_package_name);
+            --This will mark the job status to N after job completion
+            pkg_common_util.pr_update_t_job (33, pkg_common_util.v_n_status);
+            COMMIT;
+
+          END IF;--review
+         ELSE
+            -- ie if job running status is 'Y'
+            --This will log in the event log that the job is already running
+            pkg_common_util.pr_event_log (
+               p_event_id          => v_batch_event_id,
+               p_process_id        => v_job_id,
+               p_proc_name         => v_batch_procedure_name,
+               p_no_of_rec_proce   => 0,
+               p_status            => pkg_common_util.v_status_running,
+               p_process_name      => v_package_name);
+         END IF;
+      ELSE
+         -- if job enable flag is N this will log in the t_fia_event_log table that the job is disabled
+         pkg_common_util.pr_event_log (
+            p_event_id          => v_batch_event_id,
+            p_process_id        => v_job_id,
+            p_proc_name         => v_batch_procedure_name,
+            p_no_of_rec_proce   => 0,
+            p_status            => pkg_common_util.v_status_job_disabled,
+            p_process_name      => v_package_name);
+      END IF;
+      EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg :=
+            SQLERRM || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_err_process_inld,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_batch_procedure_name);
+
+  END;
+
+  PROCEDURE preprocess_dhl_exp_inv
+  IS
+   lv_carrier_id VARCHAR(50);
+  BEGIN
+    --DBMS_OUTPUT.PUT_LINE('STAJ PREPROCESS!!');
+
+    v_event_id := sq_event_id.NEXTVAL;
+      v_procedure_name := 'preprocess_dhl_exp_inv';
+      v_no_of_rec_proces := 0;
+
+      -- log event into t_fia_event_log table with Started status
+      pkg_common_util.pr_event_log (p_event_id          => v_event_id,
+                                    p_process_id        => v_job_id,
+                                    p_proc_name         => v_procedure_name,
+                                    p_no_of_rec_proce   => v_no_of_rec_proces,
+                                    p_status            => c_status_start,
+                                    p_process_name      => v_package_name,
+                                    p_warehouse_code    => v_warehouse_code);
+
+      -- DHL EXP records loaded to staging table marked for pre-processing
+      UPDATE t_inv_shpmt_dhle_stg dhlestg
+         SET dhlestg.loading_status = pkg_common_util.v_preprocess_start_status,
+             dhlestg.active_status = v_active_flag,
+             dhlestg.modification_date = SYSDATE,
+             dhlestg.last_modified_by = v_procedure_name
+       WHERE                        -- dhlstg.warehouse = v_warehouse_code AND
+            dhlestg.loading_status = pkg_common_util.v_stg_complete_status;
+      COMMIT;
+
+      --default weight_unit is 'Kg',update total_freight and z_prod
+      UPDATE t_inv_shpmt_dhle_stg dhlestg
+      SET dhlestg.weight_unit = CASE WHEN dhlestg.weight_unit IS NULL THEN 'Kg' ELSE dhlestg.weight_unit END,
+          dhlestg.total_freight = dhlestg.total_charges - (dhlestg.total_toll + dhlestg.total_surcharges),
+          dhlestg.z_prod= CASE WHEN dhlestg.z_prod IS NULL THEN z_service_code ELSE dhlestg.z_prod END
+      WHERE dhlestg.loading_status = pkg_common_util.v_preprocess_start_status AND dhlestg.weight_unit IS NULL;
+      COMMIT;
+
+      -- UPDATE carrier_id based on carrier_code value
+      UPDATE t_inv_shpmt_dhle_stg dhlestg
+         SET carrier_id = (select distinct carrier_id from t_carrier where carrier_code=dhlestg.carrier_code)
+       WHERE dhlestg.loading_status =
+                pkg_common_util.v_preprocess_start_status;
+      COMMIT;
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_inld,
+         p_carrier_id      => v_dhl_exp_carr_id,
+         p_warehouse_id    => v_warehouse_id,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     => 'carrier id updated',
+         p_created_by      => v_procedure_name);
+
+      -- Update warehouse based on Billing Account
+        UPDATE t_inv_shpmt_dhle_stg dhlestg
+          SET warehouse = NVL((SELECT vc.warehouse_code from t_vendor_account vc where vc.account_no=dhlestg.account_no and carrier_id=9 and sub_carrier_id=9 and vc.active_status = 'Y' and rownum=1),pkg_common_util.v_def_warehouse)
+        WHERE dhlestg.loading_status =
+                pkg_common_util.v_preprocess_start_status;
+        COMMIT;
+
+
+     -- UPDATE warehouse_id based on warehouse_code value
+      UPDATE t_inv_shpmt_dhle_stg dhlestg
+         SET warehouse_id =
+                (SELECT warehouse_id
+                   FROM t_warehouse tware
+                  WHERE tware.warehouse_code = dhlestg.warehouse)
+       WHERE dhlestg.loading_status =
+                pkg_common_util.v_preprocess_start_status;
+       COMMIT;
+
+    pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_inld,
+         p_carrier_id      => v_dhl_exp_carr_id,
+         p_warehouse_id    => v_warehouse_id,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     => 'warehouse id updated',
+         p_created_by      => v_procedure_name);
+
+       -- UPDATE currency_id based on currency_code value, default currency is euro
+      UPDATE t_inv_shpmt_dhle_stg dhlestg
+         SET currency_id = NVL((SELECT DISTINCT currency_id FROM t_currency tcurr WHERE tcurr.currency=dhlestg.currency_code),1)
+       WHERE dhlestg.loading_status =
+                pkg_common_util.v_preprocess_start_status;
+      COMMIT;
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_inld,
+         p_carrier_id      => v_dhl_exp_carr_id,
+         p_warehouse_id    => v_warehouse_id,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     => 'currency id updated',
+         p_created_by      => v_procedure_name);
+
+      --update flow_id based on warehouse zipcode
+      UPDATE t_inv_shpmt_dhle_stg stg
+         SET flow_id = CASE
+                          WHEN warehouse_id=1 OR warehouse_id=5 THEN
+                              CASE
+                                  WHEN from_zip=(select w.zip from t_warehouse w where w.warehouse_id=stg.warehouse_id) THEN pkg_common_util.v_flow_id_outbound --if from_zip is same as warehouse zipcode, it is outbound
+                                  WHEN zip_code=(select w.zip from t_warehouse w where w.warehouse_id=stg.warehouse_id) THEN pkg_common_util.v_flow_id_return --if to-zip is same as warehouse zipcode, it is return
+                                  ELSE pkg_common_util.v_flow_id_outbound --default is outbound
+                              END
+
+                          WHEN warehouse_id=2 OR warehouse_id=3 THEN
+                              CASE
+                                  WHEN from_zip in (select w.zip from t_warehouse w where w.warehouse_id in (2,3)) THEN pkg_common_util.v_flow_id_outbound --if from_zip is same as warehouse zipcode, it is outbound
+                                  WHEN zip_code in (select w.zip from t_warehouse w where w.warehouse_id in (2,3)) THEN pkg_common_util.v_flow_id_return --if to-zip is same as warehouse zipcode, it is return
+                                  ELSE pkg_common_util.v_flow_id_outbound --default is outbound
+                              END
+
+                          ELSE pkg_common_util.v_flow_id_outbound --default is outbound
+
+                       END
+       WHERE stg.loading_status =
+                pkg_common_util.v_preprocess_start_status;
+       COMMIT;
+
+      --update flow_type based on flow_id: Outbound for 0 and Returns for 1
+      UPDATE t_inv_shpmt_dhle_stg stg
+         SET z_flow_type = CASE
+                              WHEN flow_id=pkg_common_util.v_flow_id_outbound THEN 'Outbound'
+                              WHEN flow_id=pkg_common_util.v_flow_id_return THEN 'Returns'
+                           END
+        WHERE loading_status = pkg_common_util.v_preprocess_start_status;
+        COMMIT;
+
+        pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_inld,
+         p_carrier_id      => v_dhl_exp_carr_id,
+         p_warehouse_id    => v_warehouse_id,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     => 'flow type updated',
+         p_created_by      => v_procedure_name);
+
+      -- UPDATE service_code based on service_code/prod value
+      -- update to default service code for DHLEXP if no value is available
+      UPDATE t_inv_shpmt_dhle_stg dhlestg
+         SET z_service_code =
+                NVL (
+                   (SELECT COLUMN_VALUE
+                      FROM t_invoice_key_value_mapping tmap
+                     WHERE     tmap.column_name = v_service_code_const
+                           AND tmap.carrier = dhlestg.carrier_code
+                           AND dhlestg.z_prod = tmap.valuename1
+                           AND tmap.warehouse_id = dhlestg.warehouse_id),
+                   v_dhl_exp_def_serv_code)
+       WHERE dhlestg.loading_status =
+                pkg_common_util.v_preprocess_start_status;
+       COMMIT;
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_inld,
+         p_carrier_id      => v_dhl_exp_carr_id,
+         p_warehouse_id    => v_warehouse_id,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     => 'service code updated',
+         p_created_by      => v_procedure_name);
+
+       -- UPDATE service_id based on service_code AND carrier_id
+      UPDATE t_inv_shpmt_dhle_stg dhlestg
+         SET service_id =
+                (SELECT service_id
+                   FROM t_service tserv
+                  WHERE     tserv.service_code = dhlestg.z_service_code
+                        AND tserv.carrier_id = dhlestg.carrier_id
+                        AND tserv.warehouse_id = dhlestg.warehouse_id)
+       WHERE dhlestg.loading_status =
+                pkg_common_util.v_preprocess_start_status;
+       COMMIT;
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_inld,
+         p_carrier_id      => v_dhl_exp_carr_id,
+         p_warehouse_id    => v_warehouse_id,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     => 'service id updated',
+         p_created_by      => v_procedure_name);
+
+      -- update shipment_no generated based on formula XI<invoice_no>R<rownumber> if it is null
+      UPDATE t_inv_shpmt_dhle_stg dhlestg
+         SET dhlestg.shipment_no =
+                   v_newshpmt_no_prefix1
+                || dhlestg.invoice_no
+                || v_newshpmt_no_prefix2
+                || dhlestg.seqno
+       WHERE     dhlestg.loading_status =
+                    pkg_common_util.v_preprocess_start_status
+             AND dhlestg.shipment_no IS NULL;
+
+
+	  UPDATE t_inv_shpmt_dhle_stg t1 SET t1.shipment_no = t1.shipment_no  || '-'  ||  (
+          SELECT suffix  FROM
+            (SELECT (ROW_NUMBER() OVER (PARTITION BY shipment_no, invoice_no ORDER BY seqno) - 1) suffix  FROM t_inv_shpmt_dhle_stg) t2
+          WHERE t1.rowid = t2.rowid)
+      WHERE t1.rowid IN
+      (select LEAD(rowid) over (partition by SHIPMENT_NO, invoice_no order by SEQNO)
+      from t_inv_shpmt_dhle_stg ) and T1.LOADING_STATUS = PKG_COMMON_UTIL.V_PREPROCESS_START_STATUS ;
+      commit;
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_inld,
+         p_carrier_id      => v_dhl_exp_carr_id,
+         p_warehouse_id    => v_warehouse_id,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     => 'shipment no generated if null',
+         p_created_by      => v_procedure_name);
+
+         -- UPDATE extra_charge_amount_1 to 0 if value is not available in invoice
+      UPDATE t_inv_shpmt_dhle_stg dhlestg
+         SET z_extra_charge_amount_1 = 0
+       WHERE     dhlestg.loading_status =
+                    pkg_common_util.v_preprocess_start_status
+             AND z_extra_charge_amount_1 IS NULL;
+
+      -- UPDATE extra_charge_amount_2 to 0 if value is not available in invoice
+      UPDATE t_inv_shpmt_dhle_stg dhlestg
+         SET z_extra_charge_amount_2 = 0
+       WHERE     dhlestg.loading_status =
+                    pkg_common_util.v_preprocess_start_status
+             AND z_extra_charge_amount_2 IS NULL;
+
+      -- UPDATE extra_charge_amount_3 to 0 if value is not available in invoice
+      UPDATE t_inv_shpmt_dhle_stg dhlestg
+         SET z_extra_charge_amount_3 = 0
+       WHERE     dhlestg.loading_status =
+                    pkg_common_util.v_preprocess_start_status
+             AND z_extra_charge_amount_3 IS NULL;
+
+      -- UPDATE extra_charge_amount_4 to 0 if value is not available in invoice
+      UPDATE t_inv_shpmt_dhle_stg dhlestg
+         SET z_extra_charge_amount_4 = 0
+       WHERE     dhlestg.loading_status =
+                    pkg_common_util.v_preprocess_start_status
+             AND z_extra_charge_amount_4 IS NULL;
+             
+    /*CR41- Changes : Adding new surcharges*/
+   /*Start*/
+         -- UPDATE extra_charge_amount_5 to 0 if value is not available in invoice
+      UPDATE t_inv_shpmt_dhle_stg dhlestg
+         SET z_extra_charge_amount_5 = 0
+       WHERE     dhlestg.loading_status =
+                    pkg_common_util.v_preprocess_start_status
+             AND z_extra_charge_amount_5 IS NULL;
+             
+             -- UPDATE extra_charge_amount_6 to 0 if value is not available in invoice
+      UPDATE t_inv_shpmt_dhle_stg dhlestg
+         SET z_extra_charge_amount_6 = 0
+       WHERE     dhlestg.loading_status =
+                    pkg_common_util.v_preprocess_start_status
+             AND z_extra_charge_amount_6 IS NULL;
+             
+            -- UPDATE extra_charge_amount_7 to 0 if value is not available in invoice
+      UPDATE t_inv_shpmt_dhle_stg dhlestg
+         SET z_extra_charge_amount_7 = 0
+       WHERE     dhlestg.loading_status =
+                    pkg_common_util.v_preprocess_start_status
+             AND z_extra_charge_amount_7 IS NULL;
+             
+            -- UPDATE extra_charge_amount_8 to 0 if value is not available in invoice
+      UPDATE t_inv_shpmt_dhle_stg dhlestg
+         SET z_extra_charge_amount_8 = 0
+       WHERE     dhlestg.loading_status =
+                    pkg_common_util.v_preprocess_start_status
+             AND z_extra_charge_amount_8 IS NULL;
+             
+             -- UPDATE extra_charge_amount_9 to 0 if value is not available in invoice
+      UPDATE t_inv_shpmt_dhle_stg dhlestg
+         SET z_extra_charge_amount_9 = 0
+       WHERE     dhlestg.loading_status =
+                    pkg_common_util.v_preprocess_start_status
+             AND z_extra_charge_amount_9 IS NULL;
+             
+  /*END*/   
+
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_inld,
+         p_carrier_id      => v_dhl_exp_carr_id,
+         p_warehouse_id    => v_warehouse_id,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     => 'extra charge 1 2 3 4 updated if null',
+         p_created_by      => v_procedure_name);
+
+
+         -- check if total surcharges is equal to sum of all extra charges, if not update those records to preprocessing error status
+         UPDATE t_inv_shpmt_dhle_stg dhlestg
+            SET dhlestg.loading_status = 622, --error_status to indicate wrong total_surcharges value
+                dhlestg.error_message='Total Surcharges not equal to sum of all extra charges.',
+                dhlestg.modification_date = SYSDATE,
+                dhlestg.last_modified_by = v_procedure_name
+          WHERE dhlestg.loading_status = pkg_common_util.v_preprocess_start_status
+          AND dhlestg.total_surcharges <> (dhlestg.z_extra_charge_amount_1 + dhlestg.z_extra_charge_amount_2 
+                                            + dhlestg.z_extra_charge_amount_3 + dhlestg.z_extra_charge_amount_4 
+                                            + dhlestg.z_extra_charge_amount_5 + dhlestg.z_extra_charge_amount_6 + dhlestg.z_extra_charge_amount_7
+                                            + dhlestg.z_extra_charge_amount_8 + dhlestg.z_extra_charge_amount_9); /*CR41: adding new surchages in the update query*/
+
+       pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_inld,
+         p_carrier_id      => v_dhl_exp_carr_id,
+         p_warehouse_id    => v_warehouse_id,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     => 'check if total surcharge equals sum of extra charges',
+         p_created_by      => v_procedure_name);
+
+        -- check if total charges is equal to sum of freight,toll and surcharges, if not update those records to preprocessing error status
+         UPDATE t_inv_shpmt_dhle_stg dhlestg
+            SET dhlestg.loading_status = 623, --error_status to indicate wrong total_charges value
+                dhlestg.error_message='Total Charges not equal to sum of freight,toll and surcharges.',
+                dhlestg.modification_date = SYSDATE,
+                dhlestg.last_modified_by = v_procedure_name
+          WHERE dhlestg.loading_status = pkg_common_util.v_preprocess_start_status AND
+           dhlestg.total_charges <> dhlestg.total_freight + dhlestg.total_surcharges + dhlestg.total_toll;
+
+       pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_inld,
+         p_carrier_id      => v_dhl_exp_carr_id,
+         p_warehouse_id    => v_warehouse_id,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     => 'check if total charges equals sum of freight,toll and surcharges',
+         p_created_by      => v_procedure_name);
+
+      -- UPDATE from_country_id based on from_country_code value provided in invoice file
+      UPDATE t_inv_shpmt_dhle_stg dhlestg
+         SET dhlestg.from_country_id =
+                (SELECT country_id
+                   FROM t_country tcount
+                  WHERE tcount.country_code = dhlestg.z_from_country_code)
+       WHERE dhlestg.loading_status =
+                pkg_common_util.v_preprocess_start_status;
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_inld,
+         p_carrier_id      => v_dhl_exp_carr_id,
+         p_warehouse_id    => v_warehouse_id,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     => 'from country id updated',
+         p_created_by      => v_procedure_name);
+
+      -- UPDATE to_country_id based on to_country_code value provided in invoice file
+      UPDATE t_inv_shpmt_dhle_stg dhlestg
+         SET dhlestg.to_country_id =
+                (SELECT country_id
+                   FROM t_country tcount
+                  WHERE tcount.country_code =
+                           NVL (dhlestg.z_to_country_code, v_def_country_code))
+       WHERE dhlestg.loading_status =
+                pkg_common_util.v_preprocess_start_status;
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_inld,
+         p_carrier_id      => v_dhl_exp_carr_id,
+         p_warehouse_id    => v_warehouse_id,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     => 'to country id updated',
+         p_created_by      => v_procedure_name);
+
+      --update pallet_code to 1001 and shiptype_id to 1
+      UPDATE t_inv_shpmt_dhle_stg dhlestg
+         SET pallet_code = v_plt_type_code_1001,
+             pallet_id = (SELECT pallet_id
+                   FROM t_pallet
+                  WHERE pallet_code = v_plt_type_code_1001 AND active_status = pkg_common_util.v_y_status),
+            shiptype_id = 1
+         WHERE dhlestg.loading_status =
+                pkg_common_util.v_preprocess_start_status;
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_inld,
+         p_carrier_id      => v_dhl_exp_carr_id,
+         p_warehouse_id    => v_warehouse_id,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     => 'pallet code and id updated',
+         p_created_by      => v_procedure_name);
+
+        -- trim delivery note no based on size of field in final invoice table
+      UPDATE t_inv_shpmt_dhle_stg dhlestg
+         SET dhlestg.delivery_note_no = SUBSTR (dhlestg.delivery_note_no, 1, 20)
+       WHERE     dhlestg.loading_status =
+                    pkg_common_util.v_preprocess_start_status
+             AND dhlestg.delivery_note_no IS NOT NULL;
+
+      -- trim internal order no based on size of field in final invoice table
+      UPDATE t_inv_shpmt_dhle_stg dhlestg
+         SET dhlestg.internal_order_no =
+                SUBSTR (dhlestg.internal_order_no, 1, 50)
+       WHERE     dhlestg.loading_status =
+                    pkg_common_util.v_preprocess_start_status
+             AND dhlestg.internal_order_no IS NOT NULL;
+
+    COMMIT;
+
+    UPDATE t_inv_shpmt_dhle_stg	SET cost_type_id = fn_return_charge_base_costtype
+														(
+																pi_shiptype_id	=> shiptype_id,
+																pi_carrier		=> 9,
+																pi_code			=> z_prod,
+																pi_text			=> NULL,
+																pi_charge_type	=> NULL,
+																pi_flow_id		=> flow_id
+														)
+		WHERE  loading_status =  pkg_common_util.v_preprocess_start_status;
+    COMMIT;
+
+    -- log event into t_fia_event_log table with Completed status
+    pkg_common_util.pr_event_log (p_event_id          => v_event_id,
+                                    p_process_id        => v_job_id,
+                                    p_proc_name         => v_procedure_name,
+                                    p_no_of_rec_proce   => v_no_of_rec_proces,
+                                    p_status            => c_status_end,
+                                    p_process_name      => v_package_name,
+                                    p_warehouse_code    => v_warehouse_code);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         ROLLBACK;
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            SQLERRM || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         --DBMS_OUTPUT.PUT_LINE('STAJ EXCEPTION IN PREPROCESSING!!'||v_err_msg);
+         -- log record into t_fia_error_log table for the failure records
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_err_process_inld,
+            p_carrier_id      => v_dhl_exp_carr_id,
+            p_warehouse_id    => v_warehouse_id,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_package_name);
+
+         -- update all records to preprocessing error status
+         UPDATE t_inv_shpmt_dhle_stg dhlestg
+            SET dhlestg.loading_status =
+                   pkg_common_util.v_preprocess_error_status,
+                dhlestg.modification_date = SYSDATE,
+                dhlestg.last_modified_by = v_procedure_name
+          WHERE dhlestg.loading_status =
+                   pkg_common_util.v_preprocess_start_status;
+         COMMIT;
+
+  END;
+
+  --procedure to load into main tables
+  PROCEDURE pr_load_dhl_exp_inv
+  IS
+
+    CURSOR dhle_shpmt_view
+      IS
+           SELECT carrier_id,
+                  invoice_no,
+                  shipment_no,
+                  active_status,
+                  flow_id,
+                  service_id,
+                  SUM (total_charges) AS total_charges,
+                  currency_id,
+                  MIN (carrier_shipment_no) carrier_shipment_no,
+                  SUM (total_pack_units) AS total_pack_units,
+                  SUM (total_weight) AS total_weight,
+                  SUM (total_cartons) AS total_cartons,
+                  SUM (total_pallets) AS total_pallets,
+                  SUM (total_volume) AS total_volume,
+                  --SUM (CASE WHEN cost.charge_type='Freight' THEN total_freight else 0 end) AS total_freight,
+                  SUM (NVL(total_freight,0)) AS total_freight,
+                  SUM (total_toll) AS total_toll,
+                  --SUM (CASE WHEN cost.charge_type='Surcharges' THEN total_freight+total_surcharges else 0 end) AS total_surcharges,
+                  SUM (NVL(total_surcharges,0)) AS total_surcharges,
+                  weight_unit,
+                  SUM (pack_unit_volume) AS pack_unit_volume,
+                  pickup_date,
+                  load_no,
+                  MAX (delivery_note_no) AS delivery_note_no,
+                  account_no,
+                  to_city,
+                  zip_code,
+                  to_country_id,
+                  sender_name,
+                  customer_name,
+                  dhle.shiptype_id,
+                  from_country_id,
+                  from_zip,
+                  from_city,
+                  charge_desc,
+                  incoterm,
+                  shipment_info,
+                  ship_ref_no,
+                  invoice_name,
+                  invoice_date,
+                  last_modified_by,
+                  warehouse_id,
+                  pallet_id
+             FROM t_inv_shpmt_dhle_stg dhle,
+			       t_out_cost_type cost
+            WHERE loading_status = pkg_common_util.v_preprocess_start_status
+			      AND dhle.cost_type_id=cost.cost_type_id
+         GROUP BY carrier_id,
+                  invoice_no,
+                  shipment_no,
+                  active_status,
+                  flow_id,
+                  service_id,
+                  currency_id,
+                  weight_unit,
+                  pickup_date,
+                  load_no,
+                  account_no,
+                  to_city,
+                  zip_code,
+                  to_country_id,
+                  sender_name,
+                  customer_name,
+                  dhle.shiptype_id,
+                  from_country_id,
+                  from_zip,
+                  from_city,
+                  charge_desc,
+                  incoterm,
+                  shipment_info,
+                  ship_ref_no,
+                  invoice_name,
+                  invoice_date,
+                  last_modified_by,
+                  warehouse_id,
+                  pallet_id;
+
+        CURSOR dhle_dup_inv_view
+        IS
+           SELECT DISTINCT invoice_no, invoice_name
+             FROM t_inv_shpmt_dhle_stg stg
+            WHERE     stg.loading_status =
+                         pkg_common_util.v_preprocess_start_status
+                  AND EXISTS
+                         (SELECT 1
+                            FROM t_invoice_summary
+                           WHERE     invoice_no = stg.invoice_no
+                                 -- AND warehouse_id = stg.warehouse_id
+                                 AND carrier_id = stg.carrier_id
+                                 AND active_status = stg.active_status)
+        GROUP BY invoice_no, invoice_name;
+
+        CURSOR dhle_shpmt_crtn_loaded_view
+        IS
+           SELECT DISTINCT invoice_no
+              FROM t_invoice_summary summ
+              WHERE   summ.status = pkg_common_util.v_inv_summ_load_completed
+              AND summ.carrier_id = 9;
+
+        CURSOR dhle_crtn_view
+        IS
+           SELECT stg.carrier_id,stg.inv_id,stg.invoice_no,stg.shipment_no,stg.active_status,stg.flow_id,stg.total_charges as stg_total_charges,
+                  stg.currency_id,stg.carrier_shipment_no,stg.total_pack_units,stg.total_weight,stg.total_cartons,stg.total_pallets,
+                  stg.total_volume,stg.total_freight,stg.total_toll,stg.total_surcharges,stg.pack_unit_volume,stg.account_no,stg.to_country_id,
+                  stg.from_country_id,stg.tracking_no,stg.pack_unit_no, stg.last_modified_by,stg.warehouse_id,
+                  wms_shpmnt.shipment_no as matching_shpmnt_no,wms_shpmnt.total_charges as wms_shpmnt_total_charges,
+                  wms_crtn.tracking_no as wms_crtn_tracking_no,wms_crtn.carton_no as wms_crtn_carton_no,wms_crtn.total_charges as wms_crtn_total_charges,
+                  wms_crtn.total_surcharges as wms_crtn_total_surcharges, wms_crtn.total_freight as wms_crtn_total_freight,
+                  wms_crtn.total_toll as wms_crtn_total_toll
+
+          FROM
+            (SELECT carrier_id,
+                  (SELECT invshpmt.inv_id
+                     FROM t_invoice_shipments invshpmt
+                    WHERE     dhlestg.invoice_no = invshpmt.invoice_no
+                          AND dhlestg.shipment_no = invshpmt.shipment_no
+                          AND dhlestg.carrier_id = invshpmt.carrier_id
+                          AND dhlestg.active_status = invshpmt.active_status
+                          -- AND dhlstg.warehouse_id = invshpmt.warehouse_id
+                          AND dhlestg.flow_id = invshpmt.flow_id)
+                     AS inv_id,
+                  invoice_no,
+                  shipment_no,
+                  active_status,
+                  flow_id,  SUM (dhlestg.total_charges) AS total_charges,
+                  currency_id,
+                  carrier_shipment_no,
+                  SUM (dhlestg.total_pack_units) AS total_pack_units,
+                  SUM (dhlestg.total_weight) AS total_weight,
+                  SUM (dhlestg.total_cartons) AS total_cartons,
+                  SUM (dhlestg.total_pallets) AS total_pallets,
+                  SUM (dhlestg.total_volume) AS total_volume,
+                  --SUM (CASE WHEN cost.charge_type='Freight' THEN total_freight else 0 end) AS total_freight,
+                  SUM (NVL(total_freight,0)) AS total_freight,
+                  SUM (dhlestg.total_toll) AS total_toll,
+                  --SUM (CASE WHEN cost.charge_type='Surcharges' THEN total_freight+total_surcharges else 0 end) AS total_surcharges,
+                  SUM (NVL(total_surcharges,0)) AS total_surcharges,
+                  SUM (dhlestg.pack_unit_volume) AS pack_unit_volume,
+                  MAX (account_no) AS account_no,
+                  to_country_id,
+                  from_country_id,
+                  tracking_no,
+                  pack_unit_no,
+                  last_modified_by,
+                  warehouse_id
+             FROM t_inv_shpmt_dhle_stg dhlestg,
+              t_out_cost_type cost
+              --INNER JOIN t_out_cost_type cost ON dhlestg.cost_type_id=cost.cost_type_id
+            WHERE     dhlestg.loading_status = pkg_common_util.v_preprocess_start_status
+                  AND dhlestg.cost_type_id=cost.cost_type_id
+						            AND NOT EXISTS
+                             (SELECT 1
+                                FROM t_invoice_summary
+                               WHERE     invoice_no = dhlestg.invoice_no
+                                     AND carrier_id = dhlestg.carrier_id
+                                     --    AND warehouse_id = dhlstg.warehouse_id
+                                     AND active_status = dhlestg.active_status)
+               GROUP BY carrier_id,
+                  invoice_no,
+                  shipment_no,
+                  active_status,
+                  flow_id,
+                  currency_id,
+                  carrier_shipment_no,
+                  to_country_id,
+                  from_country_id,
+                  tracking_no,
+                  pack_unit_no,
+                  last_modified_by,
+                  warehouse_id) stg
+                  --LEFT OUTER JOIN t_wms_shipments wms_shpmnt ON stg.shipment_no=wms_shpmnt.shipment_no
+                  --LEFT OUTER JOIN t_wms_carton wms_crtn ON wms_shpmnt.shipment_no=wms_crtn.shipment_no
+                  LEFT OUTER JOIN t_wms_shipments wms_shpmnt ON stg.shipment_no=wms_shpmnt.shipment_no and wms_shpmnt.active_status='Y'
+                  LEFT OUTER JOIN t_wms_carton wms_crtn ON wms_shpmnt.wms_id=wms_crtn.wms_id and wms_crtn.active_status='Y'
+                  ;
+
+
+        CURSOR dhle_shpmt_summary
+        IS
+           SELECT invoice_no,
+                  invoice_name,
+                  invoice_date,
+                  carrier_id,
+                  currency_id,
+                  region_id,
+                  match_status,
+                  approval_status,
+                  SUM (total_charges) AS total_charges,
+                  SUM (total_pack_units) AS total_pack_units,
+                  SUM (total_weight) AS total_weight,
+                  SUM (total_volume) AS total_volume,
+                  SUM (total_freight) AS total_freight,
+                  SUM (total_surcharges) AS total_surcharges,
+                  SUM (total_toll) AS total_toll,
+                  MAX (error_status) AS error_status,
+                  reject_status,
+                  inv_sent_to_ams_status,
+                  weight_unit,
+                  active_status,
+                  last_modified_by,
+                  MAX (warehouse_id) AS warehouse_id
+             FROM t_invoice_shipments 	invshpmt
+             WHERE     invshpmt.status =
+                         pkg_common_util.v_invshp_loading_completed
+                  AND invshpmt.carrier_id=9
+                  AND NOT EXISTS
+                             (SELECT 1
+                                FROM t_invoice_summary
+                               WHERE     invoice_no = invshpmt.invoice_no
+                                     -- AND warehouse_id = invshpmt.warehouse_id
+                                     AND carrier_id = invshpmt.carrier_id
+                                     AND active_status = invshpmt.active_status)
+            GROUP BY invoice_no,
+                  invoice_name,
+                  invoice_date,
+                  carrier_id,
+                  currency_id,
+                  region_id,
+                  match_status,
+                  approval_status,
+                  reject_status,
+                  inv_sent_to_ams_status,
+                  weight_unit,
+                  active_status,
+                  last_modified_by;
+
+        TYPE tbl_typ IS TABLE OF dhle_shpmt_view%ROWTYPE;
+        v_tbl_typ        tbl_typ;
+
+        TYPE tbl_typ_dup_dhle_inv IS TABLE OF dhle_dup_inv_view%ROWTYPE;
+        v_dhle_dup_inv    tbl_typ_dup_dhle_inv;
+
+        TYPE tbl_typ_shpcrt_inv IS TABLE OF dhle_shpmt_crtn_loaded_view%ROWTYPE;
+        v_shpcrtn_dhle    tbl_typ_shpcrt_inv;
+
+        TYPE tbl_typ_crtn IS TABLE OF dhle_crtn_view%ROWTYPE;
+        v_crtn_tbl_typ   tbl_typ_crtn;
+
+        TYPE tbl_typ_summ IS TABLE OF dhle_shpmt_summary%ROWTYPE;
+        v_summ_tbl_typ   tbl_typ_summ;
+
+        lv_inv_sum_id		NUMBER;
+        lv_inv_ship_id	NUMBER;
+        lv_inv_carton_id	NUMBER;
+
+  BEGIN
+    --DBMS_OUTPUT.PUT_LINE('STAJ LOAD!!');
+
+      v_procedure_name := 'PR_LOAD_DHL_EXP_INV';
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+
+       pkg_common_util.pr_event_log (p_event_id          => v_event_id,
+                                    p_process_id        => v_job_id,
+                                    p_proc_name         => v_procedure_name,
+                                    p_no_of_rec_proce   => v_no_of_rec_proces,
+                                    p_status            => c_status_start,
+                                    p_process_name      => v_package_name,
+                                    p_warehouse_code    => v_warehouse_code);
+
+      OPEN dhle_dup_inv_view;
+
+      LOOP
+         FETCH dhle_dup_inv_view
+            BULK COLLECT INTO v_dhle_dup_inv;
+
+         EXIT WHEN v_dhle_dup_inv.COUNT = 0;
+
+         FOR i IN 1 .. v_dhle_dup_inv.COUNT
+         LOOP
+            v_err_msg :=
+                  'Duplicate invoice_no '
+               || v_dhle_dup_inv (i).invoice_no
+               || ' found. Invoice rejected.';
+            -- log record into t_fia_error_log table for the failure records
+            pkg_common_util.pr_error_log (
+               p_event_id        => v_event_id,
+               p_error_type      => pkg_common_util.v_technical_error,
+               p_error_process   => pkg_common_util.v_err_process_inld,
+               p_invoice_no      => v_dhle_dup_inv (i).invoice_no,
+               p_log_level       => pkg_common_util.v_error_5,
+               p_log_message     => v_err_msg,
+               p_created_by      => v_procedure_name);
+            v_mail_msg :=
+                  pkg_common_util.v_mail_job_name_inld
+               || ' :'
+               || 'DHLE'
+               || ': Duplicate invoice_no: '
+               || v_dhle_dup_inv (i).invoice_no
+               || ' found. Invoice '
+               || v_dhle_dup_inv (i).invoice_name
+               || ' rejected.';
+            pkg_common_util.pr_inv_email_message (
+               p_jobname          => v_mail_msg,
+               p_error_process    => pkg_common_util.v_err_process_inld,
+               p_process_id       => v_job_id,
+               p_interface_name   => v_package_name,
+               p_invoice_no       => v_dhle_dup_inv (i).invoice_no);
+            pkg_common_util.pr_inv_email_message_cl_tk (
+               p_jobname          => v_mail_msg,
+               p_error_process    => pkg_common_util.v_err_process_inld,
+               p_process_id       => v_job_id,
+               p_interface_name   => v_package_name,
+               p_invoice_no       => v_dhle_dup_inv (i).invoice_no);
+
+            -- update status to pre-process error status if duplicate invoice found
+            UPDATE t_inv_shpmt_dhle_stg
+               SET loading_status = pkg_common_util.v_preprocess_error_status
+             WHERE     invoice_no = v_dhle_dup_inv (i).invoice_no
+                   AND loading_status =
+                          pkg_common_util.v_preprocess_start_status;
+
+            COMMIT;
+         END LOOP;
+      END LOOP;
+
+      CLOSE dhle_dup_inv_view;
+
+      OPEN dhle_shpmt_view;
+      LOOP
+          FETCH dhle_shpmt_view
+            BULK COLLECT INTO v_tbl_typ
+            LIMIT v_batch_size;
+
+          v_no_of_rec_proces := v_no_of_rec_proces + v_tbl_typ.COUNT;
+          EXIT WHEN v_tbl_typ.COUNT = 0;
+
+          FOR i IN 1 .. v_tbl_typ.COUNT
+          LOOP
+              BEGIN
+                  SELECT COUNT (shipment_no)
+                  INTO v_ext_shipment_count
+                  FROM t_invoice_shipments
+                  WHERE     shipment_no = v_tbl_typ (i).shipment_no
+                      AND carrier_id = v_tbl_typ (i).carrier_id
+                      AND flow_id = v_tbl_typ (i).flow_id
+                      AND warehouse_id = v_tbl_typ (i).warehouse_id
+                      AND active_status = v_tbl_typ (i).active_status;
+
+                   IF (v_ext_shipment_count > 0) THEN
+                     v_dup_shipment_flag := 1;
+                     v_cost_category_dbl_bkd := 150;
+                     v_err_sts := v_yes_const;
+                   ELSE
+                    v_dup_shipment_flag := 0;
+                    v_cost_category_dbl_bkd := null;
+                    v_err_sts := v_no_const;
+                   END IF;
+
+                   --DBMS_OUTPUT.PUT_LINE('STAJ1 INOICE_SHIPMENTS');
+
+                   lv_inv_ship_id:=	seq_inv_ship_id.NEXTVAL;
+                   INSERT INTO t_invoice_shipments (inv_id,
+                                                invoice_no,
+                                                carrier_id,
+                                                service_id,
+                                                total_charges,
+                                                currency_id,
+                                                carrier_shipment_no,
+                                                total_pack_units,
+                                                total_weight,
+                                                total_cartons,
+                                                total_pallets,
+                                                total_volume,
+                                                total_freight,
+                                                total_toll,
+                                                total_surcharges,
+                                                weight_unit,
+                                                pack_unit_volume,
+                                                pickup_date,
+                                                load_no,
+                                                delivery_note_no,
+                                                account_no,
+                                                shipment_no,
+                                                to_city,
+                                                zip_code,
+                                                to_country_id,
+                                                sender_name,
+                                                customer_name,
+                                                shiptype_id,
+                                                from_country_id,
+                                                from_zip,
+                                                from_city,
+                                                charge_desc,
+                                                incoterm,
+                                                shipment_info,
+                                                ship_ref_no,
+                                                flow_id,
+                                                invoice_name,
+                                                invoice_date,
+                                                region_id,
+                                                active_status,
+                                                match_status,
+                                                approval_status,
+                                                err_dbl_bkg,
+                                                cost_category_id,
+                                                error_status,
+                                                reject_status,
+                                                inv_sent_to_ams_status,
+                                                creation_date,
+                                                modification_date,
+                                                last_modified_by,
+                                                warehouse_id,
+                                                pallet_id,
+                                                status)
+                    VALUES (lv_inv_ship_id,
+                            v_tbl_typ (i).invoice_no,
+                            v_tbl_typ (i).carrier_id,
+                            v_tbl_typ (i).service_id,
+                            v_tbl_typ (i).total_charges,
+                            v_tbl_typ (i).currency_id,
+                            v_tbl_typ (i).carrier_shipment_no,
+                            v_tbl_typ (i).total_pack_units,
+                            v_tbl_typ (i).total_weight,
+                            v_tbl_typ (i).total_cartons,
+                            v_tbl_typ (i).total_pallets,
+                            v_tbl_typ (i).total_volume,
+                            v_tbl_typ (i).total_freight,
+                            v_tbl_typ (i).total_toll,
+                            v_tbl_typ (i).total_surcharges,
+                            pkg_common_util.v_exp_kg_rate_unit,
+                            v_tbl_typ (i).pack_unit_volume,
+                            v_tbl_typ (i).pickup_date,
+                            v_tbl_typ (i).load_no,
+                            v_tbl_typ (i).delivery_note_no,
+                            v_tbl_typ (i).account_no,
+                            v_tbl_typ (i).shipment_no,
+                            v_tbl_typ (i).to_city,
+                            v_tbl_typ (i).zip_code,
+                            v_tbl_typ (i).to_country_id,
+                            v_tbl_typ (i).sender_name,
+                            v_tbl_typ (i).customer_name,
+                            v_tbl_typ (i).shiptype_id,
+                            v_tbl_typ (i).from_country_id,
+                            v_tbl_typ (i).from_zip,
+                            v_tbl_typ (i).from_city,
+                            v_tbl_typ (i).charge_desc,
+                            v_tbl_typ (i).incoterm,
+                            v_tbl_typ (i).shipment_info,
+                            v_tbl_typ (i).ship_ref_no,
+                            v_tbl_typ (i).flow_id,
+                            v_tbl_typ (i).invoice_name,
+                            v_tbl_typ (i).invoice_date,
+                            v_regionid_const,
+                            v_active_flag,
+                            v_def_match_status,
+                            v_def_approval_status,
+                            v_dup_shipment_flag,
+                            v_cost_category_dbl_bkd,
+                            v_err_sts,
+                            v_def_reject_status,
+                            v_def_sent_ams_status,
+                            SYSDATE,
+                            SYSDATE,
+                            v_procedure_name,
+                            v_tbl_typ (i).warehouse_id,
+                            v_tbl_typ (i).pallet_id,
+                            pkg_common_util.v_invshp_loading_completed);
+
+      INSERT INTO t_invoice_shipments_lines(inv_id,cost_type_id,cost,charge_type)
+				SELECT lv_inv_ship_id,cc.cost_type_id, SUM(CASE WHEN cc.charge_type=pkg_common_util.v_freight THEN total_freight
+				                                             WHEN cc.charge_type=pkg_common_util.v_toll THEN total_toll
+															 WHEN cc.charge_type=pkg_common_util.v_surcharges THEN total_freight END),cc.charge_type
+				FROM  t_inv_shpmt_dhle_stg dhlestg,
+				      t_out_cost_type cc
+				WHERE  dhlestg.loading_status = 	pkg_common_util.v_preprocess_start_status
+						AND dhlestg.carrier_id = v_tbl_typ (i).carrier_id
+						AND dhlestg.invoice_no = v_tbl_typ (i).invoice_no
+						AND dhlestg.shipment_no = v_tbl_typ (i).shipment_no
+						AND dhlestg.active_status = 	v_tbl_typ (i).active_status
+						AND dhlestg.warehouse_id = v_tbl_typ (i).warehouse_id
+						AND dhlestg.flow_id = v_tbl_typ (i).flow_id
+						AND dhlestg.cost_type_id = cc.cost_type_id
+				GROUP BY cc.cost_type_id,cc.charge_type
+				union ALL
+        SELECT lv_inv_ship_id,cc.cost_type_id, SUM(Z_EXTRA_CHARGE_AMOUNT_1),cc.charge_type
+				FROM  t_inv_shpmt_dhle_stg dhlestg,
+				      t_out_cost_type cc
+				WHERE  dhlestg.loading_status = 	pkg_common_util.v_preprocess_start_status
+						AND dhlestg.carrier_id = v_tbl_typ (i).carrier_id
+						AND dhlestg.invoice_no = v_tbl_typ (i).invoice_no
+						AND dhlestg.shipment_no = v_tbl_typ (i).shipment_no
+						AND dhlestg.active_status = 	v_tbl_typ (i).active_status
+						AND dhlestg.warehouse_id = v_tbl_typ (i).warehouse_id
+						AND dhlestg.flow_id = v_tbl_typ (i).flow_id
+						AND dhlestg.shiptype_id = cc.shiptype_id
+						AND cc.cost_type_desc='Fuel Surcharge'
+						AND dhlestg.total_surcharges>0 and dhlestg.Z_EXTRA_CHARGE_AMOUNT_1>0
+				GROUP BY cc.cost_type_id,cc.charge_type
+        union ALL
+        SELECT lv_inv_ship_id,cc.cost_type_id, SUM(Z_EXTRA_CHARGE_AMOUNT_2),cc.charge_type
+				FROM  t_inv_shpmt_dhle_stg dhlestg,
+				      t_out_cost_type cc
+				WHERE  dhlestg.loading_status = 	pkg_common_util.v_preprocess_start_status
+						AND dhlestg.carrier_id = v_tbl_typ (i).carrier_id
+						AND dhlestg.invoice_no = v_tbl_typ (i).invoice_no
+						AND dhlestg.shipment_no = v_tbl_typ (i).shipment_no
+						AND dhlestg.active_status = 	v_tbl_typ (i).active_status
+						AND dhlestg.warehouse_id = v_tbl_typ (i).warehouse_id
+						AND dhlestg.flow_id = v_tbl_typ (i).flow_id
+						AND dhlestg.shiptype_id = cc.shiptype_id
+						AND cc.cost_type_desc='REMOTE AREA DELIVERY'
+						AND dhlestg.total_surcharges>0 and dhlestg.Z_EXTRA_CHARGE_AMOUNT_2>0
+				GROUP BY cc.cost_type_id,cc.charge_type;
+--				SELECT lv_inv_ship_id,cc.cost_type_id, SUM(total_surcharges),cc.charge_type
+--				FROM  t_inv_shpmt_dhle_stg dhlestg,
+--				      t_out_cost_type cc
+--				WHERE  dhlestg.loading_status = 	pkg_common_util.v_preprocess_start_status
+--						AND dhlestg.carrier_id = v_tbl_typ (i).carrier_id
+--						AND dhlestg.invoice_no = v_tbl_typ (i).invoice_no
+--						AND dhlestg.shipment_no = v_tbl_typ (i).shipment_no
+--						AND dhlestg.active_status = 	v_tbl_typ (i).active_status
+--						AND dhlestg.warehouse_id = v_tbl_typ (i).warehouse_id
+--						AND dhlestg.flow_id = v_tbl_typ (i).flow_id
+--						AND dhlestg.shiptype_id = cc.shiptype_id
+--						AND cc.cost_type_desc='Other Surcharges'
+--						AND dhlestg.total_surcharges>0
+--				GROUP BY cc.cost_type_id,cc.charge_type;
+               COMMIT;
+            EXCEPTION
+               WHEN OTHERS
+               THEN
+                  v_err_msg := SQLERRM;
+                  v_err_msg :=
+                        v_err_msg
+                     || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+
+                  UPDATE t_inv_shpmt_dhle_stg dhlestg
+                     SET dhlestg.loading_status =
+                            pkg_common_util.v_invshp_loading_error,
+                         dhlestg.modification_date = SYSDATE
+                   WHERE     dhlestg.loading_status =
+                                pkg_common_util.v_preprocess_start_status
+                         AND dhlestg.carrier_id = v_tbl_typ (i).carrier_id
+                         AND dhlestg.invoice_no = v_tbl_typ (i).invoice_no
+                         AND dhlestg.shipment_no = v_tbl_typ (i).shipment_no
+                         AND dhlestg.active_status =
+                                v_tbl_typ (i).active_status
+                         AND dhlestg.warehouse_id = v_tbl_typ (i).warehouse_id
+                         AND dhlestg.flow_id = v_tbl_typ (i).flow_id;
+
+                  COMMIT;
+                  -- log record into t_fia_error_log table for the failure records
+                  pkg_common_util.pr_error_log (
+                     p_event_id           => v_event_id,
+                     p_warehouse_id       => v_tbl_typ (i).warehouse_id,
+                     p_carrier_id         => v_tbl_typ (i).carrier_id,
+                     p_flow_id            => v_tbl_typ (i).flow_id,
+                     p_shipment_no        => v_tbl_typ (i).shipment_no,
+                     p_invoice_no         => v_tbl_typ (i).invoice_no,
+                     p_delivery_note_no   => v_tbl_typ (i).delivery_note_no,
+                     p_error_type         => pkg_common_util.v_technical_error,
+                     p_error_process      => pkg_common_util.v_err_process_inld,
+                     p_log_level          => pkg_common_util.v_error_5,
+                     p_log_message        => v_err_msg,
+                     p_created_by         => v_procedure_name);
+
+              END;
+          END LOOP;
+      END LOOP;
+      CLOSE dhle_shpmt_view;
+
+      -- log message to indicate shipment load completed
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_inld,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     => v_dhl_exp_shpload_end,
+         p_created_by      => v_procedure_name);
+
+
+      OPEN dhle_crtn_view;
+      LOOP
+         FETCH dhle_crtn_view
+            BULK COLLECT INTO v_crtn_tbl_typ
+            LIMIT v_batch_size;
+
+            v_no_of_rec_proces := v_no_of_rec_proces + v_crtn_tbl_typ.COUNT;
+            EXIT WHEN v_crtn_tbl_typ.COUNT = 0;
+
+         FOR i IN 1 .. v_crtn_tbl_typ.COUNT
+         LOOP
+            BEGIN
+
+            --DBMS_OUTPUT.PUT_LINE('STAJ1 INOICE_CARTONS');
+
+            lv_inv_carton_id:=seq_inv_pack_id.NEXTVAL;
+               INSERT INTO t_invoice_carton (inv_carton_id,
+                                             inv_id,
+                                             invoice_no,
+                                             carrier_id,
+                                             total_charges,
+                                             currency_id,
+                                             total_pack_units,
+                                             total_weight,
+                                             total_volume,
+                                             total_freight,
+                                             total_toll,
+                                             total_surcharges,
+                                             account_no,
+                                             shipment_no,
+                                             to_country_id,
+                                             from_country_id,
+                                             flow_id,
+                                             carton_no,
+                                             tracking_no,
+                                             active_status,
+                                             match_status,
+                                             approval_status,
+                                             error_status,
+                                             reject_status,
+                                             creation_date,
+                                             modification_date,
+                                             last_modified_by,
+                                             warehouse_id,
+                                             status)
+                    VALUES (lv_inv_carton_id,
+                            v_crtn_tbl_typ (i).inv_id,
+                            v_crtn_tbl_typ (i).invoice_no,
+                            v_crtn_tbl_typ (i).carrier_id,
+                            --v_crtn_tbl_typ (i).total_charges,
+                            CASE WHEN v_crtn_tbl_typ (i).wms_shpmnt_total_charges IS NULL OR v_crtn_tbl_typ (i).wms_shpmnt_total_charges=0 THEN 0
+                                 ELSE (v_crtn_tbl_typ (i).wms_crtn_total_charges * v_crtn_tbl_typ (i).stg_total_charges)/v_crtn_tbl_typ (i).wms_shpmnt_total_charges
+                            END,
+                            v_crtn_tbl_typ (i).currency_id,
+                            1,
+                            v_crtn_tbl_typ (i).total_weight,
+                            v_crtn_tbl_typ (i).total_volume,
+                            --v_crtn_tbl_typ (i).total_freight,
+                            CASE WHEN v_crtn_tbl_typ (i).wms_shpmnt_total_charges IS NULL OR v_crtn_tbl_typ (i).wms_shpmnt_total_charges=0 THEN 0
+                                 ELSE (v_crtn_tbl_typ (i).wms_crtn_total_freight * v_crtn_tbl_typ (i).stg_total_charges)/v_crtn_tbl_typ (i).wms_shpmnt_total_charges
+                            END,
+                            --v_crtn_tbl_typ (i).total_toll,
+                            --v_crtn_tbl_typ (i).total_toll *
+                            --(v_crtn_tbl_typ (i).wms_crtn_total_toll/CASE WHEN v_crtn_tbl_typ (i).wms_crtn_total_charges IS NULL OR v_crtn_tbl_typ (i).wms_crtn_total_charges=0 THEN 1 ELSE v_crtn_tbl_typ (i).wms_crtn_total_charges END),
+                            CASE WHEN v_crtn_tbl_typ (i).wms_shpmnt_total_charges IS NULL OR v_crtn_tbl_typ (i).wms_shpmnt_total_charges=0 THEN 0
+                                 ELSE (v_crtn_tbl_typ (i).wms_crtn_total_toll * v_crtn_tbl_typ (i).stg_total_charges)/v_crtn_tbl_typ (i).wms_shpmnt_total_charges
+                            END,
+                            --v_crtn_tbl_typ (i).total_surcharges
+                            CASE WHEN v_crtn_tbl_typ (i).wms_shpmnt_total_charges IS NULL OR v_crtn_tbl_typ (i).wms_shpmnt_total_charges=0 THEN 0
+                                 ELSE (v_crtn_tbl_typ (i).wms_crtn_total_surcharges * v_crtn_tbl_typ (i).stg_total_charges)/v_crtn_tbl_typ (i).wms_shpmnt_total_charges
+                            END,
+                            v_crtn_tbl_typ (i).account_no,
+                            v_crtn_tbl_typ (i).shipment_no,
+                            v_crtn_tbl_typ (i).to_country_id,
+                            v_crtn_tbl_typ (i).from_country_id,
+                            v_crtn_tbl_typ (i).flow_id,
+                            --v_crtn_tbl_typ (i).wms_crtn_carton_no,
+                            CASE
+                                WHEN v_crtn_tbl_typ (i).matching_shpmnt_no is null THEN '999999999'
+                                ELSE v_crtn_tbl_typ (i).wms_crtn_carton_no
+                            END,
+                            v_crtn_tbl_typ (i).tracking_no,
+                            v_active_flag,
+                            v_def_match_status,
+                            v_def_approval_status,
+                            v_no_const,
+                            v_def_reject_status,
+                            SYSDATE,
+                            SYSDATE,
+                            v_procedure_name,
+                            v_crtn_tbl_typ (i).warehouse_id,
+                            pkg_common_util.v_invshp_loading_completed);
+
+				INSERT INTO t_invoice_carton_lines(	inv_carton_id,cost_type_id,cost,charge_type)
+				SELECT lv_inv_carton_id,cc.cost_type_id, SUM(CASE WHEN cc.charge_type=pkg_common_util.v_freight THEN total_freight
+				                                             WHEN cc.charge_type=pkg_common_util.v_toll THEN total_toll
+															 WHEN cc.charge_type=pkg_common_util.v_surcharges THEN total_freight END),cc.charge_type
+				FROM  t_inv_shpmt_dhle_stg dhlestg,
+				      t_out_cost_type cc
+				WHERE dhlestg.loading_status = 	pkg_common_util.v_preprocess_start_status
+					  AND dhlestg.invoice_no =				v_crtn_tbl_typ (i).invoice_no
+					  AND dhlestg.shipment_no =				v_crtn_tbl_typ (i).shipment_no
+					  AND dhlestg.pack_unit_no =				v_crtn_tbl_typ (i).pack_unit_no
+					  AND dhlestg.active_status = 			v_crtn_tbl_typ (i).active_status
+					  AND dhlestg.flow_id = v_crtn_tbl_typ (i).flow_id
+					  AND dhlestg.warehouse_id =				v_crtn_tbl_typ (i).warehouse_id
+					  AND dhlestg.carrier_id =				v_crtn_tbl_typ (i).carrier_id
+					  AND dhlestg.cost_type_id = cc.cost_type_id
+				GROUP BY cc.cost_type_id,cc.charge_type
+				union all
+        SELECT lv_inv_carton_id,cc.cost_type_id, SUM( Z_EXTRA_CHARGE_AMOUNT_1 ),cc.charge_type
+				FROM  t_inv_shpmt_dhle_stg dhlestg,
+				      t_out_cost_type cc
+				WHERE dhlestg.loading_status =	pkg_common_util.v_preprocess_start_status
+					  AND dhlestg.invoice_no = v_crtn_tbl_typ (i).invoice_no
+					  AND dhlestg.shipment_no =	v_crtn_tbl_typ (i).shipment_no
+					  AND dhlestg.pack_unit_no =	v_crtn_tbl_typ (i).pack_unit_no
+					  AND dhlestg.active_status = v_crtn_tbl_typ (i).active_status
+					  AND dhlestg.flow_id = v_crtn_tbl_typ (i).flow_id
+					  AND dhlestg.warehouse_id = v_crtn_tbl_typ (i).warehouse_id
+					  AND dhlestg.carrier_id = v_crtn_tbl_typ (i).carrier_id
+						AND dhlestg.shiptype_id = cc.shiptype_id
+						AND cc.cost_type_desc='Fuel Surcharge'
+						AND dhlestg.total_surcharges>0 and dhlestg.Z_EXTRA_CHARGE_AMOUNT_1>0
+				GROUP BY cc.cost_type_id,cc.charge_type
+        union all
+        SELECT lv_inv_carton_id,cc.cost_type_id, SUM( Z_EXTRA_CHARGE_AMOUNT_2 ),cc.charge_type
+				FROM  t_inv_shpmt_dhle_stg dhlestg,
+				      t_out_cost_type cc
+				WHERE dhlestg.loading_status =	pkg_common_util.v_preprocess_start_status
+					  AND dhlestg.invoice_no = v_crtn_tbl_typ (i).invoice_no
+					  AND dhlestg.shipment_no =	v_crtn_tbl_typ (i).shipment_no
+					  AND dhlestg.pack_unit_no =	v_crtn_tbl_typ (i).pack_unit_no
+					  AND dhlestg.active_status = v_crtn_tbl_typ (i).active_status
+					  AND dhlestg.flow_id = v_crtn_tbl_typ (i).flow_id
+					  AND dhlestg.warehouse_id = v_crtn_tbl_typ (i).warehouse_id
+					  AND dhlestg.carrier_id = v_crtn_tbl_typ (i).carrier_id
+						AND dhlestg.shiptype_id = cc.shiptype_id
+						AND cc.cost_type_desc='REMOTE AREA DELIVERY'
+						AND dhlestg.total_surcharges>0 and dhlestg.Z_EXTRA_CHARGE_AMOUNT_2>0
+				GROUP BY cc.cost_type_id,cc.charge_type;
+--				SELECT lv_inv_carton_id,cc.cost_type_id, SUM( total_surcharges ),cc.charge_type
+--				FROM  t_inv_shpmt_dhle_stg dhlestg,
+--				      t_out_cost_type cc
+--				WHERE dhlestg.loading_status =	pkg_common_util.v_preprocess_start_status
+--					  AND dhlestg.invoice_no = v_crtn_tbl_typ (i).invoice_no
+--					  AND dhlestg.shipment_no =	v_crtn_tbl_typ (i).shipment_no
+--					  AND dhlestg.pack_unit_no =	v_crtn_tbl_typ (i).pack_unit_no
+--					  AND dhlestg.active_status = v_crtn_tbl_typ (i).active_status
+--					  AND dhlestg.flow_id = v_crtn_tbl_typ (i).flow_id
+--					  AND dhlestg.warehouse_id = v_crtn_tbl_typ (i).warehouse_id
+--					  AND dhlestg.carrier_id = v_crtn_tbl_typ (i).carrier_id
+--						AND dhlestg.shiptype_id = cc.shiptype_id
+--						AND cc.cost_type_desc='Other Surcharges'
+--						AND dhlestg.total_surcharges>0
+--				GROUP BY cc.cost_type_id,cc.charge_type;
+               COMMIT;
+
+            EXCEPTION
+               WHEN OTHERS
+               THEN
+                  v_err_msg := SQLERRM;
+                  v_err_msg :=
+                        v_err_msg
+                     || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+
+                  UPDATE t_inv_shpmt_dhle_stg dhlestg
+                     SET dhlestg.loading_status =
+                            pkg_common_util.v_invcrtn_loading_error,
+                         dhlestg.modification_date = SYSDATE
+                   WHERE     dhlestg.loading_status =
+                                pkg_common_util.v_preprocess_start_status
+                         AND dhlestg.invoice_no =
+                                v_crtn_tbl_typ (i).invoice_no
+                         AND dhlestg.shipment_no =
+                                v_crtn_tbl_typ (i).shipment_no
+                         AND dhlestg.pack_unit_no =
+                                v_crtn_tbl_typ (i).pack_unit_no
+                         AND dhlestg.active_status =
+                                v_crtn_tbl_typ (i).active_status
+                         AND dhlestg.flow_id = v_crtn_tbl_typ (i).flow_id
+                         AND dhlestg.warehouse_id =
+                                v_crtn_tbl_typ (i).warehouse_id
+                         AND dhlestg.carrier_id =
+                                v_crtn_tbl_typ (i).carrier_id;
+
+                  COMMIT;
+                  -- log record into t_fia_error_log table for the failure records
+                  pkg_common_util.pr_error_log (
+                     p_event_id        => v_event_id,
+                     p_warehouse_id    => v_crtn_tbl_typ (i).warehouse_id,
+                     p_carrier_id      => v_crtn_tbl_typ (i).carrier_id,
+                     p_flow_id         => v_crtn_tbl_typ (i).flow_id,
+                     p_shipment_no     => v_crtn_tbl_typ (i).shipment_no,
+                     p_carton_nbr      => v_crtn_tbl_typ (i).pack_unit_no,
+                     p_invoice_no      => v_crtn_tbl_typ (i).invoice_no,
+                     p_error_type      => pkg_common_util.v_technical_error,
+                     p_error_process   => pkg_common_util.v_err_process_inld,
+                     p_log_level       => pkg_common_util.v_error_5,
+                     p_log_message     => v_err_msg,
+                     p_created_by      => v_procedure_name);
+            END;
+         END LOOP;
+
+        COMMIT;
+      END LOOP;
+      CLOSE dhle_crtn_view;
+
+      -- log message to indicate carton load completed
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_inld,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     => v_dhl_exp_crtload_end,
+         p_created_by      => v_procedure_name);
+
+      OPEN dhle_shpmt_summary;
+
+      LOOP
+         FETCH dhle_shpmt_summary
+            BULK COLLECT INTO v_summ_tbl_typ
+            LIMIT v_batch_size;
+
+         v_no_of_rec_proces := v_no_of_rec_proces + v_summ_tbl_typ.COUNT;
+         EXIT WHEN v_summ_tbl_typ.COUNT = 0;
+
+         FOR i IN 1 .. v_summ_tbl_typ.COUNT
+         LOOP
+            BEGIN
+               lv_inv_sum_id:=seq_inv_ship_summary.NEXTVAL;
+               INSERT INTO t_invoice_summary (invoice_id,
+                                              invoice_no,
+                                              invoice_name,
+                                              invoice_date,
+                                              carrier_id,
+                                              currency_id,
+                                              region_id,
+                                              load_status,
+                                              match_status,
+                                              approval_status,
+                                              error_status,
+                                              reject_status,
+                                              inv_sent_to_ams_status,
+                                              load_date,
+                                              match_date,
+                                              approval_date,
+                                              reject_date,
+                                              inv_sent_to_ams_date,
+                                              weight_unit,
+                                              inv_total_charges,
+                                              inv_total_shipments,
+                                              inv_total_pack_units,
+                                              inv_total_weight,
+                                              inv_total_volume,
+                                              inv_total_freight,
+                                              inv_total_toll,
+                                              inv_total_surcharges,
+                                              wms_total_charges,
+                                              wms_total_pack_units,
+                                              wms_total_weight,
+                                              wms_total_volume,
+                                              wms_total_freight,
+                                              wms_total_toll,
+                                              wms_total_surcharges,
+                                              invoice_desc,
+                                              active_status,
+                                              creation_date,
+                                              modification_date,
+                                              last_modified_by,
+                                              warehouse_id,
+                                              status)
+                    VALUES (lv_inv_sum_id,
+                            v_summ_tbl_typ (i).invoice_no,
+                            v_summ_tbl_typ (i).invoice_name,
+                            v_summ_tbl_typ (i).invoice_date,
+                            v_summ_tbl_typ (i).carrier_id,
+                            v_summ_tbl_typ (i).currency_id,
+                            v_summ_tbl_typ (i).region_id,
+                            NULL,
+                            v_def_match_status,
+                            v_summ_tbl_typ (i).approval_status,
+                            v_summ_tbl_typ (i).error_status,
+                            v_summ_tbl_typ (i).reject_status,
+                            v_summ_tbl_typ (i).inv_sent_to_ams_status,
+                            NULL,
+                            NULL,
+                            NULL,
+                            NULL,
+                            NULL,
+                            pkg_common_util.v_exp_kg_rate_unit,
+                            v_summ_tbl_typ (i).total_charges,
+                            NULL,
+                            v_summ_tbl_typ (i).total_pack_units,
+                            v_summ_tbl_typ (i).total_weight,
+                            v_summ_tbl_typ (i).total_volume,
+                            v_summ_tbl_typ (i).total_freight,
+                            v_summ_tbl_typ (i).total_toll,
+                            v_summ_tbl_typ (i).total_surcharges,
+                            NULL,
+                            NULL,
+                            NULL,
+                            NULL,
+                            NULL,
+                            NULL,
+                            NULL,
+                            NULL,
+                            v_active_flag,
+                            SYSDATE,
+                            SYSDATE,
+                            v_procedure_name,
+                            v_summ_tbl_typ (i).warehouse_id,
+                            pkg_common_util.v_inv_summ_load_completed);
+
+				INSERT INTO t_invoice_summary_lines(invoice_id,cost_type_id,cost,charge_type)
+				SELECT lv_inv_sum_id,cost_type_id,SUM(cost),charge_type
+				FROM
+				(
+				SELECT cc.cost_type_id, SUM(CASE WHEN cc.charge_type=pkg_common_util.v_freight THEN total_freight
+				                                             WHEN cc.charge_type=pkg_common_util.v_toll THEN total_toll
+															 WHEN cc.charge_type=pkg_common_util.v_surcharges THEN total_freight END) cost,cc.charge_type
+				FROM  t_inv_shpmt_dhle_stg dhlestg,
+					   t_out_cost_type cc
+				WHERE dhlestg.loading_status = 	pkg_common_util.v_preprocess_start_status
+					  AND dhlestg.invoice_no = v_summ_tbl_typ (i).invoice_no
+					 AND dhlestg.carrier_id = v_summ_tbl_typ (i).carrier_id
+					 AND dhlestg.cost_type_id = cc.cost_type_id
+				GROUP BY cc.cost_type_id,cc.charge_type
+				UNION ALL
+        SELECT cc.cost_type_id, SUM(Z_EXTRA_CHARGE_AMOUNT_1 ),cc.charge_type
+				FROM  t_inv_shpmt_dhle_stg dhlestg,
+					   t_out_cost_type cc
+				WHERE dhlestg.loading_status = 	pkg_common_util.v_preprocess_start_status
+					  AND dhlestg.invoice_no = v_summ_tbl_typ (i).invoice_no
+					 AND dhlestg.carrier_id = v_summ_tbl_typ (i).carrier_id
+					 AND dhlestg.shiptype_id = cc.shiptype_id
+						AND cc.cost_type_desc='Fuel Surcharge'
+						AND dhlestg.total_surcharges>0 and dhlestg.Z_EXTRA_CHARGE_AMOUNT_1>0
+				GROUP BY cc.cost_type_id,cc.charge_type
+        UNION ALL
+        SELECT cc.cost_type_id, SUM(Z_EXTRA_CHARGE_AMOUNT_2),cc.charge_type
+				FROM  t_inv_shpmt_dhle_stg dhlestg,
+					   t_out_cost_type cc
+				WHERE dhlestg.loading_status = 	pkg_common_util.v_preprocess_start_status
+					  AND dhlestg.invoice_no = v_summ_tbl_typ (i).invoice_no
+					 AND dhlestg.carrier_id = v_summ_tbl_typ (i).carrier_id
+					 AND dhlestg.shiptype_id = cc.shiptype_id
+						AND cc.cost_type_desc='REMOTE AREA DELIVERY'
+						AND dhlestg.total_surcharges>0 and dhlestg.Z_EXTRA_CHARGE_AMOUNT_2>0
+				GROUP BY cc.cost_type_id,cc.charge_type
+--				SELECT cc.cost_type_id, SUM(total_surcharges ),cc.charge_type
+--				FROM  t_inv_shpmt_dhle_stg dhlestg,
+--					   t_out_cost_type cc
+--				WHERE dhlestg.loading_status = 	pkg_common_util.v_preprocess_start_status
+--					  AND dhlestg.invoice_no = v_summ_tbl_typ (i).invoice_no
+--					 AND dhlestg.carrier_id = v_summ_tbl_typ (i).carrier_id
+--					 AND dhlestg.shiptype_id = cc.shiptype_id
+--						AND cc.cost_type_desc='Other Surcharges'
+--						AND dhlestg.total_surcharges>0
+--				GROUP BY cc.cost_type_id,cc.charge_type
+				) GROUP BY cost_type_id,charge_type;
+              COMMIT;
+
+            EXCEPTION
+               WHEN OTHERS
+               THEN
+                  v_err_msg := SQLERRM;
+                  v_err_msg :=
+                        v_err_msg
+                     || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+
+                  UPDATE t_inv_shpmt_dhle_stg dhlestg
+                     SET dhlestg.loading_status =
+                            pkg_common_util.v_inv_summ_loading_error,
+                         dhlestg.modification_date = SYSDATE
+                   WHERE     dhlestg.loading_status =
+                                pkg_common_util.v_preprocess_start_status
+                         AND dhlestg.invoice_no =
+                                v_summ_tbl_typ (i).invoice_no
+                         -- AND dhlstg.warehouse_id =v_summ_tbl_typ (i).warehouse_id
+                         AND dhlestg.carrier_id =
+                                v_summ_tbl_typ (i).carrier_id;
+
+                  COMMIT;
+                  -- log record into t_fia_error_log table for the failure records
+                  pkg_common_util.pr_error_log (
+                     p_event_id        => v_event_id,
+                     p_warehouse_id    => v_summ_tbl_typ (i).warehouse_id,
+                     p_carrier_id      => v_summ_tbl_typ (i).carrier_id,
+                     p_invoice_no      => v_summ_tbl_typ (i).invoice_no,
+                     p_error_type      => pkg_common_util.v_technical_error,
+                     p_error_process   => pkg_common_util.v_err_process_inld,
+                     p_log_level       => pkg_common_util.v_error_5,
+                     p_log_message     => v_err_msg,
+                     p_created_by      => v_procedure_name);
+            END;
+
+            v_mail_msg :=
+                  pkg_common_util.v_mail_job_name_inld
+               || ' :'
+               || 'DHLE'
+               || ': '
+               || v_summ_tbl_typ (i).invoice_name;
+            pkg_common_util.pr_inv_email_message (
+               p_jobname          => v_mail_msg,
+               p_error_process    => pkg_common_util.v_err_process_inld,
+               p_process_id       => v_job_id,
+               p_interface_name   => v_package_name,
+               p_invoice_no       => v_summ_tbl_typ (i).invoice_no);
+            pkg_common_util.pr_inv_email_message_cl_tk (
+               p_jobname          => v_mail_msg,
+               p_error_process    => pkg_common_util.v_err_process_inld,
+               p_process_id       => v_job_id,
+               p_interface_name   => v_package_name,
+               p_invoice_no       => v_summ_tbl_typ (i).invoice_no);
+         END LOOP;
+
+         COMMIT;
+      END LOOP;
+
+      CLOSE dhle_shpmt_summary;
+
+      OPEN dhle_shpmt_crtn_loaded_view;
+      LOOP
+          FETCH dhle_shpmt_crtn_loaded_view
+            BULK COLLECT INTO v_shpcrtn_dhle
+            LIMIT v_batch_size;
+          EXIT WHEN v_shpcrtn_dhle.COUNT = 0;
+
+          FOR i IN 1 .. v_shpcrtn_dhle.COUNT
+          LOOP
+              BEGIN
+
+                -- update total packunits based on carton_no count for each shipment within an invoice
+               UPDATE t_invoice_shipments s1
+                  SET total_pack_units =
+                         (SELECT COUNT (carton_no)
+                            FROM t_invoice_carton c1
+                           WHERE     s1.shipment_no = c1.shipment_no
+                                 AND s1.invoice_no = c1.invoice_no
+                                 AND c1.active_status = s1.active_status
+                                 AND c1.carrier_id = s1.carrier_id
+                                 AND c1.warehouse_id = s1.warehouse_id
+                                 AND c1.flow_id = s1.flow_id)
+                WHERE     s1.invoice_no = v_shpcrtn_dhle (i).invoice_no
+                      AND s1.carrier_id = 9
+                      AND s1.status =
+                             pkg_common_util.v_invshp_loading_completed
+                      AND s1.warehouse_id = v_warehouse_id
+                      AND s1.active_status = v_active_flag;
+
+               -- update total pallets and cartons count based on carton_no count for shiptype id corresponding to pallets and cartons ***** STAJ SHOULD WE INCLUDE *****
+               UPDATE t_invoice_shipments s1
+                  SET total_pallets =
+                         (SELECT COUNT (carton_no)
+                            FROM t_invoice_carton p1
+                           WHERE     s1.shipment_no = p1.shipment_no
+                                 AND s1.invoice_no = p1.invoice_no
+                                 -- shiptype_id for Pallet shipments
+                                 AND s1.shiptype_id =
+                                        pkg_common_util.v_pallet_shiptype --STAJ CHECK EXPRESS SHIPTYPE
+                                 AND p1.active_status = s1.active_status
+                                 AND p1.carrier_id = s1.carrier_id
+                                 AND p1.warehouse_id = s1.warehouse_id),
+                      total_cartons =
+                         (SELECT COUNT (carton_no)
+                            FROM t_invoice_carton p1
+                           WHERE     s1.shipment_no = p1.shipment_no
+                                 AND s1.invoice_no = p1.invoice_no
+                                 -- shiptype_id other than value corresponding to Parcel shipments
+                                 AND s1.shiptype_id !=
+                                        pkg_common_util.v_pallet_shiptype
+                                 AND p1.active_status = s1.active_status
+                                 AND p1.carrier_id = s1.carrier_id
+                                 AND p1.warehouse_id = s1.warehouse_id),
+                      modification_date = SYSDATE,
+                      last_modified_by = v_procedure_name
+                WHERE     s1.invoice_no = v_shpcrtn_dhle (i).invoice_no
+                      AND s1.carrier_id = 9
+                      AND s1.status =
+                             pkg_common_util.v_invshp_loading_completed
+                      AND s1.warehouse_id = v_warehouse_id
+                      AND s1.active_status = v_active_flag;
+
+               -- update shiptype to FTL if total pallets count is greater than configured value. ***** STAJ SHOULD WE INCLUDE?? *****
+               UPDATE t_invoice_shipments invship
+                  SET invship.shiptype_id = pkg_common_util.v_ftl_shiptype
+                WHERE     invship.invoice_no = v_shpcrtn_dhle (i).invoice_no
+                      AND invship.carrier_id = 9
+                      AND invship.active_status = v_active_flag
+                      AND invship.total_pack_units >
+                             (SELECT pallet_count
+                                FROM t_ftl_config
+                               WHERE     carrier_id = invship.carrier_id
+                                     AND country_id = invship.to_country_id)
+                      AND invship.status =
+                             pkg_common_util.v_invshp_loading_completed
+							 AND shiptype_id=2;
+
+                -- update status of all records in t_invoice_shipments to loading completed
+               UPDATE t_invoice_shipments s1
+                  SET s1.status = pkg_common_util.v_inv_loading_completed
+                WHERE     s1.invoice_no = v_shpcrtn_dhle (i).invoice_no
+                      AND s1.carrier_id = 9
+                      AND s1.active_status = v_active_flag
+                      -- AND s1.warehouse_id = v_warehouse_id
+                      AND s1.status =
+                             pkg_common_util.v_invshp_loading_completed;
+
+               -- get distinct warehouses per invoice and carrier
+               SELECT COUNT (DISTINCT warehouse_id)
+                 INTO v_warehouse_count
+                 FROM t_invoice_shipments invship
+                WHERE     invship.invoice_no = v_shpcrtn_dhle (i).invoice_no
+                      AND invship.carrier_id =9
+                      AND invship.active_status = v_active_flag;
+
+               -- if an invoice contains multiple warehouse shipments then the Warehouse id to be set to consolidated warehouse in summary table
+               IF (v_warehouse_count > 1)
+               THEN
+                  UPDATE t_invoice_summary invsum
+                     SET invsum.warehouse_id = v_warehouse_consolidated
+                   WHERE     invsum.invoice_no = v_shpcrtn_dhle (i).invoice_no
+                         AND invsum.carrier_id = 9
+                         AND invsum.active_status = v_active_flag;
+               END IF;
+
+                -- update total pallets and cartons count based on the count for all shipments in an invoice file  ***** STAJ SHOULD WE INCLUDE?? *****
+               UPDATE t_invoice_summary summ
+                  SET status = pkg_common_util.v_inv_loading_completed,
+                      total_pallets =
+                         (SELECT SUM (total_pallets)
+                            FROM t_invoice_shipments s1
+                           WHERE     s1.invoice_no = summ.invoice_no --AND s1.warehouse_id = summ.warehouse_id
+                                 AND s1.carrier_id = summ.carrier_id),
+                      total_cartons =
+                         (SELECT SUM (total_cartons)
+                            FROM t_invoice_shipments s1
+                           WHERE     s1.invoice_no = summ.invoice_no -- AND s1.warehouse_id = summ.warehouse_id
+                                 AND s1.carrier_id = summ.carrier_id),
+                      inv_total_shipments =
+                         (SELECT COUNT (shipment_no)
+                            FROM t_invoice_shipments s1
+                           WHERE     s1.invoice_no = summ.invoice_no -- AND s1.warehouse_id = summ.warehouse_id
+                                 AND s1.carrier_id = summ.carrier_id),
+                      inv_total_pack_units =
+                         (SELECT SUM (total_pack_units)
+                            FROM t_invoice_shipments s1
+                           WHERE     s1.invoice_no = summ.invoice_no --AND s1.warehouse_id = summ.warehouse_id
+                                 AND s1.carrier_id = summ.carrier_id)
+                WHERE     summ.invoice_no = v_shpcrtn_dhle (i).invoice_no
+                      AND summ.carrier_id = 9
+                      AND summ.status =
+                             pkg_common_util.v_inv_summ_load_completed
+                      --AND summ.warehouse_id = v_warehouse_id
+                      AND summ.active_status = v_active_flag;
+
+                -- update loading_status to invoice loading complete in staging table
+               -- this enables archiving of records in staging table
+               UPDATE t_inv_shpmt_dhle_stg dhlestg
+                  SET dhlestg.loading_status =
+                         pkg_common_util.v_inv_loading_completed,
+                      dhlestg.modification_date = SYSDATE,
+                      dhlestg.last_modified_by = v_procedure_name
+                WHERE     dhlestg.loading_status =
+                             pkg_common_util.v_preprocess_start_status
+                      AND dhlestg.invoice_no = v_shpcrtn_dhle (i).invoice_no;
+
+               COMMIT;
+               pkg_common_util.pr_error_log (
+                  p_event_id        => v_event_id,
+                  p_error_type      => pkg_common_util.v_technical_error,
+                  p_error_process   => pkg_common_util.v_err_process_inld,
+                  p_log_level       => pkg_common_util.v_debug_3,
+                  p_log_message     =>    'total_pallets total_cartons updated for invoice no: '
+                                       || v_shpcrtn_dhle (i).invoice_no,
+                  p_created_by      => v_procedure_name);
+
+              END;
+
+          END LOOP;
+      END LOOP;
+      CLOSE dhle_shpmt_crtn_loaded_view;
+
+       -- log message to indicate carton load completed
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_err_process_inld,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     => v_dhl_exp_sumload_end,
+         p_created_by      => v_procedure_name);
+
+      -- event log to indicate that load procedure for DHL Express completed
+      pkg_common_util.pr_event_log (p_event_id          => v_event_id,
+                                    p_process_id        => v_job_id,
+                                    p_proc_name         => v_procedure_name,
+                                    p_no_of_rec_proce   => v_no_of_rec_proces,
+                                    p_status            => c_status_end,
+                                    p_process_name      => v_package_name,
+                                    p_warehouse_code    => v_warehouse_code);
+
+  END;
+
+  FUNCTION fn_return_charge_base_costtype
+	(
+		pi_shiptype_id				IN NUMBER,
+		pi_carrier					IN NUMBER,
+		pi_code						IN VARCHAR2,
+		pi_text						IN VARCHAR2,
+		pi_charge_type				IN VARCHAR2,
+		pi_flow_id					IN NUMBER
+	) RETURN NUMBER
+	IS
+		lv_cost_type_id 			NUMBER;
+		lv_code						VARCHAR2(100):=NVL(UPPER(TRIM(pi_code)),'-');
+		lv_text						VARCHAR2(100):=NVL(UPPER(TRIM(pi_text)),'-');
+		lv_charge_code				VARCHAR2(100):=UPPER(TRIM(pi_charge_type));
+	BEGIN
+			--dbms_output.put_line('staj pi_code!!:'||pi_code||'::'||lv_text);
+      --dbms_output.put_line('staj 22 lv_code!!:'||pi_code||'::'||lv_text);
+				BEGIN
+					EXECUTE IMMEDIATE 'SELECT cost_type_id FROM t_carrier_cost_type_mapping WHERE
+						  ship_type_id=:1 AND  carrier_id=:2 AND  UPPER(TRIM(NVL(code,''-'')))=:3 AND  UPPER(TRIM(NVL(text,''-'')))=:4 AND
+						  flow_id=:5' INTO lv_cost_type_id
+						  USING pi_shiptype_id,pi_carrier,lv_code,lv_text,pi_flow_id;
+
+				EXCEPTION
+					WHEN OTHERS THEN
+					    --dbms_output.put_line(pi_shiptype_id||','||pi_carrier||','||lv_code||','||lv_text||','||pi_flow_id||' ERROR:'||SQLERRM);
+						EXECUTE IMMEDIATE 'SELECT cost_type_id FROM t_out_cost_type WHERE
+							  shiptype_id	=:1 AND
+							  cost_type_desc LIKE ''Unknown charge type for%'' AND ROWNUM=1' INTO lv_cost_type_id
+							  USING pi_shiptype_id;
+
+				END;
+			RETURN lv_cost_type_id;
+	EXCEPTION
+		WHEN OTHERS THEN
+			--dbms_output.put_line('sqlerrm:'||sqlerrm);
+			RETURN NULL;
+	END fn_return_charge_base_costtype;
+
+ END pkg_out_invoice_loading_dhlexp;

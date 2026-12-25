@@ -1,0 +1,1 @@
+create or replace TYPE       "GNTT_INV_MATCH_REC"                                          AS TABLE OF 	go_inv_match_rec;

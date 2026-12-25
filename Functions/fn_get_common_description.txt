@@ -1,0 +1,80 @@
+create or replace FUNCTION fn_get_common_description
+(
+	pi_value				IN	VARCHAR2,
+	pi_type					IN	VARCHAR2 -- CARRIER --Carrier COST_TYPE --Cost Type id --COUNTRY Country Description CURRENCY--Currency Description
+)
+RETURN VARCHAR2
+IS
+	lv_value				VARCHAR2(100);
+BEGIN
+	--Carrier Description
+	IF ( pi_type = 'CARRIER' OR pi_type = 'CARRIER_CODE' ) THEN
+
+		SELECT DECODE( pi_type,'CARRIER',carrier_name,carrier_code) INTO lv_value
+		FROM t_carrier
+		WHERE carrier_id = pi_value;
+
+    -- Carrier ID based on Carrier Code
+    ELSIF ( pi_type = 'CARRIER_ID' )THEN
+
+        SELECT carrier_id INTO lv_value
+        FROM   t_carrier
+        WHERE  carrier_code = pi_value;
+
+
+    ---Cost Type description
+	ELSIF ( pi_type = 'COST_TYPE' OR pi_type = 'COST_TYPE_CODE' )THEN
+
+		SELECT DECODE( pi_type,'COST_TYPE',cost_type_desc,cost_type_code) INTO lv_value
+		FROM   t_costtype
+		WHERE cost_type_id = pi_value;
+
+    ---Cost Type ID
+    ELSIF ( pi_type = 'COST_TYPE_ID')THEN
+
+        SELECT COST_TYPE_ID INTO lv_value
+        FROM   t_costtype
+        WHERE cost_type_code = pi_value;
+
+    --Country Description
+	ELSIF (pi_type = 'COUNTRY' OR pi_type = 'COUNTRY_CODE' ) THEN
+
+		SELECT DECODE(pi_type,'COUNTRY',country_name,country_code) INTO lv_value
+		FROM   t_country
+		WHERE  country_id = pi_value;
+
+    --Currency Description
+    ELSIF ( pi_type ='CURRENCY' OR pi_type= 'CURRENCY_CODE' ) THEN
+
+		SELECT DECODE(pi_type,'CURRENCY',currency_description,currency) INTO lv_value
+		FROM t_currency
+		WHERE currency_id = pi_value;
+
+    ELSIF (pi_type ='SHIP_TYPE' OR pi_type= 'SHIP_TYPE_CODE')  THEN
+
+        SELECT DECODE(pi_type,'SHIP_TYPE',shiptype_description,shiptype_code) INTO lv_value
+        FROM t_shiptype
+        WHERE shiptype_id = pi_value;
+
+    ELSIF (pi_type ='FACTORY' OR pi_type= 'FACTORY_CODE')  THEN
+
+        SELECT DECODE(pi_type,'FACTORY',factory_name,factory_code) INTO lv_value
+        FROM t_factory
+        WHERE factory_id = pi_value;
+
+
+
+    ELSIF (pi_type ='REGION' OR pi_type= 'REGION_CODE')  THEN
+
+        SELECT DECODE(pi_type,'REGION',region_name,region_code) INTO lv_value
+        FROM t_region
+        WHERE region_id = pi_value;
+
+	END IF;
+
+	RETURN lv_value;
+
+EXCEPTION
+	WHEN OTHERS THEN
+		RETURN NULL;
+END fn_get_common_description;

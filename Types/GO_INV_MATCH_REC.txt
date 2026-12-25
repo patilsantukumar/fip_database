@@ -1,0 +1,22 @@
+create or replace TYPE       "GO_INV_MATCH_REC"                                          AS OBJECT
+	(
+		lr_invoice_no   VARCHAR2(40),
+		lr_carrier_id NUMBER,
+		lr_currency_id NUMBER,
+		lr_invoiced_cost NUMBER,
+		lr_master_bl_no VARCHAR2(40),
+		lr_shiptype_id NUMBER,
+		lr_incoterm_id NUMBER,
+		lr_shipment_date DATE,
+		lr_invoice_status NUMBER,
+		lr_calculated_cost NUMBER,
+		lr_error_status VARCHAR2(3),
+		lr_notification_msg varchar2(1000),
+		lr_notification_category varchar2(1000),
+		lr_market_user_grp_id number,
+		lr_inv_id number,
+		lr_rowid VARCHAR2(50),
+		lr_error_message VARCHAR2(1000),
+		lr_notes VARCHAR2(1000),
+		lr_validation_notes VARCHAR2(1000)
+	);

@@ -1,0 +1,977 @@
+create or replace PACKAGE BODY     pkg_common_util
+IS
+   /**************************************************************************************************
+            NAME:       PKG_LOGGING
+            PURPOSE:    This procedure is used to log event/error handling and also to find the execution time
+            REVISIONS:
+            VER            DATE                   AUTHOR             DESCRIPTION
+            ---------  ----------            ---------------     ---------------------
+            1.0        12/09/2014                 Sai           Created this Package.
+   ***************************************************************************************************/
+
+   FUNCTION fn_check_job (p_job_id NUMBER)
+      RETURN VARCHAR2
+   IS
+      /***************************************************************************************************************************************************
+          NAME:       fn_check_job
+          PURPOSE:    This procedure is used to check the status of the previous publishing
+          REVISIONS:
+          VER            DATE                   AUTHOR             DESCRIPTION
+          ---------  ----------            ---------------     ------------------------------------
+          1.0        11/26/2014                 Sai               Created this Procedure.
+       ****************************************************************************************************************************************************/
+
+      v_check_status   VARCHAR2 (10);
+   BEGIN
+      SELECT current_status
+        INTO v_check_status
+        FROM t_job
+       WHERE job_id = p_job_id;
+
+      RETURN v_check_status;
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         RAISE;
+   END fn_check_job;
+
+   FUNCTION fn_enable_flag (p_job_id NUMBER)
+      RETURN VARCHAR2
+   IS
+      v_enable_flag   VARCHAR2 (10);
+   BEGIN
+      SELECT enable_flag
+        INTO v_enable_flag
+        FROM t_job
+       WHERE job_id = p_job_id;
+
+
+      RETURN v_enable_flag;
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         RAISE;
+   END;
+
+   PROCEDURE pr_update_start_t_job (p_job_id NUMBER, p_status VARCHAR2)
+   IS
+   BEGIN
+      UPDATE t_job
+         SET current_status = p_status,
+             start_time = SYSDATE,
+             end_time = NULL,
+             started_by = 'FIA_SCHEDULER'
+       WHERE job_id = p_job_id;
+
+      COMMIT;
+   END;
+
+   PROCEDURE pr_update_t_job (p_job_id NUMBER, p_status VARCHAR2)
+   IS
+   BEGIN
+      UPDATE t_job
+         SET current_status = p_status, end_time = SYSDATE
+       WHERE job_id = p_job_id;
+
+      COMMIT;
+   END;
+
+   PROCEDURE pr_event_log (p_event_id            NUMBER,
+                           p_process_id          NUMBER,
+                           p_proc_name           VARCHAR2,
+                           p_no_of_rec_proce     NUMBER,
+                           p_status              VARCHAR2,
+                           p_process_name        VARCHAR2,
+                           p_error_message       VARCHAR2 DEFAULT NULL,
+                           p_warehouse_code      VARCHAR2 DEFAULT 'ALL',
+                           p_last_modified_by    VARCHAR2 DEFAULT NULL)
+   IS
+      /****************************************************************************************************
+            NAME:       pr_event_log
+            PURPOSE:    This procedure is used to log the execution log in t_event_log table
+      *****************************************************************************************************/
+      v_last_modified_by   VARCHAR2 (100);
+   BEGIN
+      IF p_last_modified_by IS NOT NULL
+      THEN
+         v_last_modified_by := p_last_modified_by;
+      ELSE
+         v_last_modified_by := p_process_name;
+      END IF;
+
+      MERGE INTO t_fia_event_log
+           USING DUAL
+              ON (event_id = p_event_id)
+      WHEN MATCHED
+      THEN
+         UPDATE SET procedure_name = p_proc_name,
+                    process_id = p_process_id,
+                    no_of_records_processed = p_no_of_rec_proce,
+                    procedure_status = p_status,
+                    process_name = p_process_name,
+                    execution_end_time = SYSDATE,
+                    error_message = p_error_message,
+                    warehouse_code = p_warehouse_code,
+                    last_modified_by = v_last_modified_by
+      WHEN NOT MATCHED
+      THEN
+         INSERT     (event_id,
+                     process_id,
+                     procedure_name,
+                     no_of_records_processed,
+                     procedure_status,
+                     process_name,
+                     execution_start_time,
+                     error_message,
+                     warehouse_code,
+                     last_modified_by)
+             VALUES (p_event_id,
+                     p_process_id,
+                     p_proc_name,
+                     p_no_of_rec_proce,
+                     p_status,
+                     p_process_name,
+                     SYSDATE,
+                     p_error_message,
+                     p_warehouse_code,
+                     v_last_modified_by);
+
+
+      COMMIT;
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         RAISE;
+   END pr_event_log;
+
+   PROCEDURE pr_error_log (p_event_id            NUMBER,
+                           p_entity_pkey         NUMBER DEFAULT NULL,
+                           p_warehouse_id        NUMBER DEFAULT NULL,
+                           p_carrier_id          NUMBER DEFAULT NULL,
+                           p_flow_id             NUMBER DEFAULT NULL,
+                           p_shipment_no         VARCHAR2 DEFAULT NULL,
+                           p_delivery_note_no    VARCHAR2 DEFAULT NULL,
+                           p_carton_nbr          VARCHAR2 DEFAULT NULL,
+                           p_invoice_no          VARCHAR2 DEFAULT NULL,
+                           p_misc1               VARCHAR2 DEFAULT NULL,
+                           p_misc2               VARCHAR2 DEFAULT NULL,
+                           p_misc3               VARCHAR2 DEFAULT NULL,
+                           p_misc4               VARCHAR2 DEFAULT NULL,
+                           p_misc5               VARCHAR2 DEFAULT NULL,
+                           p_fia_error_code      VARCHAR2 DEFAULT NULL,
+                           p_error_type          VARCHAR2,
+                           p_error_process       VARCHAR2,
+                           p_log_level           VARCHAR2,
+                           p_log_message         VARCHAR2,
+                           p_created_by          VARCHAR2)
+   IS
+      v_active_status   VARCHAR2 (2) := 'Y';
+      /*****************************************************************************************************
+              NAME:       pr_error_log
+              PURPOSE:    This procedure is used to log the errors during the FIA Archival Process
+
+      active_status flag  mark the old error message for a given shipment or invoice shipment as inactive before the shipment simulation or invoice matching is triggered.
+            Y  Active
+       N - Inactive
+       When simulation is triggered, mark all the SHSM errors for the given shipments as inactive.
+       When invoice matching is triggered, mark all the INMT errors for the given invoice shipments as inactive.
+
+   error_type Technical (1) or Business error (2)
+       1 - technical
+       2 - business
+       Add a column here to differentiate a simulation error and invoice error error_process
+
+       SHLD - Shipment Load
+       SHSM - Shipment Simulation
+       INLD - Invoice Load
+       INMT - Invoice Matching
+
+       Log level
+       ALL-0, TRACE-1, INFO -2, DEBUG -3, WARNING-4, ERROR-5, FATAL-6, OFF-7
+
+       *****************************************************************************************************/
+      v_key_value       VARCHAR2 (100) := 0;
+   BEGIN
+      SELECT key_value
+        INTO v_key_value
+        FROM t_fia_config
+       WHERE     key_category = v_key_name_log_level
+             AND key_name = p_error_process;
+
+      IF p_log_level >= v_key_value
+      THEN
+         INSERT INTO t_fia_error_log (error_id,
+                                      event_id,
+                                      entity_pkey,
+                                      warehouse_id,
+                                      carrier_id,
+                                      flow_id,
+                                      shipment_no,
+                                      delivery_note_no,
+                                      carton_nbr,
+                                      invoice_no,
+                                      misc1,
+                                      misc2,
+                                      misc3,
+                                      misc4,
+                                      misc5,
+                                      active_status,
+                                      ERROR_TYPE,
+                                      error_process,
+                                      log_level,
+                                      fia_error_code,
+                                      log_message,
+                                      creation_date,
+                                      created_by)
+              VALUES (sq_error_id.NEXTVAL,
+                      p_event_id,
+                      p_entity_pkey,
+                      p_warehouse_id,
+                      p_carrier_id,
+                      p_flow_id,
+                      p_shipment_no,
+                      p_delivery_note_no,
+                      p_carton_nbr,
+                      p_invoice_no,
+                      p_misc1,
+                      p_misc2,
+                      p_misc3,
+                      p_misc4,
+                      p_misc5,
+                      v_active_status,
+                      p_error_type,
+                      p_error_process,
+                      p_log_level,
+                      p_fia_error_code,
+                      p_log_message,
+                      SYSDATE,
+                      p_created_by);
+      END IF;
+
+      COMMIT;
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         --RAISE;
+
+       INSERT INTO t_fia_error_log
+       (
+            error_id,    event_id,    entity_pkey,    warehouse_id,
+            carrier_id, flow_id,     shipment_no,     delivery_note_no,
+            carton_nbr, invoice_no, misc1,             misc2,
+            misc3,         misc4,         misc5,             active_status,
+            ERROR_TYPE, error_process, log_level,     fia_error_code,
+            log_message, creation_date, created_by
+        )
+        VALUES (
+                sq_error_id.NEXTVAL, p_event_id, p_entity_pkey, p_warehouse_id,
+                p_carrier_id, p_flow_id, p_shipment_no, p_delivery_note_no, p_carton_nbr,
+                p_invoice_no, p_misc1, p_misc2, p_misc3, p_misc4, p_misc5, v_active_status,
+                p_error_type, p_error_process, p_log_level, p_fia_error_code, p_log_message,
+                SYSDATE, p_created_by
+                );
+        COMMIT;
+
+   END pr_error_log;
+
+
+   PROCEDURE send_mail (p_to          IN VARCHAR2,
+                        p_from        IN VARCHAR2,
+                        p_subject     IN VARCHAR2,
+                        p_message     IN VARCHAR2,
+                        p_smtp_host   IN VARCHAR2,
+                        p_smtp_port   IN NUMBER DEFAULT 25)
+   AS
+      l_mail_conn   UTL_SMTP.connection;
+   BEGIN
+      l_mail_conn := UTL_SMTP.open_connection (p_smtp_host, p_smtp_port);
+      UTL_SMTP.helo (l_mail_conn, p_smtp_host);
+      UTL_SMTP.mail (l_mail_conn, p_from);
+      UTL_SMTP.rcpt (l_mail_conn, p_to);
+
+      UTL_SMTP.open_data (l_mail_conn);
+
+      UTL_SMTP.write_data (
+         l_mail_conn,
+            'Date: '
+         || TO_CHAR (SYSDATE, 'DD-MON-YYYY HH24:MI:SS')
+         || UTL_TCP.crlf);
+      UTL_SMTP.write_data (l_mail_conn, 'To: ' || p_to || UTL_TCP.crlf);
+      UTL_SMTP.write_data (l_mail_conn, 'From: ' || p_from || UTL_TCP.crlf);
+      UTL_SMTP.write_data (l_mail_conn,
+                           'Subject: ' || p_subject || UTL_TCP.crlf);
+      UTL_SMTP.write_data (
+         l_mail_conn,
+         'Reply-To: ' || p_from || UTL_TCP.crlf || UTL_TCP.crlf);
+
+      --      UTL_SMTP.write_data (l_mail_conn,
+      --                           p_message || UTL_TCP.crlf || UTL_TCP.crlf);
+
+      --Added to handle special charecters in message
+      UTL_SMTP.write_raw_data (
+         l_mail_conn,
+         UTL_RAW.cast_to_raw (p_message || UTL_TCP.crlf));
+
+      UTL_SMTP.close_data (l_mail_conn);
+
+      UTL_SMTP.quit (l_mail_conn);
+   END;
+
+   PROCEDURE pr_email_message (p_jobname           VARCHAR2,
+                               p_error_process     VARCHAR2,
+                               p_process_id        NUMBER,
+                               p_interface_name    VARCHAR2)
+   IS
+      v_subject             VARCHAR2 (4000);
+      v_count               NUMBER := 0;
+
+      l_mailhost            VARCHAR2 (64) := '10.127.20.120';
+      l_from                VARCHAR2 (64) := 'fip_it_support@adidas-group.com';
+      l_to                  VARCHAR2 (100) := 'fip_it_support@adidas-group.com';
+      v_message             VARCHAR2 (4000);
+
+      v_jobname             VARCHAR2 (4000) := p_jobname; --'INVOICE MATCHING';
+      v_environment_name    VARCHAR2 (4000);
+      v_completion_status   VARCHAR2 (4000);
+
+      v_header              VARCHAR2 (4000);
+      v_footer              VARCHAR2 (4000);
+      v_key_category        VARCHAR2 (100) := 'EMAIL';
+      v_env_var             VARCHAR2 (100) := 'ENV_VAR';
+      v_host_name           VARCHAR2 (100) := 'HOST_NAME';
+      v_from_addr           VARCHAR2 (100) := 'FROM_ADDR';
+      v_default_host        VARCHAR2 (100) := '10.127.20.120';
+      v_default_addr        VARCHAR2 (100) := 'fip_it_support@adidas-group.com';
+
+      l_key_name_success    VARCHAR2 (100) := 'SUCCESS';
+      l_success             VARCHAR2 (20) := 'OFF';
+   BEGIN
+      v_err_msg := NULL;
+      v_header := 'Dear User,
+
+    ';
+      v_footer := '
+
+Regards,
+FIP IT Support';
+
+      SELECT COUNT (*)
+        INTO v_count
+        FROM t_fia_error_log
+       WHERE     log_level = v_error_5
+             AND event_id IN (SELECT event_id
+                                FROM t_fia_event_log
+                               WHERE process_id = p_process_id);
+
+      BEGIN
+         SELECT key_value
+           INTO v_environment_name
+           FROM t_fia_config
+          WHERE key_category = v_key_category AND key_name = v_env_var; --'ENV_VAR';--key_id = 5;
+      EXCEPTION
+         WHEN OTHERS
+         THEN
+            v_environment_name :=
+               'Env. variable not configured in t_fia_config table';
+      END;
+
+      BEGIN
+         SELECT key_value
+           INTO l_mailhost
+           FROM t_fia_config
+          WHERE key_category = v_key_category AND key_name = v_host_name; --'HOST_NAME';--KEY_ID = 6;                                    --for mail host
+      EXCEPTION
+         WHEN OTHERS
+         THEN
+            l_mailhost := v_default_host; --'10.127.20.120'; --if record does not exists then it consider this smtp server
+      END;
+
+      BEGIN
+         SELECT key_value
+           INTO l_to
+           FROM t_fia_config
+          WHERE key_category = v_key_category AND key_name = v_from_addr; --'FROM_ADDR';--KEY_ID = 7;                                   --for to address
+      EXCEPTION
+         WHEN OTHERS
+         THEN
+            l_mailhost := v_default_addr;
+      --if record does not exists then it consider this to address
+      END;
+
+      IF v_count > 0
+      THEN
+         v_completion_status := 'Completed with Errors';
+
+         v_err_msg :=
+               '
+    '
+            || v_count
+            || ' error(s) found for Process Id: '
+            || p_process_id
+            || '.';
+
+         v_subject :=
+               'FIAWEB: '
+            || v_jobname
+            || ' : '
+            || v_completion_status
+            || ' : '
+            || v_environment_name;
+         v_message := v_header || v_subject || v_err_msg || v_footer;
+
+         pkg_common_util.send_mail (p_to          => l_to,
+                                    p_from        => l_from,
+                                    p_subject     => v_subject,
+                                    p_message     => v_message,
+                                    p_smtp_host   => l_mailhost);
+      ELSE
+         BEGIN
+            SELECT key_value
+              INTO l_success
+              FROM t_fia_config
+             WHERE     key_category = v_key_category
+                   AND key_name = l_key_name_success;
+         EXCEPTION
+            WHEN OTHERS
+            THEN
+               l_success := 'OFF';
+         END;
+
+         IF l_success = 'ON'
+         THEN
+            v_completion_status := 'Completed Successfully';
+            v_subject :=
+                  'FIAWEB : '
+               || v_jobname
+               || ' : '
+               || v_completion_status
+               || ' : '
+               || v_environment_name;
+            v_message := v_header || v_subject || v_err_msg || v_footer;
+
+            pkg_common_util.send_mail (p_to          => l_to,
+                                       p_from        => l_from,
+                                       p_subject     => v_subject,
+                                       p_message     => v_message,
+                                       p_smtp_host   => l_mailhost);
+         ELSE
+            NULL;                                           --do not send mail
+         END IF;
+      END IF;
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg :=
+            SQLERRM || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => p_error_process,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => p_interface_name);
+   END pr_email_message;
+
+   PROCEDURE pr_email_message_cl_tk (p_jobname           VARCHAR2,
+                                     p_error_process     VARCHAR2,
+                                     p_process_id        NUMBER,
+                                     p_interface_name    VARCHAR2)
+   IS
+      v_subject             VARCHAR2 (4000);
+      v_count               NUMBER := 0;
+
+      l_mailhost            VARCHAR2 (64) := '10.127.20.120';
+      l_from                VARCHAR2 (64) := 'fip_it_support@adidas-group.com';
+      l_to                  VARCHAR2 (100) := 'fip_it_support@adidas-group.com';
+      v_message             VARCHAR2 (4000);
+
+      v_jobname             VARCHAR2 (4000) := p_jobname; --'INVOICE MATCHING';
+      v_environment_name    VARCHAR2 (4000);
+      v_completion_status   VARCHAR2 (4000);
+
+      v_header              VARCHAR2 (4000);
+      v_footer              VARCHAR2 (4000);
+      v_key_category        VARCHAR2 (100) := 'EMAIL';
+      v_env_var             VARCHAR2 (100) := 'ENV_VAR';
+      v_host_name           VARCHAR2 (100) := 'HOST_NAME';
+      v_from_addr           VARCHAR2 (100) := 'CLEAR_TK_ADDR';
+      v_default_host        VARCHAR2 (100) := '10.127.20.120';
+      v_default_addr        VARCHAR2 (100)
+                               := 'itservice.communication@adidas-group.com';
+   BEGIN
+      v_err_msg := NULL;
+      v_header := '
+      ????????????fip_it_support@adidas-group.com????????????
+
+????????????General????????????
+
+????????????Request for Incident Resolution????????????
+
+|Low - Service Degraded for 1 User|
+
+    ';
+
+      --      v_footer := '
+      --
+      --Regards,
+      --FIP IT Support';
+
+
+      SELECT COUNT (*)
+        INTO v_count
+        FROM t_fia_error_log
+       WHERE     log_level = v_error_5
+             AND event_id IN (SELECT event_id
+                                FROM t_fia_event_log
+                               WHERE process_id = p_process_id);
+
+      BEGIN
+         SELECT key_value
+           INTO v_environment_name
+           FROM t_fia_config
+          WHERE key_category = v_key_category AND key_name = v_env_var; --'ENV_VAR';--key_id = 5;
+      EXCEPTION
+         WHEN OTHERS
+         THEN
+            v_environment_name :=
+               'Env. variable not configured in t_fia_config table';
+      END;
+
+      BEGIN
+         SELECT key_value
+           INTO l_mailhost
+           FROM t_fia_config
+          WHERE key_category = v_key_category AND key_name = v_host_name; --'HOST_NAME';--KEY_ID = 6;                                    --for mail host
+      EXCEPTION
+         WHEN OTHERS
+         THEN
+            l_mailhost := v_default_host; --'10.127.20.120'; --if record does not exists then it consider this smtp server
+      END;
+
+      BEGIN
+         SELECT key_value
+           INTO l_to
+           FROM t_fia_config
+          WHERE key_category = v_key_category AND key_name = v_from_addr; --'FROM_ADDR';--KEY_ID = 20;                                   --for to address
+      EXCEPTION
+         WHEN OTHERS
+         THEN
+            l_mailhost := v_default_addr;
+      --if record does not exists then it consider this to address
+      END;
+
+
+      IF v_count > 0
+      THEN
+         v_completion_status := 'Completed with Errors';
+
+         v_err_msg :=
+               '
+    '
+            || v_count
+            || ' error(s) found for Process Id: '
+            || p_process_id
+            || '.';
+
+
+         v_subject :=
+               'FIAWEB: '
+            || v_jobname
+            || ' : '
+            || v_completion_status
+            || ' : '
+            || v_environment_name;
+         v_message :=
+            v_header || '????????????' || v_subject || v_err_msg || '????????????' || v_footer;
+
+         pkg_common_util.send_mail (p_to          => l_to,
+                                    p_from        => l_from,
+                                    p_subject     => v_subject,
+                                    p_message     => v_message,
+                                    p_smtp_host   => l_mailhost);
+      ELSE
+         NULL;                                              --do not send mail
+      END IF;
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg :=
+            SQLERRM || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => p_error_process,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => p_interface_name);
+   END pr_email_message_cl_tk;
+
+   PROCEDURE pr_inv_email_message (p_jobname           VARCHAR2,
+                                   p_error_process     VARCHAR2,
+                                   p_process_id        NUMBER,
+                                   p_interface_name    VARCHAR2,
+                                   p_invoice_no        VARCHAR2)
+   IS
+      v_subject             VARCHAR2 (4000);
+      v_count               NUMBER := 0;
+
+      l_mailhost            VARCHAR2 (64) := '10.127.20.120';
+      l_from                VARCHAR2 (64) := 'fip_it_support@adidas-group.com';
+      l_to                  VARCHAR2 (100) := 'fip_it_support@adidas-group.com';
+      v_message             VARCHAR2 (4000);
+
+      v_jobname             VARCHAR2 (4000) := p_jobname; --'INVOICE MATCHING';
+      v_environment_name    VARCHAR2 (4000);
+      v_completion_status   VARCHAR2 (4000);
+
+      v_header              VARCHAR2 (4000);
+      v_footer              VARCHAR2 (4000);
+      v_key_category        VARCHAR2 (100) := 'EMAIL';
+      v_env_var             VARCHAR2 (100) := 'ENV_VAR';
+      v_host_name           VARCHAR2 (100) := 'HOST_NAME';
+      v_from_addr           VARCHAR2 (100) := 'FROM_ADDR';
+      v_default_host        VARCHAR2 (100) := '10.127.20.120';
+      v_default_addr        VARCHAR2 (100) := 'fip_it_support@adidas-group.com';
+
+      l_key_name_success    VARCHAR2 (100) := 'SUCCESS';
+      l_success             VARCHAR2 (20) := 'OFF';
+   BEGIN
+      v_err_msg := NULL;
+      v_header := 'Dear User,
+
+    ';
+      v_footer := '
+
+Regards,
+FIP IT Support';
+
+      SELECT COUNT (*)
+        INTO v_count
+        FROM t_fia_error_log
+       WHERE     log_level = v_error_5
+             AND event_id IN (SELECT event_id
+                                FROM t_fia_event_log
+                               WHERE process_id = p_process_id)
+             AND invoice_no = p_invoice_no;
+
+      BEGIN
+         SELECT key_value
+           INTO v_environment_name
+           FROM t_fia_config
+          WHERE key_category = v_key_category AND key_name = v_env_var; --'ENV_VAR';--key_id = 5;
+      EXCEPTION
+         WHEN OTHERS
+         THEN
+            v_environment_name :=
+               'Env. variable not configured in t_fia_config table';
+      END;
+
+      BEGIN
+         SELECT key_value
+           INTO l_mailhost
+           FROM t_fia_config
+          WHERE key_category = v_key_category AND KEY_NAME = v_host_name; --'HOST_NAME';--KEY_ID = 6;                                    --for mail host
+      EXCEPTION
+         WHEN OTHERS
+         THEN
+            l_mailhost := v_default_host; --'10.127.20.120'; --if record does not exists then it consider this smtp server
+      END;
+
+      BEGIN
+         SELECT key_value
+           INTO l_to
+           FROM t_fia_config
+          WHERE key_category = v_key_category AND key_name = v_from_addr; --'FROM_ADDR';--KEY_ID = 7;                                   --for to address
+      EXCEPTION
+         WHEN OTHERS
+         THEN
+            l_mailhost := v_default_addr;
+      --if record does not exists then it consider this to address
+      END;
+
+      IF v_count > 0
+      THEN
+         v_completion_status := 'Completed with Errors';
+
+         v_err_msg :=
+               '
+    '
+            || v_count
+            || ' error(s) found for Process Id: '
+            || p_process_id
+            || '.';
+
+         v_subject :=
+               'FIAWEB: '
+            || v_jobname
+            || ' : '
+            || v_completion_status
+            || ' : '
+            || v_environment_name;
+         v_message := v_header || v_subject || v_err_msg || v_footer;
+
+         pkg_common_util.send_mail (p_to          => l_to,
+                                    p_from        => l_from,
+                                    p_subject     => v_subject,
+                                    p_message     => v_message,
+                                    p_smtp_host   => l_mailhost);
+      ELSE
+         BEGIN
+            SELECT key_value
+              INTO l_success
+              FROM t_fia_config
+             WHERE     key_category = v_key_category
+                   AND key_name = l_key_name_success;
+         EXCEPTION
+            WHEN OTHERS
+            THEN
+               l_success := 'OFF';
+         END;
+
+         IF l_success = 'ON'
+         THEN
+            v_completion_status := 'Completed Successfully';
+            v_subject :=
+                  'FIAWEB : '
+               || v_jobname
+               || ' : '
+               || v_completion_status
+               || ' : '
+               || v_environment_name;
+            v_message := v_header || v_subject || v_err_msg || v_footer;
+
+            pkg_common_util.send_mail (p_to          => l_to,
+                                       p_from        => l_from,
+                                       p_subject     => v_subject,
+                                       p_message     => v_message,
+                                       p_smtp_host   => l_mailhost);
+         ELSE
+            NULL;                                           --do not send mail
+         END IF;
+      END IF;
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg :=
+            SQLERRM || SUBSTR (DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, 1, 300);
+
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => p_error_process,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => p_interface_name);
+   END pr_inv_email_message;
+
+   PROCEDURE pr_inv_email_message_cl_tk (p_jobname           VARCHAR2,
+                                         p_error_process     VARCHAR2,
+                                         p_process_id        NUMBER,
+                                         p_interface_name    VARCHAR2,
+                                         p_invoice_no        VARCHAR2)
+   IS
+      v_subject             VARCHAR2 (4000);
+      v_count               NUMBER := 0;
+
+      l_mailhost            VARCHAR2 (64) := '10.127.20.120';
+      l_from                VARCHAR2 (64) := 'fip_it_support@adidas-group.com';
+      l_to                  VARCHAR2 (100) := 'fip_it_support@adidas-group.com';
+      v_message             VARCHAR2 (4000);
+
+      v_jobname             VARCHAR2 (4000) := p_jobname; --'INVOICE MATCHING';
+      v_environment_name    VARCHAR2 (4000);
+      v_completion_status   VARCHAR2 (4000);
+
+      v_header              VARCHAR2 (4000);
+      v_footer              VARCHAR2 (4000);
+      v_key_category        VARCHAR2 (100) := 'EMAIL';
+      v_env_var             VARCHAR2 (100) := 'ENV_VAR';
+      v_host_name           VARCHAR2 (100) := 'HOST_NAME';
+      v_from_addr           VARCHAR2 (100) := 'CLEAR_TK_ADDR';
+      v_default_host        VARCHAR2 (100) := '10.127.20.120';
+      v_default_addr        VARCHAR2 (100)
+                               := 'itservice.communication@adidas-group.com';
+   BEGIN
+      v_err_msg := NULL;
+       v_header := '
+      ????????????fip_it_support@adidas-group.com????????????
+
+????????????General????????????
+
+????????????Request for Incident Resolution????????????
+
+|Low - Service Degraded for 1 User|
+
+    ';
+
+      --      v_footer := '
+      --
+      --Regards,
+      --FIP IT Support';
+
+
+      SELECT COUNT (*)
+        INTO v_count
+        FROM t_fia_error_log
+       WHERE     log_level = v_error_5
+             AND event_id IN (SELECT event_id
+                                FROM t_fia_event_log
+                               WHERE process_id = p_process_id)
+             AND invoice_no = p_invoice_no;
+
+      BEGIN
+         SELECT key_value
+           INTO v_environment_name
+           FROM t_fia_config
+          WHERE key_category = v_key_category AND key_name = v_env_var; --'ENV_VAR';--key_id = 5;
+      EXCEPTION
+         WHEN OTHERS
+         THEN
+            v_environment_name :=
+               'Env. variable not configured in t_fia_config table';
+      END;
+
+      BEGIN
+         SELECT key_value
+           INTO l_mailhost
+           FROM t_fia_config
+          WHERE key_category = v_key_category AND KEY_NAME = v_host_name; --'HOST_NAME';--KEY_ID = 6;                                    --for mail host
+      EXCEPTION
+         WHEN OTHERS
+         THEN
+            l_mailhost := v_default_host; --'10.127.20.120'; --if record does not exists then it consider this smtp server
+      END;
+
+      BEGIN
+         SELECT key_value
+           INTO l_to
+           FROM t_fia_config
+          WHERE key_category = v_key_category AND key_name = v_from_addr; --'FROM_ADDR';--KEY_ID = 20;                                   --for to address
+      EXCEPTION
+         WHEN OTHERS
+         THEN
+            l_mailhost := v_default_addr;
+      --if record does not exists then it consider this to address
+      END;
+
+
+      IF v_count > 0
+      THEN
+         v_completion_status := 'Completed with Errors';
+
+         v_err_msg :=
+               '
+    '
+            || v_count
+            || ' error(s) found for Process Id: '
+            || p_process_id
+            || '.';
+
+
+         v_subject :=
+               'FIAWEB: '
+            || v_jobname
+            || ' : '
+            || v_completion_status
+            || ' : '
+            || v_environment_name;
+         v_message :=
+             v_header || '????????????' || v_subject || v_err_msg || '????????????' || v_footer;
+
+         pkg_common_util.send_mail (p_to          => l_to,
+                                    p_from        => l_from,
+                                    p_subject     => v_subject,
+                                    p_message     => v_message,
+                                    p_smtp_host   => l_mailhost);
+      ELSE
+         NULL;                                              --do not send mail
+      END IF;
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg :=
+            SQLERRM || SUBSTR (DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, 1, 300);
+
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => p_error_process,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => p_interface_name);
+   END pr_inv_email_message_cl_tk;
+
+   FUNCTION fn_get_warehouse (p_sender VARCHAR2, p_reciever VARCHAR2)
+      RETURN VARCHAR2
+   IS
+      /***************************************************************************************************************************************************
+          NAME:       fn_get_warehouse
+          PURPOSE:    This procedure is used to get the warehouse code based on the sender postal code
+          REVISIONS:
+          VER            DATE                   AUTHOR             DESCRIPTION
+          ---------  ----------            ---------------     ------------------------------------
+          1.0        07/14/2015                 Suneeja         Created this Procedure.
+       ****************************************************************************************************************************************************/
+
+      v_warehouse_code   VARCHAR2 (10);
+   BEGIN
+  /*
+        SELECT warehouse_code
+          INTO v_warehouse_code
+          FROM (SELECT warehouse_code
+                  FROM t_warehouse
+                 WHERE zip = p_sender AND active_status = v_y_status
+                UNION
+                SELECT warehouse_code
+                  FROM t_warehouse
+                 WHERE zip = p_reciever AND active_status = v_y_status)
+         WHERE ROWNUM = 1;
+         */
+        SELECT warehouse_code
+          INTO v_warehouse_code
+          FROM (SELECT warehouse_code FROM t_warehouse
+                 WHERE zip in ( p_sender ,p_reciever ) AND active_status = 'Y'
+                 ORDER BY CASE WHEN zip=p_sender  THEN 1 ELSE 2 END )
+         WHERE ROWNUM = 1;
+
+      RETURN v_warehouse_code;
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         RETURN v_warehouse_code;
+   END;
+
+/*-----------------------------------------------------------------------------
+    NAME:       fn_get_fia_config_det
+    PURPOSE:    This function is used to return entire fia_config table row
+                based on key and value pair
+    REVISIONS:
+    VER            DATE                   AUTHOR             DESCRIPTION
+------------------------------------------------------------------------------
+    1.0        10/DEC/2015               Naresh           Created this Package.
+-----------------------------------------------------------------------------*/
+FUNCTION fn_get_fia_config_det
+(
+    pi_key_category                    IN        VARCHAR2,
+    pi_key_name                        IN        VARCHAR2,
+    po_config_rec                    OUT        t_fia_config%ROWTYPE
+) RETURN NUMBER
+IS
+    lr_fia_config_rec                t_fia_config%ROWTYPE;
+BEGIN
+
+    SELECT * INTO lr_fia_config_rec
+    FROM     t_fia_config
+    WHERE    key_category = pi_key_category
+            AND key_name = pi_key_name;
+
+    po_config_rec:=lr_fia_config_rec;
+    RETURN 0;
+EXCEPTION
+    WHEN OTHERS THEN
+        po_config_rec:=NULL;
+        RETURN 1;
+END fn_get_fia_config_det;
+END;

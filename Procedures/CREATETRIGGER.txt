@@ -1,0 +1,135 @@
+create or replace PROCEDURE "CREATETRIGGER" (l_table_name IN Varchar2)
+IS
+    l_trigger_code     VARCHAR2 (32767);
+   l_column_names     VARCHAR2 (2000);
+   audittbname        VARCHAR2 (100)   := 'T_AUDIT_MST_DATA';
+   subquery1          VARCHAR2 (32000);
+   noofpksactual      PLS_INTEGER      := 4;
+   noofpks2add        PLS_INTEGER      := 0;
+   triggersubquery3   VARCHAR2 (32000);
+   l_col_datatype     VARCHAR2 (100);
+   comparestr         VARCHAR2 (10);
+   v_sql              VARCHAR2 (32767);
+BEGIN
+   DBMS_OUTPUT.put_line ('creating trigger');
+
+   BEGIN
+
+
+      SELECT stragg (column_name)
+        INTO l_column_names
+        FROM t_audit_trail_child
+       WHERE table_name = l_table_name;
+
+      FOR i IN (SELECT   column_name
+                    FROM all_cons_columns a JOIN all_constraints c
+                         ON a.constraint_name = c.constraint_name
+                   WHERE c.table_name = l_table_name
+                     AND c.constraint_type = 'P'
+                     AND c.owner = 'FIA'
+                ORDER BY POSITION)
+      LOOP
+         subquery1 :=
+               'decode(l_action,''D'',:old.'
+            || i.column_name
+            || ',:new.'
+            || i.column_name
+            || '),';
+         noofpks2add := noofpks2add + 1;
+      END LOOP;
+
+      noofpks2add := noofpksactual - noofpks2add;
+
+      FOR i IN 1 .. noofpks2add
+      LOOP
+         subquery1 := subquery1 || ''''',';
+      END LOOP;
+
+      l_trigger_code := 'CREATE OR REPLACE TRIGGER TR_' || l_table_name;
+      l_trigger_code :=
+            l_trigger_code
+         || ' AFTER INSERT OR DELETE OR UPDATE OF '
+         || l_column_names
+         || ' ON '
+         || l_table_name
+         || ' FOR EACH ROW '
+         || 'Declare l_action varchar2(1);l_notes varchar2(250); '
+         || 'BEGIN If Deleting Then l_action := ''D''; l_notes := ''Record is Deleted '';'
+         || 'Elsif Inserting Then l_action := ''I'' ;l_notes := ''Record is Inserted '';'
+         || 'Elsif Updating Then l_action := ''M'' ;l_notes := ''Record is Updated'';End If;'
+         || 'If ((l_action = ''D'') or (l_action = ''I'')) Then Begin '
+         || 'Insert into '
+         || audittbname
+         || '(HISTORY_ID,PK1,PK2,PK3,PK4,tbl_name,cre_date,action,notes,cre_by) VALUES '
+         || '('
+         || audittbname
+         || '_SEQ.nextval,'
+         || subquery1
+         || ''''
+         || l_table_name
+         || ''''
+         || ',sysdate,l_action,l_notes,decode(l_action,''D'',:old.LAST_MODIFIED_BY,:new.LAST_MODIFIED_BY)); Return;End;End If;';
+      triggersubquery3 := 'If l_action = ''M'' Then ';
+
+      FOR x IN (SELECT column_name
+                  FROM t_audit_trail_child
+                 WHERE table_name = l_table_name)
+      LOOP
+         SELECT data_type
+           INTO l_col_datatype
+           FROM user_tab_columns
+          WHERE table_name = l_table_name AND column_name = x.column_name;
+
+         IF (INSTR (l_col_datatype, 'VARCHAR') > 0)
+         THEN
+            comparestr := '''@*''';
+         ELSE
+            comparestr := '-1000';
+         END IF;
+
+         triggersubquery3 :=
+               triggersubquery3
+            || 'If  nvl(:old.'
+            || x.column_name
+            || ','
+            || comparestr
+            || ') != nvl(:new.'
+            || x.column_name
+            || ','
+            || comparestr
+            || ') Then Insert into '
+            || audittbname
+            || '(HISTORY_ID,PK1,PK2,PK3,PK4,column_name,old_val,new_val,tbl_name,cre_date,action,notes,cre_by) values '
+            || '('
+            || audittbname
+            || '_SEQ.nextval,'
+            || subquery1
+            || ''''
+            || x.column_name
+            || ''','
+            || ':old.'
+            || x.column_name
+            || ',:new.'
+            || x.column_name
+            || ','''
+            || l_table_name
+            || ''',sysdate,''U'',l_notes,decode(l_action,''D'',:old.LAST_MODIFIED_BY,:new.LAST_MODIFIED_BY)); End If;';
+      END LOOP;
+
+      triggersubquery3 :=
+            triggersubquery3
+         || 'End If; '
+         || 'Exception When Others Then Raise_Application_Error(-20020,substr(sqlerrm,1,80));'
+         || 'END;';
+      v_sql := l_trigger_code || triggersubquery3;
+
+      execute immediate v_sql;
+
+      DBMS_OUTPUT.put_line ('final trigger code::' || v_sql);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         DBMS_OUTPUT.put_line ('EXCEPTION OCCURRED'||SQLERRM);
+         DBMS_OUTPUT.put_line (v_sql);
+   END;
+END;

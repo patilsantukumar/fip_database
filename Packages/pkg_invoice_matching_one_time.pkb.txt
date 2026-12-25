@@ -1,0 +1,863 @@
+create or replace PACKAGE BODY     pkg_invoice_matching_one_time
+IS
+   v_parcel_logic               VARCHAR2 (30) := 'Pallet/Parcel';
+   v_interface_name             VARCHAR2 (30) := 'PKG_INVOICE_MATCHING_ONE_TIME';
+   v_last_modified_by           VARCHAR2 (30);
+   v_event_id                   NUMBER;
+   v_no_of_rec_proces           NUMBER;
+   v_job_id                     NUMBER;
+   v_procedure_name             VARCHAR2 (30);
+   v_err_msg                    VARCHAR2 (4000);
+   --v_pallet_shiptype            NUMBER := 2;
+   v_parcel_shiptype            NUMBER := 3;
+   v_active_status_y            VARCHAR2 (2) := 'Y';
+   v_dpd_carrir_id              NUMBER := 3;
+   v_ups_carrir_id              NUMBER := 4;
+   v_ion_01                     VARCHAR2 (2) := '01';
+   v_ion_10                     VARCHAR2 (2) := '10';
+   v_express_shiptype_1         NUMBER := 1;
+   v_shipment_match_level       VARCHAR2 (50) := 'Shipment';
+   v_carton_match_level         VARCHAR2 (50) := 'Packunit';
+   v_summary_match_level        VARCHAR2 (50) := 'Invoice';
+   v_sender_city                VARCHAR2 (50) := 'Sender City';
+   v_sender_country             VARCHAR2 (50) := 'Sender Country';
+   v_destination_country        VARCHAR2 (50) := 'Destination Country';
+   v_ship_to_zip_code           VARCHAR2 (50) := 'Ship to Zip Code';
+   v_ship_to_city               VARCHAR2 (50) := 'Ship to City';
+   v_ship_to_party              VARCHAR2 (50) := 'Ship to Party';
+   v_pickup_date                VARCHAR2 (50) := 'Pickup Date';
+   v_carrier_service_type       VARCHAR2 (50) := 'Carrier service type';
+   v_no_of_pack_units           VARCHAR2 (50) := 'Number of Pack Units';
+   v_freight                    VARCHAR2 (50) := 'Freight';
+   v_toll                       VARCHAR2 (50) := 'Toll';
+   v_surcharges                 VARCHAR2 (50) := 'Surcharges';
+   v_total_charges              VARCHAR2 (50) := 'Total Charges';
+   v_freight_cost_within_toll   VARCHAR2 (50)
+                                   := 'Freight cost within tolerance';
+
+   v_weight                     VARCHAR2 (50) := 'Weight';
+   v_volumetric_weight          VARCHAR2 (50) := 'Volumetric Weight';
+   -- v_packunit_no                VARCHAR2 (50) := ' Packunit No';
+
+
+   v_inactive_status_n          VARCHAR2 (2) := 'N';
+   v_not_applicable             NUMBER := 3;
+   v_matched                    NUMBER := 1;
+   v_matched_with_tolerance     NUMBER := 2;
+   v_not_matched                NUMBER := 0;
+   v_yes_value                  VARCHAR2 (5) := 'Yes';
+   v_no_value                   VARCHAR2 (5) := 'No';
+   v_exp_shiptype               NUMBER := 1;
+   v_assigned                   VARCHAR2 (50) := 'Assigned';
+   v_main_procedure_name        VARCHAR2 (50);
+   v_warehouse_code             VARCHAR2 (20);
+   v_recalc_status              VARCHAR2 (2) := 'P';
+
+
+   PROCEDURE pr_update_wms_id (p_job_id NUMBER)
+   /***************************************************************************************************************************************************
+            NAME:       pr_update_wms_id_inv_ship
+            PURPOSE:    To update the wms_id in t_invoice_shipments table
+            REVISIONS:
+            VER            DATE                   AUTHOR             DESCRIPTION
+            ---------  ----------            ---------------     ------------------------------------
+            1.0       02/03/2015                 Sai               CREATED THIS PACKAGE BODY.
+    ****************************************************************************************************************************************************/
+
+   IS
+   BEGIN
+      v_procedure_name := 'PR_UPDATE_WMS_ID';
+      v_event_id := sq_event_id.NEXTVAL;
+
+    
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => p_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+    
+
+
+
+      --Added to one time execute ddl script for existing records update
+
+ UPDATE t_invoice_shipments ish
+         SET wms_id =
+                (SELECT wms_id
+                   FROM t_wms_shipments sh
+                  WHERE     sh.active_status = ish.active_status
+                        AND sh.shipment_no = ish.shipment_no
+                        AND sh.carrier_id = ish.carrier_id
+                        AND sh.warehouse_id = ish.warehouse_id
+                        AND sh.flow_id = ish.flow_id
+                        AND ROWNUM = 1),
+             last_modified_by = v_procedure_name,
+             modification_date = SYSDATE
+       WHERE job_id = p_job_id;
+
+      v_no_of_rec_proces := SQL%ROWCOUNT;
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => p_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+     
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         ROLLBACK;
+         v_err_msg :=
+            SQLERRM || SUBSTR (DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, 1, 300);
+
+         pkg_common_util.pr_event_log (
+            p_event_id           => v_event_id,
+            p_process_id         => p_job_id,
+            p_proc_name          => v_procedure_name,
+            p_no_of_rec_proce    => v_no_of_rec_proces,
+            p_status             => pkg_common_util.v_status_error,
+            p_process_name       => v_interface_name,
+            p_error_message      => v_err_msg,
+            p_warehouse_code     => v_warehouse_code,
+            p_last_modified_by   => v_last_modified_by);
+
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END;
+
+
+   PROCEDURE pr_shipment_not_appl (p_job_id NUMBER, p_warehouse_id NUMBER)
+   IS
+      CURSOR c2
+      IS
+         SELECT carrier_id, use_for_match, field_to_match
+           FROM t_invoice_match_map
+          WHERE     match_level = v_shipment_match_level
+                AND use_for_match = v_inactive_status_n
+                AND warehouse_id = p_warehouse_id;
+
+   BEGIN
+      v_procedure_name := 'PR_SHIPMENT_NOT_APPL';
+      v_event_id := sq_event_id.NEXTVAL;
+
+      v_no_of_rec_proces := 0;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => p_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_process_inmt,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     => 'PR_SHIPMENT_NOT_APPL procedure started ',
+         p_created_by      => v_interface_name);
+
+
+      FOR i IN c2
+      LOOP
+         --v_no_of_rec_proces := v_no_of_rec_proces + 1;
+
+         IF i.field_to_match = v_sender_city
+         THEN
+            UPDATE t_invoice_shipments ish
+               SET cmp_from_city = v_not_applicable,
+                   last_modified_by = v_procedure_name,
+                   modification_date = SYSDATE
+             WHERE     NVL (cmp_from_city, 99) <> v_not_applicable
+                   AND job_id = p_job_id
+                   AND ish.carrier_id = i.carrier_id;
+
+            v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+         ELSIF i.field_to_match = v_sender_country
+         THEN
+            UPDATE t_invoice_shipments ish
+               SET cmp_from_country = v_not_applicable,
+                   last_modified_by = v_procedure_name,
+                   modification_date = SYSDATE
+             WHERE     NVL (cmp_from_country, 99) <> v_not_applicable
+                   AND job_id = p_job_id
+                   AND ish.carrier_id = i.carrier_id;
+
+            v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+         ELSIF i.field_to_match = v_destination_country
+         THEN
+            UPDATE t_invoice_shipments ish
+               SET cmp_to_country = v_not_applicable,
+                   last_modified_by = v_procedure_name,
+                   modification_date = SYSDATE
+             WHERE     NVL (cmp_to_country, 99) <> v_not_applicable
+                   AND job_id = p_job_id
+                   AND ish.carrier_id = i.carrier_id;
+
+            v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+         ELSIF i.field_to_match = v_ship_to_zip_code
+         THEN
+            UPDATE t_invoice_shipments ish
+               SET cmp_to_zip = v_not_applicable,
+                   last_modified_by = v_procedure_name,
+                   modification_date = SYSDATE
+             WHERE     NVL (cmp_to_zip, 99) <> v_not_applicable
+                   AND job_id = p_job_id
+                   AND ish.carrier_id = i.carrier_id;
+
+            v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+         ELSIF i.field_to_match = v_ship_to_city
+         THEN
+            UPDATE t_invoice_shipments ish
+               SET cmp_to_city = v_not_applicable,
+                   last_modified_by = v_procedure_name,
+                   modification_date = SYSDATE
+             WHERE     NVL (cmp_to_city, 99) <> v_not_applicable
+                   AND job_id = p_job_id
+                   AND ish.carrier_id = i.carrier_id;
+
+            v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+         ELSIF i.field_to_match = v_ship_to_party
+         THEN
+            UPDATE t_invoice_shipments ish
+               SET cmp_customer_name = v_not_applicable,
+                   last_modified_by = v_procedure_name,
+                   modification_date = SYSDATE
+             WHERE     NVL (cmp_customer_name, 99) <> v_not_applicable
+                   AND job_id = p_job_id
+                   AND ish.carrier_id = i.carrier_id;
+
+            v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+         ELSIF i.field_to_match = v_pickup_date
+         THEN
+            UPDATE t_invoice_shipments ish
+               SET cmp_pickup_date = v_not_applicable,
+                   last_modified_by = v_procedure_name,
+                   modification_date = SYSDATE
+             WHERE     NVL (cmp_pickup_date, 99) <> v_not_applicable
+                   AND job_id = p_job_id
+                   AND ish.carrier_id = i.carrier_id;
+
+            v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+         ELSIF i.field_to_match = v_carrier_service_type
+         THEN
+            UPDATE t_invoice_shipments ish
+               SET cmp_service_id = v_not_applicable,
+                   last_modified_by = v_procedure_name,
+                   modification_date = SYSDATE
+             WHERE     NVL (cmp_service_id, 99) <> v_not_applicable
+                   AND job_id = p_job_id
+                   AND ish.carrier_id = i.carrier_id;
+
+            v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+         ELSIF i.field_to_match = v_no_of_pack_units
+         THEN
+            UPDATE t_invoice_shipments ish
+               SET cmp_total_pack_units = v_not_applicable,
+                   last_modified_by = v_procedure_name,
+                   modification_date = SYSDATE
+             WHERE     NVL (cmp_total_pack_units, 99) <> v_not_applicable
+                   AND job_id = p_job_id
+                   AND ish.carrier_id = i.carrier_id;
+
+            v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+         ELSIF i.field_to_match = v_freight
+         THEN
+            UPDATE t_invoice_shipments ish
+               SET cmp_total_freight = v_not_applicable,
+                   last_modified_by = v_procedure_name,
+                   modification_date = SYSDATE
+             WHERE     NVL (cmp_total_freight, 99) <> v_not_applicable
+                   AND job_id = p_job_id
+                   AND ish.carrier_id = i.carrier_id;
+
+            v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+         ELSIF i.field_to_match = v_toll
+         THEN
+            UPDATE t_invoice_shipments ish
+               SET cmp_total_toll = v_not_applicable,
+                   last_modified_by = v_procedure_name,
+                   modification_date = SYSDATE
+             WHERE     NVL (cmp_total_toll, 99) <> v_not_applicable
+                   AND job_id = p_job_id
+                   AND ish.carrier_id = i.carrier_id;
+
+            v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+         ELSIF i.field_to_match = v_surcharges
+         THEN
+            UPDATE t_invoice_shipments ish
+               SET cmp_total_surcharges = v_not_applicable,
+                   last_modified_by = v_procedure_name,
+                   modification_date = SYSDATE
+             WHERE     NVL (cmp_total_surcharges, 99) <> v_not_applicable
+                   AND job_id = p_job_id
+                   AND ish.carrier_id = i.carrier_id;
+
+            v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+         ELSIF i.field_to_match = v_freight_cost_within_toll
+         THEN
+            UPDATE t_invoice_shipments ish
+               SET cmp_total_charges = v_not_applicable,
+                   last_modified_by = v_procedure_name,
+                   modification_date = SYSDATE
+             WHERE     NVL (cmp_total_charges, 99) <> v_not_applicable
+                   AND job_id = p_job_id
+                   AND ish.carrier_id = i.carrier_id;
+
+            v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+         END IF;
+      END LOOP;
+
+
+
+      COMMIT;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => p_job_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+
+
+      pkg_common_util.pr_error_log (
+         p_event_id        => v_event_id,
+         p_error_type      => pkg_common_util.v_technical_error,
+         p_error_process   => pkg_common_util.v_process_inmt,
+         p_log_level       => pkg_common_util.v_debug_3,
+         p_log_message     =>    'PR_SHIPMENT_NOT_APPL procedure ended and records updated '
+                              || v_no_of_rec_proces,
+         p_created_by      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         ROLLBACK;
+         v_err_msg :=
+            SQLERRM || SUBSTR (DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, 1, 300);
+
+         pkg_common_util.pr_event_log (
+            p_event_id           => v_event_id,
+            p_process_id         => p_job_id,
+            p_proc_name          => v_procedure_name,
+            p_no_of_rec_proce    => v_no_of_rec_proces,
+            p_status             => pkg_common_util.v_status_error,
+            p_process_name       => v_interface_name,
+            p_error_message      => v_err_msg,
+            p_warehouse_code     => v_warehouse_code,
+            p_last_modified_by   => v_last_modified_by);
+
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END;
+
+
+
+   PROCEDURE pr_shipment (p_job_id NUMBER, p_warehouse_id NUMBER)
+   /***************************************************************************************************************************************************
+         NAME:       pr_shipment_inv_matching
+         PURPOSE:Invoice matching at shipment level
+ --   For UPS and DPD matching is possible at carton level and for other carriers we do not match at carton level.
+ --  In the table t_matching_logic if the matching_logic is shipment level then match only at the   shipment level else if it is set to parcel then match at carton level.
+
+    --update matched(1) or not matched(0)
+
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     ------------------------------------
+         1.0       02/03/2015                 Sai               CREATED THIS PACKAGE BODY.
+ ****************************************************************************************************************************************************/
+
+   IS
+      CURSOR c1
+      IS
+         SELECT carrier_id, field_to_match
+           FROM t_invoice_match_map
+          WHERE     match_level = v_shipment_match_level
+                AND use_for_match = v_active_status_y
+                AND warehouse_id = p_warehouse_id;
+
+   BEGIN
+      v_procedure_name := 'PR_SHIPMENT';
+
+
+      v_no_of_rec_proces := 0;
+
+      BEGIN
+         SELECT warehouse_code
+           INTO v_warehouse_code
+           FROM t_warehouse
+          WHERE warehouse_id = p_warehouse_id;
+      EXCEPTION
+         WHEN OTHERS
+         THEN
+            NULL;
+      END;
+
+      v_event_id := sq_event_id.NEXTVAL;
+      pkg_common_util.pr_event_log (
+         p_event_id           => v_event_id,
+         p_process_id         => p_job_id,
+         p_proc_name          => v_procedure_name,
+         p_no_of_rec_proce    => v_no_of_rec_proces,
+         p_status             => pkg_common_util.v_status_start,
+         p_process_name       => v_interface_name,
+         p_warehouse_code     => v_warehouse_code,
+         p_last_modified_by   => v_last_modified_by);
+
+
+
+      FOR i IN c1
+      LOOP
+         BEGIN
+            IF i.field_to_match = v_sender_city
+            THEN
+               UPDATE t_invoice_shipments ish
+                  SET cmp_from_city =
+                         NVL((SELECT CASE
+                                    WHEN UPPER (sh.from_city) =
+                                            UPPER (ish.from_city)
+                                    THEN
+                                       v_matched
+                                    ELSE
+                                       v_not_matched
+                                 END
+                            FROM t_wms_shipments sh
+                           WHERE sh.wms_id = ish.wms_id),0),
+                      last_modified_by = v_procedure_name,
+                      modification_date = SYSDATE
+                WHERE     job_id = p_job_id
+                      AND ish.carrier_id = i.carrier_id;
+            ELSIF i.field_to_match = v_sender_country
+            THEN
+               UPDATE t_invoice_shipments ish
+                  SET cmp_from_country =
+                         NVL((SELECT CASE
+                                    WHEN sh.from_country_id =
+                                            ish.from_country_id
+                                    THEN
+                                       v_matched
+                                    ELSE
+                                       v_not_matched
+                                 END
+                            FROM t_wms_shipments sh
+                           WHERE sh.wms_id = ish.wms_id),0),
+                      last_modified_by = v_procedure_name,
+                      modification_date = SYSDATE
+                WHERE     job_id = p_job_id
+                      AND ish.carrier_id = i.carrier_id;
+            ELSIF i.field_to_match = v_destination_country
+            THEN
+               UPDATE t_invoice_shipments ish
+                  SET cmp_to_country =
+                        NVL((SELECT CASE
+                                    WHEN ish.to_country_id = sh.to_country_id
+                                    THEN
+                                       v_matched
+                                    ELSE
+                                       v_not_matched
+                                 END
+                            FROM t_wms_shipments sh
+                           WHERE sh.wms_id = ish.wms_id),0),
+                      last_modified_by = v_procedure_name,
+                      modification_date = SYSDATE
+                WHERE     job_id = p_job_id
+                      AND ish.carrier_id = i.carrier_id;
+            ELSIF i.field_to_match = v_ship_to_zip_code
+            THEN
+               UPDATE t_invoice_shipments ish
+                  SET cmp_to_zip =
+                         NVL((SELECT CASE
+                                    WHEN ish.zip_code = sh.zip_code
+                                    THEN
+                                       v_matched
+                                    ELSE
+                                       v_not_matched
+                                 END
+                            FROM t_wms_shipments sh
+                           WHERE sh.wms_id = ish.wms_id),0),
+                      last_modified_by = v_procedure_name,
+                      modification_date = SYSDATE
+                WHERE     job_id = p_job_id
+                      AND ish.carrier_id = i.carrier_id;
+            ELSIF i.field_to_match = v_ship_to_city
+            THEN
+               UPDATE t_invoice_shipments ish
+                  SET cmp_to_city =
+                         NVL((SELECT CASE
+                                    WHEN UPPER (ish.to_city) =
+                                            UPPER (sh.to_city)
+                                    THEN
+                                       v_matched
+                                    ELSE
+                                       v_not_matched
+                                 END
+                            FROM t_wms_shipments sh
+                           WHERE sh.wms_id = ish.wms_id),0),
+                      last_modified_by = v_procedure_name,
+                      modification_date = SYSDATE
+                WHERE     job_id = p_job_id
+                      AND ish.carrier_id = i.carrier_id;
+            ELSIF i.field_to_match = v_ship_to_party
+            THEN
+               UPDATE t_invoice_shipments ish
+                  SET cmp_customer_name =
+                         NVL((SELECT CASE
+                                    WHEN UPPER (ish.customer_name) =
+                                            UPPER (sh.customer_name)
+                                    THEN
+                                       v_matched
+                                    ELSE
+                                       v_not_matched
+                                 END
+                            FROM t_wms_shipments sh
+                           WHERE sh.wms_id = ish.wms_id),0),
+                      last_modified_by = v_procedure_name,
+                      modification_date = SYSDATE
+                WHERE     job_id = p_job_id
+                      AND ish.carrier_id = i.carrier_id;
+            ELSIF i.field_to_match = v_pickup_date
+            THEN
+               UPDATE t_invoice_shipments ish
+                  SET cmp_pickup_date =
+                         NVL((SELECT CASE
+                                    WHEN ish.pickup_date = sh.pickup_date
+                                    THEN
+                                       v_matched
+                                    ELSE
+                                       v_not_matched
+                                 END
+                            FROM t_wms_shipments sh
+                           WHERE sh.wms_id = ish.wms_id),0),
+                      last_modified_by = v_procedure_name,
+                      modification_date = SYSDATE
+                WHERE     job_id = p_job_id
+                      AND ish.carrier_id = i.carrier_id;
+            ELSIF i.field_to_match = v_carrier_service_type
+            THEN
+               UPDATE t_invoice_shipments ish
+                  SET cmp_service_id =
+                         NVL((SELECT CASE
+                                    WHEN ish.service_id = sh.service_id
+                                    THEN
+                                       v_matched
+                                    ELSE
+                                       v_not_matched
+                                 END
+                            FROM t_wms_shipments sh
+                           WHERE sh.wms_id = ish.wms_id),0),
+                      last_modified_by = v_procedure_name,
+                      modification_date = SYSDATE
+                WHERE     job_id = p_job_id
+                      AND ish.carrier_id = i.carrier_id;
+            ELSIF i.field_to_match = v_no_of_pack_units
+            THEN
+               UPDATE t_invoice_shipments ish
+                  SET cmp_total_pack_units =
+                         NVL((SELECT CASE
+                                    WHEN ish.total_pack_units =
+                                            sh.total_pack_units
+                                    THEN
+                                       v_matched
+                                    ELSE
+                                       v_not_matched
+                                 END
+                            FROM t_wms_shipments sh
+                           WHERE sh.wms_id = ish.wms_id),0),
+                      last_modified_by = v_procedure_name,
+                      modification_date = SYSDATE
+                WHERE     job_id = p_job_id
+                      AND ish.carrier_id = i.carrier_id;
+            ELSIF i.field_to_match = v_freight
+            THEN
+               UPDATE t_invoice_shipments ish
+                  SET cmp_total_freight =
+                         NVL((SELECT CASE
+                                    WHEN ish.total_freight = sh.total_freight
+                                    THEN
+                                       v_matched
+                                    ELSE
+                                       v_not_matched
+                                 END
+                            FROM t_wms_shipments sh
+                           WHERE sh.wms_id = ish.wms_id),0),
+                      last_modified_by = v_procedure_name,
+                      modification_date = SYSDATE
+                WHERE     job_id = p_job_id
+                      AND ish.carrier_id = i.carrier_id;
+            ELSIF i.field_to_match = v_toll
+            THEN
+               UPDATE t_invoice_shipments ish
+                  SET cmp_total_toll =
+                         NVL((SELECT CASE
+                                    WHEN ish.total_toll = sh.total_toll
+                                    THEN
+                                       v_matched
+                                    ELSE
+                                       v_not_matched
+                                 END
+                            FROM t_wms_shipments sh
+                           WHERE sh.wms_id = ish.wms_id),0),
+                      last_modified_by = v_procedure_name,
+                      modification_date = SYSDATE
+                WHERE     job_id = p_job_id
+                      AND ish.carrier_id = i.carrier_id;
+            ELSIF i.field_to_match = v_surcharges
+            THEN
+               UPDATE t_invoice_shipments ish
+                  SET cmp_total_surcharges =
+                         NVL((SELECT CASE
+                                    WHEN ish.total_surcharges =
+                                            sh.total_surcharges
+                                    THEN
+                                       v_matched
+                                    ELSE
+                                       v_not_matched
+                                 END
+                            FROM t_wms_shipments sh
+                           WHERE sh.wms_id = ish.wms_id),0),
+                      last_modified_by = v_procedure_name,
+                      modification_date = SYSDATE
+                WHERE     job_id = p_job_id
+                      AND ish.carrier_id = i.carrier_id;
+            ELSIF i.field_to_match = v_freight_cost_within_toll
+            THEN
+               UPDATE t_invoice_shipments ish
+                  SET cmp_total_charges =
+                         NVL((SELECT CASE
+                                    WHEN sh.total_charges = ish.total_charges
+                                    THEN
+                                       v_matched
+                                    WHEN   (  ish.total_charges
+                                            - sh.total_charges)
+                                         * 100
+                                         / (CASE
+                                               WHEN ish.total_charges = 0
+                                               THEN
+                                                  1
+                                               ELSE
+                                                  ish.total_charges
+                                            END) BETWEEN (- (SELECT negative_tolerance
+                                                               FROM t_tolerance tol
+                                                              WHERE     tol.warehouse_id =
+                                                                           sh.warehouse_id
+                                                                    AND sh.carrier_id =
+                                                                           tol.carrier_id
+                                                                    AND sh.shiptype_id =
+                                                                           tol.shiptype_id
+                                                                    AND tol.active_status =
+                                                                           v_active_status_y))
+                                                     AND (SELECT positive_tolerance
+                                                            FROM t_tolerance tol
+                                                           WHERE     tol.warehouse_id =
+                                                                        sh.warehouse_id
+                                                                 AND sh.carrier_id =
+                                                                        tol.carrier_id
+                                                                 AND sh.shiptype_id =
+                                                                        tol.shiptype_id
+                                                                 AND tol.active_status =
+                                                                        v_active_status_y)
+                                    THEN
+                                       v_matched_with_tolerance
+                                    ELSE
+                                       v_not_matched
+                                 END
+                            FROM t_wms_shipments sh
+                           WHERE sh.wms_id = ish.wms_id),0),
+                      last_modified_by = v_procedure_name,
+                      modification_date = SYSDATE
+                WHERE     ish.job_id = p_job_id
+                      AND ish.carrier_id = i.carrier_id;
+            END IF;
+         EXCEPTION
+            WHEN OTHERS
+            THEN
+               v_err_msg :=
+                     SQLERRM
+                  || SUBSTR (DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, 1, 300);
+
+               pkg_common_util.pr_event_log (
+                  p_event_id           => v_event_id,
+                  p_process_id         => p_job_id,
+                  p_proc_name          => v_procedure_name,
+                  p_no_of_rec_proce    => v_no_of_rec_proces,
+                  p_status             => pkg_common_util.v_status_error,
+                  p_process_name       => v_interface_name,
+                  p_error_message      => v_err_msg,
+                  p_warehouse_code     => v_warehouse_code,
+                  p_last_modified_by   => v_last_modified_by);
+
+               pkg_common_util.pr_error_log (
+                  p_event_id        => v_event_id,
+                  p_carrier_id      => i.carrier_id,
+                  p_misc1           => 'Field to match is : ' || i.field_to_match,
+                  p_error_type      => pkg_common_util.v_technical_error,
+                  p_error_process   => pkg_common_util.v_process_inmt,
+                  p_log_level       => pkg_common_util.v_error_5,
+                  p_log_message     => v_err_msg,
+                  p_created_by      => v_interface_name);
+         END;
+      END LOOP;
+
+
+      UPDATE t_invoice_shipments
+         SET error_status =
+                (CASE
+                    WHEN     cmp_from_city <> v_not_matched
+                         AND cmp_from_country <> v_not_matched
+                         AND cmp_to_country <> v_not_matched
+                         AND cmp_to_zip <> v_not_matched
+                         AND cmp_to_city <> v_not_matched
+                         AND cmp_customer_name <> v_not_matched
+                         AND cmp_pickup_date <> v_not_matched
+                         AND cmp_service_id <> v_not_matched
+                         AND cmp_total_pack_units <> v_not_matched
+                         AND cmp_total_freight <> v_not_matched
+                         AND cmp_total_toll <> v_not_matched
+                         AND cmp_total_surcharges <> v_not_matched
+                    THEN
+                       CASE cmp_total_charges
+                          WHEN v_matched THEN v_no_value
+                          WHEN v_matched_with_tolerance THEN v_no_value
+                          WHEN v_not_applicable THEN v_no_value
+                          ELSE v_yes_value
+                       END
+                    ELSE
+                       v_yes_value
+                 END),
+             last_modified_by = v_procedure_name,
+             modification_date = SYSDATE
+       WHERE job_id = p_job_id;
+
+    COMMIT;
+        pkg_common_util.pr_error_log (
+               p_event_id        => v_event_id,
+               p_error_type      => pkg_common_util.v_technical_error,
+               p_error_process   => pkg_common_util.v_process_inmt,
+               p_log_level       => pkg_common_util.v_error_5,
+               p_log_message     => 'Updated error status. this is debug log ',
+               p_created_by      => v_interface_name);
+
+       UPDATE t_invoice_shipments
+           set   match_status =
+                (CASE
+                    WHEN     cmp_total_pack_units <> v_not_matched
+                         AND cmp_total_freight <> v_not_matched
+                         AND cmp_total_toll <> v_not_matched
+                         AND cmp_total_surcharges <> v_not_matched
+                    THEN
+                       CASE cmp_total_charges
+                          WHEN v_matched
+                          THEN
+                             v_matched
+                          WHEN v_matched_with_tolerance
+                          THEN
+                             v_matched_with_tolerance
+                          WHEN v_not_applicable
+                          THEN
+                             v_matched
+                          ELSE
+                             v_not_matched
+                       END
+                    ELSE
+                       v_not_matched
+                 END),
+             -- approval_status = v_assigned,
+             --status = pkg_common_util.v_publish_comp,
+             last_modified_by = v_procedure_name,
+             modification_date = SYSDATE
+       WHERE job_id = p_job_id;
+
+          --keeping original stataus above
+
+             pkg_common_util.pr_error_log (
+               p_event_id        => v_event_id,
+               p_error_type      => pkg_common_util.v_technical_error,
+               p_error_process   => pkg_common_util.v_process_inmt,
+               p_log_level       => pkg_common_util.v_error_5,
+               p_log_message     => 'Updated match status. this is debug log ',
+               p_created_by      => v_interface_name);
+
+
+
+      COMMIT;
+
+      SELECT COUNT (1)
+        INTO v_no_of_rec_proces
+        FROM t_invoice_shipments
+       WHERE job_id = p_job_id;
+
+
+
+      pkg_common_util.pr_event_log (
+         p_event_id           => v_event_id,
+         p_process_id         => p_job_id,
+         p_proc_name          => v_procedure_name,
+         p_no_of_rec_proce    => v_no_of_rec_proces,
+         p_status             => pkg_common_util.v_status_end,
+         p_process_name       => v_interface_name,
+         p_warehouse_code     => v_warehouse_code,
+         p_last_modified_by   => v_last_modified_by);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         ROLLBACK;
+         v_err_msg :=
+            SQLERRM || SUBSTR (DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, 1, 300);
+
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END;
+
+
+   PROCEDURE pr_main (p_warehouse_id NUMBER)
+   IS
+   
+   p_job_id NUMBER;  
+   
+   BEGIN
+   
+    p_job_id := sq_job_id.nextval ;
+
+    UPDATE t_invoice_shipments 
+      SET JOB_ID = P_JOB_ID 
+    WHERE CARRIER_ID=4;
+    
+    COMMIT; 
+
+      --This is to update the wms_ids
+      --calling in script 5
+      pr_update_wms_id (p_job_id);
+
+      --This procedure is to update not applicable columns for shipment table
+      pr_shipment_not_appl (p_job_id, p_warehouse_id);
+
+
+      pr_shipment (p_job_id, p_warehouse_id);
+   END;
+END;

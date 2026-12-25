@@ -1,0 +1,313 @@
+create or replace PACKAGE BODY pkg_vendor_mapping
+IS
+	PROCEDURE sp_vendor_mapping_main
+	(
+		pi_job_id						IN VARCHAR2,--I-For Insertion,D--Delete,U--Update
+		pi_vendor_map_id				IN t_vendor_map.vendor_map_id%TYPE,
+		pi_vendor_name					IN t_vendor.vendor_name%TYPE,
+		pi_currency_id					IN t_vendor_map.currency_id%TYPE,
+		pi_final_dest_ctry_id			IN t_vendor_map.final_dest_ctry_id%TYPE,
+		pi_srv_prvdr_city_id			IN t_vendor_map.srv_prvdr_city_id%TYPE,
+		pi_vendor_no					IN t_vendor_map.vendor_no%TYPE,
+		pi_user							IN t_vendor.last_modified_by%TYPE,
+		po_response						OUT VARCHAR2
+	)
+	IS
+		lv_status						t_vendor_map.vendor_map_id%TYPE;
+		lr_vendor_rec					t_vendor%ROWTYPE;
+		lr_vendor_map					t_vendor_map%ROWTYPE;
+		lv_vendor_id					t_vendor.vendor_id%TYPE;
+		le_exception					EXCEPTION;
+		lv_error_message				VARCHAR2(1000);
+	BEGIN
+		BEGIN
+			--Job Flag Check
+			IF NVL(pi_job_id,'-') NOT IN ('I','D','U') THEN
+				po_response:='In-Valid Job Flag';
+				RAISE le_exception;
+			END IF;
+
+			IF pi_vendor_map_id IS NULL AND pi_job_id IN ('D','U') THEN
+				po_response:='Vendor Mapping Id should be mandatory for Delete and Update';
+				RAISE le_exception;
+			END IF;
+
+			--Checking Vendor Details
+			lv_status:=fn_check_vendor_name_exists(pi_vendor_name,lr_vendor_rec);
+
+			IF lv_status<>gv_return_success AND pi_job_id='U' THEN
+				po_response:='Vendor Name should exist for Edit Operation';
+				RAISE le_exception;
+
+			ELSIF lv_status=gv_return_no_data_found AND pi_job_id='I' THEN
+				EXECUTE IMMEDIATE 'SELECT MAX(vendor_id) FROM t_vendor' INTO lv_vendor_id;
+
+				--Insert the vendor Name into vendor table
+				lr_vendor_rec.vendor_id			:=lv_vendor_id+1;
+				lr_vendor_rec.vendor_name		:=pi_vendor_name;
+				lr_vendor_rec.creation_date		:=SYSDATE;
+				lr_vendor_rec.modification_date :=SYSDATE;
+				lr_vendor_rec.last_modified_by	:=pi_user;
+
+				lv_status:=fn_insert_vendor(lr_vendor_rec,lv_error_message);
+
+				IF lv_status<>gv_return_success THEN
+					po_response:='Unable to Create Vendor Name For Insertion operation';
+					RAISE le_exception;
+				END IF;
+
+			ELSIF lv_status=gv_return_exception THEN
+				po_response:='Unable to Check Vendor Name condition';
+				RAISE le_exception;
+			END IF;
+
+			--Vendor Map id Checking
+			IF pi_job_id IN ('U','D') THEN
+				lv_status:=fn_check_vendor_map_id_exists(pi_vendor_map_id);
+
+				IF lv_status<>gv_return_success THEN
+					po_response:='Please provide valid Vendor Map id for Edit and Delete';
+					RAISE le_exception;
+				END IF;
+			END IF;
+
+			--Already Combination exists in T_VENDOR_MAP
+			IF pi_job_id IN ('I','U') THEN
+				lv_status:=fn_check_vendor_combination
+					(
+						pi_job_id					=> pi_job_id,
+						pi_vendor_map_id			=> pi_vendor_map_id,
+						pi_vendor_id				=> lr_vendor_rec.vendor_id,
+						pi_currency_id				=> pi_currency_id,
+						pi_final_dest_ctry_id		=> pi_final_dest_ctry_id,
+						pi_srv_prvdr_city_id		=> pi_srv_prvdr_city_id,
+						po_error_message			=> lv_error_message
+					);
+
+				IF lv_status <>gv_return_success THEN
+					po_response:='Same combination already presents in Vendor Map';
+					RAISE le_exception;
+				END IF;
+
+				lr_vendor_map.vendor_id				:= lr_vendor_rec.vendor_id;
+				lr_vendor_map.currency_id			:= pi_currency_id;
+				lr_vendor_map.final_dest_ctry_id	:= pi_final_dest_ctry_id;
+				lr_vendor_map.srv_prvdr_city_id		:= pi_srv_prvdr_city_id;
+				lr_vendor_map.vendor_no				:= pi_vendor_no;
+				lr_vendor_map.active_status			:= 'Y';
+				lr_vendor_map.vendor_map_id			:= CASE WHEN pi_job_id='I' THEN seq_vendor_map_id.NEXTVAL ELSE pi_vendor_map_id END;
+				lr_vendor_map.created_date			:= SYSDATE;
+				lr_vendor_map.modified_date			:= SYSDATE;
+				lr_vendor_map.created_by			:= pi_user;
+				lr_vendor_map.modified_by			:= pi_user;
+
+				IF pi_job_id='I' THEN
+					lv_status:=fn_insert_vendor_map(lr_vendor_map,lv_error_message);
+					IF lv_status<>gv_return_success THEN
+						po_response:='Unable to Insert the combination';
+						RAISE le_exception;
+					END IF;
+				ELSE
+					lv_status:=fn_update_vendor_map(pi_vendor_map_id,lr_vendor_map,lv_error_message);
+					IF lv_status<>gv_return_success THEN
+						po_response:='Unable to Update the combination';
+						RAISE le_exception;
+					END IF;
+				END IF;
+
+				--Insert/Update the
+			ELSIF pi_job_id='D' THEN
+				lv_status:=fn_delete_vendor_map(pi_vendor_map_id,pi_user,lv_error_message);
+				IF lv_status<>gv_return_success THEN
+					po_response:='Unable to Delete the combination';
+					RAISE le_exception;
+				END IF;
+			END IF;
+		EXCEPTION
+			WHEN le_exception THEN
+				ROLLBACK;
+				pkg_common_util.pr_error_log
+				(
+					p_event_id        => NULL,
+					p_error_type      => pkg_common_util.v_technical_error,
+					p_error_process   => pkg_common_util.v_inb_err_process_inld,
+					p_log_level       => pkg_common_util.v_error_5,
+					p_log_message     => po_response||'-----'||lv_error_message||'----'||SQLERRM,
+					p_created_by      => gv_package_name
+				);
+				RETURN;
+			WHEN OTHERS THEN
+				ROLLBACK;
+				pkg_common_util.pr_error_log
+				(
+					p_event_id        => NULL,
+					p_error_type      => pkg_common_util.v_technical_error,
+					p_error_process   => pkg_common_util.v_inb_err_process_inld,
+					p_log_level       => pkg_common_util.v_error_5,
+					p_log_message     => po_response||'-----'||lv_error_message,
+					p_created_by      => gv_package_name
+				);
+				po_response:='Unable to Process your request currently...';
+				RETURN;
+		END;
+
+		po_response:='Success';
+		COMMIT;
+
+	EXCEPTION
+		WHEN OTHERS THEN
+			NULL;
+	END sp_vendor_mapping_main;
+
+	FUNCTION fn_check_vendor_name_exists
+	(
+		pi_vendor_name					IN t_vendor.vendor_name%TYPE,
+		po_vendor_rec					OUT t_vendor%ROWTYPE
+	) RETURN NUMBER
+	IS
+	BEGIN
+
+		SELECT * INTO po_vendor_rec
+		FROM   t_vendor
+		WHERE  UPPER(TRIM(vendor_name))=UPPER(TRIM(pi_vendor_name));
+
+		RETURN gv_return_success;
+
+	EXCEPTION
+		WHEN NO_DATA_FOUND THEN
+			RETURN gv_return_no_data_found;
+		WHEN OTHERS THEN
+			RETURN gv_return_exception;
+	END fn_check_vendor_name_exists;
+
+	FUNCTION fn_check_vendor_map_id_exists
+	(
+		pi_vendor_map_id				IN t_vendor_map.vendor_map_id%TYPE
+	) RETURN NUMBER
+	IS
+		lv_vendor_map_id					t_vendor_map.vendor_map_id%TYPE;
+	BEGIN
+		SELECT  vendor_map_id INTO lv_vendor_map_id
+		FROM 	t_vendor_map
+		WHERE   active_status='Y'
+				AND vendor_map_id = pi_vendor_map_id;
+
+		RETURN gv_return_success;
+
+	EXCEPTION
+		WHEN NO_DATA_FOUND THEN
+			RETURN gv_return_no_data_found;
+		WHEN OTHERS THEN
+			RETURN gv_return_exception;
+	END fn_check_vendor_map_id_exists;
+
+	FUNCTION fn_check_vendor_combination
+	(
+		pi_job_id						IN VARCHAR2,
+		pi_vendor_map_id				IN t_vendor_map.vendor_map_id%TYPE,
+		pi_vendor_id					IN t_vendor.vendor_id%TYPE,
+		pi_currency_id					IN t_vendor_map.currency_id%TYPE,
+		pi_final_dest_ctry_id			IN t_vendor_map.final_dest_ctry_id%TYPE,
+		pi_srv_prvdr_city_id			IN t_vendor_map.srv_prvdr_city_id%TYPE,
+		po_error_message				OUT VARCHAR2
+	) RETURN NUMBER
+	IS
+		lv_count						NUMBER;
+	BEGIN
+
+		--Job id is I means fresh combination, U means update the record and same combination should not present in other vendor map id
+		EXECUTE IMMEDIATE 'SELECT COUNT(1) FROM t_vendor_map
+		WHERE  vendor_id=:1 AND currency_id=:2 AND final_dest_ctry_id=:3 AND srv_prvdr_city_id=:4 AND active_status=''Y''
+		AND vendor_map_id<>:5'
+		INTO lv_count USING pi_vendor_id,pi_currency_id,pi_final_dest_ctry_id,pi_srv_prvdr_city_id,CASE WHEN pi_job_id='I' THEN -1 ELSE pi_vendor_map_id END;
+
+		--Update case
+		IF lv_count<>0 THEN
+			RETURN gv_return_failed;
+		END IF;
+
+		--Insert Case
+		RETURN gv_return_success;
+
+	EXCEPTION
+		WHEN OTHERS THEN
+			po_error_message:='Vendor Combination Checking:'||SUBSTR(SQLERRM,1,500);
+			RETURN gv_return_exception;
+	END fn_check_vendor_combination;
+
+	FUNCTION fn_insert_vendor
+	(
+		pi_vendor_rec					IN t_vendor%ROWTYPE,
+		po_error_message				OUT VARCHAR2
+	) RETURN NUMBER
+	IS
+	BEGIN
+		INSERT INTO t_vendor VALUES pi_vendor_rec;
+		RETURN gv_return_success;
+	EXCEPTION
+		WHEN OTHERS THEN
+			po_error_message:='Vendor Data Insertion:'||SUBSTR(SQLERRM,1,500);
+			RETURN gv_return_exception;
+	END fn_insert_vendor;
+
+	FUNCTION fn_insert_vendor_map
+	(
+		pi_vendor_map_rec				IN t_vendor_map%ROWTYPE,
+		po_error_message				OUT VARCHAR2
+	) RETURN NUMBER
+	IS
+	BEGIN
+		INSERT INTO t_vendor_map VALUES pi_vendor_map_rec;
+		RETURN gv_return_success;
+	EXCEPTION
+		WHEN OTHERS THEN
+			po_error_message:='Vendor Mapping Data Insertion:'||SUBSTR(SQLERRM,1,500);
+			RETURN gv_return_exception;
+	END fn_insert_vendor_map;
+
+	FUNCTION fn_update_vendor_map
+	(
+		pi_vendor_map_id				IN t_vendor_map.vendor_map_id%TYPE,
+		pi_vendor_map_rec				IN t_vendor_map%ROWTYPE,
+		po_error_message				OUT VARCHAR2
+	) RETURN NUMBER
+	IS
+	BEGIN
+		UPDATE t_vendor_map
+		SET    vendor_id	 = 	pi_vendor_map_rec.vendor_id,
+			   currency_id	 =	pi_vendor_map_rec.currency_id,
+			   final_dest_ctry_id =	pi_vendor_map_rec.final_dest_ctry_id,
+			   srv_prvdr_city_id =	pi_vendor_map_rec.srv_prvdr_city_id,
+			   vendor_no	=	pi_vendor_map_rec.vendor_no,
+			   modified_date =	pi_vendor_map_rec.modified_date,
+			   modified_by	 = 	pi_vendor_map_rec.modified_by
+		WHERE  vendor_map_id =pi_vendor_map_id;
+
+		RETURN gv_return_success;
+
+	EXCEPTION
+		WHEN OTHERS THEN
+			po_error_message:='Vendor Mapping Data Updation:'||SUBSTR(SQLERRM,1,500);
+			RETURN gv_return_exception;
+	END fn_update_vendor_map;
+
+	FUNCTION fn_delete_vendor_map
+	(
+		pi_vendor_map_id				IN t_vendor_map.vendor_map_id%TYPE,
+		pi_user							IN t_vendor.last_modified_by%TYPE,
+		po_error_message				OUT VARCHAR2
+	) RETURN NUMBER
+	IS
+
+	BEGIN
+
+		UPDATE t_vendor_map SET active_status='N',modified_date=SYSDATE,modified_by=pi_user WHERE vendor_map_id=pi_vendor_map_id;
+		RETURN gv_return_success;
+
+	EXCEPTION
+		WHEN OTHERS THEN
+			po_error_message:='Vendor Map Deletion:'||SUBSTR(SQLERRM,1,500);
+			RETURN gv_return_exception;
+	END fn_delete_vendor_map;
+
+END pkg_vendor_mapping;

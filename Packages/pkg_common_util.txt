@@ -1,0 +1,700 @@
+create or replace PACKAGE pkg_common_util
+IS
+   /*-------------------------------------------------------------------------------------------------
+         NAME:       PKG_LOGGING
+         PURPOSE:    This procedure is used to log event/error handling and also to find the execution time
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     ---------------------
+         1.0        12/09/2014                 Suneeja           Created this Package.
+-------------------------------------------------------------------------------------------------*/
+   -- Shipment Loading
+   v_wmsloading_job_id              NUMBER := 2;
+   v_replicaloading_job_id          NUMBER := 6;
+   v_flow_id_outbound               NUMBER := 0;
+   v_flow_id_return                 NUMBER := 1;
+   v_no_of_rec_proces               NUMBER := 0;
+   v_wms_stgloading_job_id          NUMBER := 8;
+
+   v_carton_load_completed          NUMBER := 10;
+   v_cartons_dtl_load_error         NUMBER := 21;
+   v_pltshpmt_load_completed        NUMBER := 30;
+   v_pltshpmt_load_error            NUMBER := 31;
+   v_parshpmt_load_completed        NUMBER := 40;
+   v_parshpmt_load_error            NUMBER := 41;
+   v_order_load_completed           NUMBER := 50;
+   v_order_load_error               NUMBER := 51;
+   v_pkt_instr_load_error           NUMBER := 61;
+   v_ecomshpmt_load_completed       NUMBER := 70;
+   v_b2bshpmt_load_completed        NUMBER := 75;
+   v_returnorder_load_error         NUMBER := 81;
+   v_ecomcarton_load_completed      NUMBER := 90;
+   v_ecomcarton_load_error          NUMBER := 91;
+   v_b2bcarton_load_completed       NUMBER := 95;
+   v_b2bcarton_load_error           NUMBER := 96;
+   v_shp_preprocessing_error        NUMBER := 111;
+   v_ord_preprocessing_error        NUMBER := 121;
+   v_cart_preprocessing_error       NUMBER := 131;
+   v_shipments_load_completed       NUMBER := 150;
+   v_shipments_load_error           NUMBER := 151;
+   v_orders_load_completed          NUMBER := 150;
+   v_orders_load_error              NUMBER := 161;
+   v_cartons_load_completed         NUMBER := 150;
+   v_cartons_load_error             NUMBER := 171;
+   v_shipment_load_to_final_comp    NUMBER := 200;
+
+   v_marked_for_publish             NUMBER := 810;     --Migration Started
+   v_publish_started                NUMBER := 811;     --Migration Started
+   v_publish_comp                   NUMBER := 820;     --Migration Completed
+   v_publish_error                  NUMBER := 821;     --Migration Error
+
+   v_shpmt_load_completed_romi      NUMBER := 960;
+   v_order_load_completed_romi      NUMBER := 970;
+   v_carton_load_completed_romi     NUMBER := 980;
+   v_shipments_load_complete_romi   NUMBER := 150;
+   v_orders_load_complete_romi      NUMBER := 150;
+   v_cartons_load_complete_romi     NUMBER := 150;
+
+   v_modified_by                    VARCHAR2 (15) := 'WMS Loading';
+   v_status_start                   VARCHAR2 (20) := 'STARTED';
+   v_status_end                     VARCHAR2 (20) := 'COMPLETED';
+   v_status_error                   VARCHAR2 (20) := 'ERROR';
+   v_status_running                 VARCHAR2 (100) := 'JOB IS ALREADY RUNNING';
+   v_status_job_disabled            VARCHAR2 (20) := 'JOB DISABLED';
+   v_no_records_to_process          VARCHAR2 (30) := 'NO RECORDS FOUND';
+   v_batch_size                     NUMBER := 1000;
+   v_err_process_shld               VARCHAR2 (5) := 'SHLD';
+   v_plt                            VARCHAR2 (5) := 'PLT';
+   v_par                            VARCHAR2 (5) := 'PAR';
+   v_ftl                            VARCHAR2 (5) := 'FTL';
+   v_debug_3                        NUMBER := 3;
+   v_idx                            NUMBER;
+   v_errno                          NUMBER;
+   v_event_id                       NUMBER;
+   v_process_id                     NUMBER;
+   v_err_msg                        VARCHAR2 (4000);
+   v_procedure_name                 VARCHAR2 (100) := NULL;
+
+   --Simulation proecss statuses
+   v_rates_not_found                NUMBER := 3;
+   v_contract_validity_expire       NUMBER := 4;
+   v_marked_for_batch_simulation    NUMBER := 210;
+   -- v_simulation_error              NUMBER := 211;
+   v_simulation_compl               NUMBER := 300;
+   v_contract_msg                   VARCHAR2 (100)
+                                       := 'Contract validity expired';
+   v_rate_details_msg               VARCHAR2 (100) := 'Rate details not found';
+   v_total_charges_null             VARCHAR2 (100) := 'Total Charges are null';
+
+   --Invoice Matching statuses
+   v_marked_invoice_matching        NUMBER := 710;
+   v_invoice_matching_compl         NUMBER := 800;
+   --v_invoice_match_error           NUMBER := 751;
+   v_process_inmt                   VARCHAR2 (20) := 'INMT';
+   v_mail_job_name_inmt             VARCHAR2 (100) := 'INVOICE MATCHING';
+   v_mail_job_name_shsm             VARCHAR2 (100) := 'SHIPMENT SIMULATION';
+   v_mail_job_name_inld             VARCHAR2 (100) := 'INVOICE LOADING';
+   v_mail_job_name_shstgld          VARCHAR2 (100)
+                                       := 'SHIPMENT STAGING LOADING';
+   v_mail_job_name_shld             VARCHAR2 (100) := 'SHIPMENT LOADING';
+   v_main_procedure_name            VARCHAR2 (100) := 'PR_MAIN';
+   v_load_main_procedure_name       VARCHAR2 (100) := 'PR_LOAD_MAIN';
+   v_mail_job_name_pblsh            VARCHAR2 (100) := 'FIAR PUBLISH';
+   v_error_carton_level             NUMBER := 721;
+   v_error_shipment_level           NUMBER := 731;
+   v_error_summary_level            NUMBER := 741;
+
+   -- Invoice Loading
+   v_stg_complete_status            NUMBER := 520;
+   v_preprocess_intermediate_stat NUMBER := 600;
+   v_preprocess_start_status        NUMBER := 610;
+   v_preprocess_error_status        NUMBER := 621;
+   v_preprocess_end_status          NUMBER := 620;
+   v_invshp_loading_completed       NUMBER := 630;
+   v_invshp_loading_error           NUMBER := 631;
+   v_inv_crtn_load_completed        NUMBER := 640;
+   v_invcrtn_loading_error          NUMBER := 641;
+   v_inv_summ_load_completed        NUMBER := 650;
+   v_inv_summ_loading_error         NUMBER := 651;
+   v_inb_load_shp_itemln_comp       NUMBER := 660;
+   v_inb_load_carton_itemln_comp    NUMBER := 670;
+   v_inv_loading_completed          NUMBER := 700;
+   v_inv_loaded_without_shipments   NUMBER := 701;
+   v_err_process_inld               VARCHAR2 (5) := 'INLD';
+   v_ups_carr_code                  VARCHAR2 (5) := 'UPS';
+   v_dpd_carr_code                  VARCHAR2 (5) := 'DPD';
+   v_nol_carr_code                  VARCHAR2 (5) := 'NOL';
+   v_dhl_carr_code                  VARCHAR2 (5) := 'DHL';
+   v_dac_carr_code                  VARCHAR2 (5) := 'DAC';
+   v_ewl_carr_code                  VARCHAR2 (5) := 'EWL';
+   v_gwe_carr_code                  VARCHAR2 (5) := 'GWE';
+   v_euro_curr_code                 VARCHAR2 (5) := 'EUR';
+   v_rab_carr_code                  VARCHAR2 (5) := 'RAB';
+   v_key_name_log_level             VARCHAR2 (50) := 'LOG_LEVEL';
+
+   v_def_carr_code                  VARCHAR2 (5) := 'DEF';
+   v_def_shiptype_desc              VARCHAR2 (8) := 'Default';
+   v_def_country_code               VARCHAR2 (5) := 'DE';
+   --t_fia_error_log values
+   v_technical_error                NUMBER := 1;
+   v_business_error                 NUMBER := 2;
+   v_error_5                        NUMBER := 5;
+   v_0_failure                      NUMBER := 0;
+   v_1_success                      NUMBER := 1;
+   v_error_process_shsm             VARCHAR2 (20) := 'SHSM';
+   v_error_process_pblsh            VARCHAR2 (20) := 'PUBLISH';
+
+   v_check_job                      VARCHAR2 (2);
+   v_y_status                       VARCHAR2 (2) := 'Y';
+   v_n_status                       VARCHAR2 (2) := 'N';
+
+   v_simulation_job_id              NUMBER := 1;
+   v_invoice_match_job_id           NUMBER := 7;
+   v_ups_job_id                     NUMBER := 9;
+   v_dpd_job_id                     NUMBER := 10;
+   v_nol_job_id                     NUMBER := 11;
+   v_dhl_job_id                     NUMBER := 12;
+   v_dhlr_job_id                    NUMBER := 13;
+   v_dac_job_id                     NUMBER := 14;
+   v_gwe_job_id                     NUMBER := 15;
+   v_ewl_job_id                     NUMBER := 16;
+   v_rab_job_id                     NUMBER := 24;
+   v_upld_job_id                    NUMBER := 25;
+
+   v_whse_cdc                       VARCHAR (20) := 'CDC';
+   v_whse_sef                       VARCHAR (20) := 'SEF';
+   v_whse_uff                       VARCHAR (20) := 'UFF';
+   v_whse_consolidated              VARCHAR (20) := 'Consolidated';
+
+   v_whse_1                         NUMBER := 1;
+   v_whse_2                         NUMBER := 2;
+   v_whse_3                         NUMBER := 3;
+   v_whse_4                         NUMBER := 4;
+
+   v_parcel_logic                   VARCHAR2 (30) := 'Pallet/Parcel';
+   v_ion_01                         VARCHAR2 (2) := '01';
+   v_ion_10                         VARCHAR2 (2) := '10';
+
+   v_exp_shiptype                   NUMBER := 1;
+   v_pallet_shiptype                NUMBER := 2;
+   v_parcel_shiptype                NUMBER := 3;
+   v_ftl_shiptype                   NUMBER := 4;
+   v_def_shiptype                   NUMBER := 5;
+
+   v_yes_value                      VARCHAR2 (5) := 'Yes';
+   v_no_value                       VARCHAR2 (5) := 'No';
+   v_maybe_value                    VARCHAR2 (10) := 'MayBe';
+
+   v_truck_rate_unit                VARCHAR2 (5) := 'Truck';
+   v_time_rate_unit                 VARCHAR2 (10) := 'time';
+   v_number_rate_unit               VARCHAR2 (10) := 'Number';
+   v_exp_kg_rate_unit               VARCHAR2 (10) := 'KG';
+   v_kg_rate_unit                   VARCHAR2 (10) := 'kg';
+   v_exp_per_kg_rate_unit           VARCHAR2 (10) := 'PER KG';
+   v_wholesale_channel              NUMBER := 1;
+   v_single_zone_country            VARCHAR2 (50) := 'Single Zone Country';
+   v_recalc_status                  VARCHAR2 (2) := 'P';
+   v_assigned                       VARCHAR2 (50) := 'Assigned';
+   v_shipment_match_level           VARCHAR2 (50) := 'Shipment';
+   v_carton_match_level             VARCHAR2 (50) := 'Packunit';
+   v_summary_match_level            VARCHAR2 (50) := 'Invoice';
+   v_sender_city                    VARCHAR2 (50) := 'Sender City';
+   v_sender_country                 VARCHAR2 (50) := 'Sender Country';
+   v_destination_country            VARCHAR2 (50) := 'Destination Country';
+   v_ship_to_zip_code               VARCHAR2 (50) := 'Ship to Zip Code';
+   v_ship_to_city                   VARCHAR2 (50) := 'Ship to City';
+   v_ship_to_party                  VARCHAR2 (50) := 'Ship to Party';
+   v_pickup_date                    VARCHAR2 (50) := 'Pickup Date';
+   v_carrier_service_type           VARCHAR2 (50) := 'Carrier service type';
+   v_no_of_pack_units               VARCHAR2 (50) := 'Number of Pack Units';
+   v_freight                        VARCHAR2 (50) := 'Freight';
+   v_toll                           VARCHAR2 (50) := 'Toll';
+   v_surcharges                     VARCHAR2 (50) := 'Surcharges';
+   v_total_charges                  VARCHAR2 (50) := 'Total Charges';
+   v_freight_cost_within_toll       VARCHAR2 (50)
+                                       := 'Freight cost within tolerance';
+
+   v_weight                         VARCHAR2 (50) := 'Weight';
+   v_volumetric_weight              VARCHAR2 (50) := 'Volumetric Weight';
+
+   v_process_invc                   VARCHAR2 (20) := 'INVC';
+   v_retail_channel_id              NUMBER (2) := 2;
+   v_def_warehouse                  VARCHAR2 (5) := 'DEF';
+
+   v_inb_batch_size                 NUMBER := 10000;
+
+   -- Added for Customer Loading
+   v_customer_load_job_id           NUMBER := 21;
+   v_customer_stg_load_comp         NUMBER := 410;
+   v_customer_preprocess_start      NUMBER := 415;
+   v_customer_preprocess_err        NUMBER := 416;
+   v_customer_preprocess_end        NUMBER := 417;
+   v_customer_load_comp             NUMBER := 420;
+   v_customer_load_err              NUMBER := 421;
+   v_err_process_customer           VARCHAR2 (10) := 'CUST_LOAD';
+   v_customer_source_gps            VARCHAR2 (3) := 'GPS';
+   v_inb_mail_job_name_cust         VARCHAR2 (20) := 'CUSTOMER LOADING';
+
+   -- Added for Shipment Deletion
+   v_shpmt_del_job_id               NUMBER := 23;
+   v_shpmt_del_stg_load_comp        NUMBER := 710;
+   v_shpmt_del_comp                 NUMBER := 120;
+   v_shpmt_del_err                  NUMBER := 121;
+   v_err_process_shipdel            VARCHAR2 (10) := 'SHPMT_DEL';
+   v_inb_mail_job_name_shipdel      VARCHAR2 (20) := 'SHIPMENT DELETION';
+
+   -- Added below part of FIP Invoice Loading
+   v_inb_inv_load_job_id            NUMBER := 17;
+   v_inb_inv_stg_load_comp          NUMBER := 140;
+   v_inb_inv_stg_duplicate_load     NUMBER := 141;
+   v_inb_inv_preprocess_start       NUMBER := 150;
+   v_inb_inv_processing_err         NUMBER := 151;
+   v_inb_inv_cont_proc_err          NUMBER := 152;
+   v_inb_inv_bl_proc_err            NUMBER := 153;
+   v_inb_inv_itemln_proc_err        NUMBER := 154;
+   v_inb_inv_cost_diff_err        	NUMBER := 155;
+   v_inb_inv_split_ration_err       NUMBER := 157;
+   v_inb_inv_cont_bl_lineitem_err   NUMBER := 158;
+   v_inb_inv_incorrect_billto   	NUMBER := 159;
+   v_inb_inv_stopped_billto_NL  	NUMBER := 156;
+   v_inb_inv_preprocess_end         NUMBER := 160;
+   v_inb_load_inv_comp              NUMBER := 170;
+   v_inb_load_inv_err               NUMBER := 171;
+   v_inb_load_inv_cont_comp         NUMBER := 180;
+   v_inb_load_inv_cont_err          NUMBER := 181;
+   v_inb_load_inv_bl_comp           NUMBER := 190;
+   v_inb_load_inv_bl_err            NUMBER := 191;
+   v_inb_load_inv_itemln_comp       NUMBER := 200;
+   v_inb_load_inv_itemln_err        NUMBER := 201;
+   v_inb_inv_load_to_final_comp     NUMBER := 210;
+
+   v_inb_inv_Invaild_tax            NUMBER := 162;
+
+   -- Added below part of FIP Outbound Invoice Loading
+   v_out_inv_load_job_id            NUMBER := 28;
+   v_out_inv_stg_load_comp          NUMBER := 140;
+   v_out_inv_load_to_final_comp     NUMBER := 210;
+   v_out_load_inv_comp              NUMBER := 170;
+
+   --Phase II
+   v_inb_load_inv_so_err            NUMBER := 195;
+   v_inb_load_inv_so_comp           NUMBER := 199;
+
+   v_inb_inv_pdf_job_id				NUMBER := 26;
+   v_inb_inv_pdf_failed_status      NUMBER := 222;
+
+   v_inb_inv_received_pdf           NUMBER := 220;
+   v_inb_inv_postproc_err           NUMBER := 231;
+   v_inb_mail_job_name_inld         VARCHAR2 (20) := 'INB INVOICE LOADING';
+   v_inb_err_process_inld           VARCHAR2 (10) := 'INB_INVLD';
+   v_out_mail_job_name_inld         VARCHAR2 (20) := 'OUT INVOICE LOADING'; --Outbound CR
+   v_out_err_process_inld           VARCHAR2 (10) := 'OUT_INVLD'; --Outbound CR
+   v_inb_inv_version_def            INTEGER := 1;
+   v_cost_type_us                   VARCHAR2 (15) := 'COST_TYPE_US';
+   v_country_id_us                  NUMBER := 228;
+   v_cost_type_ocean_frt            VARCHAR2 (20) := 'S06C001';
+   v_source_inv                     VARCHAR2 (10) := 'Invoice';
+   v_source_shmt                    VARCHAR2 (10) := 'Shipment';
+   v_inv_indicator                  VARCHAR2 (10) := '00';
+   v_credit_note_indicator          VARCHAR2 (10) := 'ZZ';
+   v_special_tax_code               VARCHAR2 (10) := '=??';
+   v_special_tax_id                 NUMBER := 3;
+   v_inv_verification_completed     NUMBER := 310;
+   v_container_indicator            VARCHAR2 (10) := 'CTN';
+   v_bl_indicator                   VARCHAR2 (10) := 'BOL';
+   v_mbl_indicator                  VARCHAR2 (10) := 'MB';
+   v_so_indicator                   VARCHAR2 (10) := 'SO';  --Phase II
+
+   v_bl_default_cost_type_id        NUMBER:=    -1;
+   v_cnt_default_cost_type_id        NUMBER:=    -2;
+
+   v_not_matched                    NUMBER := 0;
+   v_matched                        NUMBER := 1;
+   v_inv_duplicate_status           NUMBER := 2;
+   v_auto_approved_status           NUMBER := 3;
+   v_invoice_approved               NUMBER := 4;
+   v_assigned_status                NUMBER := 5;
+   v_invoice_disputed               NUMBER := 7;
+   v_reject_invoice					NUMBER := 6;
+   v_cn_requested_status			NUMBER := 8;
+   v_cn_auto_requested_status		NUMBER := 12;
+   v_disputed_carrier				NUMBER := 13;
+   v_disputed_internal				NUMBER := 14;
+   v_ship_date_tolerance            VARCHAR2 (20) := 'SHIP_DATE_TOLERANCE';
+   v_split_ratio_tolerance          VARCHAR2 (25) := 'SPLIT_RATIO_TOLERANCE';
+   v_ship_date_key                  VARCHAR2 (10) := 'SHIP_DATE';
+   v_split_ratio_key                VARCHAR2 (15) := 'SPLIT_RATIO';
+   v_split_ratio_1                  NUMBER := 1;
+   v_out_carr_code                  VARCHAR2 (5) := 'OUT';
+
+   /*Added as part of Publishing to ILTI  */
+   v_ilti_publish_start             NUMBER := 500;
+   v_ilti_publish_error             NUMBER := 501;
+   v_ilti_publish_completed         NUMBER := 510;
+   v_error_process_ilti_load        VARCHAR2 (10) := 'ILTI_LOAD';
+   v_publish_ilti_job_id            NUMBER := 19;
+   v_mail_job_name_ilti             VARCHAR2 (30) := 'ILTI PUBLISH';
+   v_ilti_modified                  VARCHAR2 (30) := 'INB ILTI PUBLISH';
+
+   v_sap_publish_start              NUMBER := 600;
+   v_sap_publish_error              NUMBER := 601;
+   v_inv_publish_error              NUMBER := 603;
+   v_sap_publish_header_text_miss	NUMBER := 602;
+   v_sap_publish_completed          NUMBER := 610;
+   v_sap_hana_publish_completed		NUMBER := 670; -- Added by Aashish Barua for marking invoices which are successfully published to SAP-HANA header and line item tables.
+   v_inv_posting_sap_hana_ctgry 	VARCHAR2 (40) := 'FIP_INB_INVOICE_POSTING_SAP_HANA'; -- Added by Aashish Barua. This is the category name in t_fia_config table.
+   v_inv_posting_sap_hana_ctry_id_key 	VARCHAR2 (40) := 'COUNTRY_ID_FOR_SAP_HANA'; -- Added by Aashish Barua. This is the key name for fetching all country ids which is on-boarded for new SAP-HANA flow.
+   v_inv_publish_completed          NUMBER := 640;
+   v_error_process_sap_load         VARCHAR2 (10) := 'SAP_LOAD';
+   v_publish_sap_job_id             NUMBER := 20;
+   v_mail_job_name_sap              VARCHAR2 (30) := 'SAP PUBLISH';
+   v_sap_modified                   VARCHAR2 (30) := 'INB SAP PUBLISH';
+   v_default_company_code           VARCHAR2(10)  := '0610';
+   v_default_all_country_code       NUMBER := 247;
+   v_default_all_city_code          NUMBER := 999;
+   v_inb_modified_by                VARCHAR2 (10) := 'FIP';
+   v_inb_downstream_identifier      VARCHAR2 (30) := 'PSINOVA-SAP';
+   -- Added below part of FIP Cost Split.
+   v_err_process_cstsp              VARCHAR2 (5) := 'CSTSP';
+   v_inb_cost_split_job_id          NUMBER := 22;
+   v_mail_job_name_inb_inv_cs       VARCHAR2 (30)
+                                       := 'INBOUND COST SPLIT LOADING';
+   v_inb_cost_split_modified        VARCHAR2 (30) := 'INB COST SPLIT';
+   g_cmpl_sts                       NUMBER := 210;
+
+   g_rounding_costtype_id           NUMBER := 51; --Others (Rounding)   -- CHANGE TO G_RND_COSTTYPE_ID
+   g_awaiting_ion_sts               NUMBER := 246;         --G_INV_STS
+   g_cost_split_sts                 NUMBER := 240;         --G_INV_STS
+   g_cost_split_err                 NUMBER := 241;
+   g_ion_upd_sts                    NUMBER := 245;         --G_INV_STS
+   g_gl_upd_sts                     NUMBER := 250;         --G_INV_STS
+   g_po_missing_material_ctry		NUMBER := 247; --PO Missing Material Countries. --<<WAVE2 Requirement >>----
+   g_po_missing_uploaded			NUMBER := 248; --PO Missing data uploaded
+   g_taxcode_check_failed			NUMBER := 341; --Tax code check failed at legal verification
+
+   g_brazil_cntry_id				NUMBER := 27;
+   g_china_cntry_id					NUMBER := 41;       --CN New CR6.26
+   g_iof_costtype_id				NUMBER := 240;  --Need to change this cost type
+   g_iof_vat_percentage				NUMBER := 0.38;  --Percentage
+
+
+   g_active_sts                     VARCHAR2 (1) := 'Y';
+   g_inb_outb_id                    NUMBER := 1;
+   g_ship_mode_id                   NUMBER := 1;
+   g_dflt_po                        VARCHAR2 (30) := 'PO_RD_01';
+   v_key_catg_dflt                  VARCHAR2 (50) := 'FIA_TABLES';
+   v_key_name_dflt                  VARCHAR2 (100) := 'GL_ACCT_DEF';
+   v_key_name_missing               VARCHAR2 (50) := 'GL_ACCT_MISSING';
+   v_cont                           VARCHAR2 (30) := 'CONTAINER';
+   v_bl                             VARCHAR2 (30) := 'BL';
+   v_shp_dt                         NUMBER := 30;
+   -- Added below part of FIP Shipment Loading
+   v_inb_shipment_loading_job_id    NUMBER := 18;
+   v_inb_ship_comasn_job_id        NUMBER := 41;
+   v_mail_job_name_inb_shld         VARCHAR2 (30)
+                                       := 'INBOUND SHIPMENT LOADING';
+   v_inb_shipment_modified          VARCHAR2 (30) := 'INB SHIPMENT LOAD';
+   v_inb_stg_preprocess_staging     NUMBER := 20;
+   v_inb_stg_preprocess_duplicate   NUMBER := 21;
+   v_inb_stg_preprocess_con_cal   NUMBER := 23;
+   v_inb_stg_preprocess_start       NUMBER := 30;
+   v_inb_stg_shipment_error         NUMBER := 31;
+   v_inb_stg_container_error        NUMBER := 32;
+   v_inb_stg_po_error               NUMBER := 33;
+   v_inb_stg_milestone_error        NUMBER := 34;
+   v_inb_stg_preprocess_completed   NUMBER := 40;
+   v_inb_load_shipment_completed    NUMBER := 50;
+   v_inb_load_shipment_error        NUMBER := 51;
+   v_inb_load_container_completed   NUMBER := 60;
+   v_inb_load_container_error       NUMBER := 61;
+   v_inb_load_po_completed          NUMBER := 70;
+   v_inb_load_po_error              NUMBER := 71;
+   v_inb_load_milestone_completed   NUMBER := 80;
+   v_inb_load_milestone_error       NUMBER := 81;
+   v_inb_load_cons_cont_completed   NUMBER := 90;
+   v_inb_load_cons_cont_error       NUMBER := 91;
+   v_inb_load_cons_bl_completed     NUMBER := 100;
+   v_inb_load_cons_bl_error         NUMBER := 101;
+   v_inb_load_shipment_loaded       NUMBER := 110;
+   v_inb_shipment_default_ion       VARCHAR2 (30) := '99999999';
+   v_inb_transport_atd_origin       VARCHAR2 (20) := 'Transport ATD Origin';
+   v_inb_incoterm_code_fob          VARCHAR2 (10) := 'FOB';
+   v_inb_shipment_id_spl            VARCHAR2 (5) := 'SPL';
+   v_inb_shipment_error_process     VARCHAR2 (20) := 'INB_SHLD';
+   v_inb_shiptype_code_mcc          VARCHAR2 (10) := 'MCC';
+   v_inb_shipment_msg_type          VARCHAR2 (20) := 'Shipment';
+   v_inb_milestone_msg_type         VARCHAR2 (20) := 'Milestone';
+
+   /* Invoice Processing - Legal Verification */
+   v_inb_default_all                VARCHAR2 (10) := 'ALL';
+   v_inb_inv_legalcheck_start       NUMBER := 330;
+   v_inb_inv_legalcheck_error       NUMBER := 313;
+   v_inb_default_payment_block      VARCHAR2 (1) := 'A';
+   v_inb_reverse_tax_code           VARCHAR2 (3 CHAR) := 'RW';
+   v_inb_inv_verf_error_process     VARCHAR2 (20) := 'INB_INVVFY';
+   v_mail_job_name_inb_inv_verf     VARCHAR2 (30)
+                                       := 'INBOUND INVOICE VERIFICATION';
+   v_inb_inv_verification_job_id    NUMBER := 22;
+   v_inb_inv_vatsentence_key        VARCHAR2 (20) := 'VAT_SENTENCE_ID';
+
+   /* Invoice Cost Calculation */
+   v_eligible                       INTEGER:= 1;
+   v_not_eligible                   INTEGER:= 0;
+   v_inb_inv_gl_acct_updated        NUMBER := 250;
+   v_inb_inv_cost_calc_start        NUMBER := 300;
+   v_inb_inv_cost_calc_completed    NUMBER := 310;
+   v_inb_inv_verification_error     NUMBER := 311;
+   v_inb_sail_costtype_mismatch		NUMBER := 312;
+   v_inb_inv_unit_percontainer      VARCHAR2 (20) := 'PerContainer';
+   v_inb_inv_unit_percbm            VARCHAR2 (20) := 'PerCBM';
+   v_inb_inv_unit_per_cbmrange      VARCHAR2 (20) := 'PerCBMrange';
+   v_inb_inv_unit_per_cbmday        VARCHAR2 (20) := 'PerCBMday';
+   v_inb_inv_unit_per_bl            VARCHAR2 (20) := 'PerBL';
+   v_inb_inv_unit_per_unit          VARCHAR2 (20) := 'PerUnit';
+   v_inb_inv_unit_percentage        VARCHAR2 (20) := 'Percentage'; --RFC 143, 144
+   v_inb_inv_unit_demurrage         VARCHAR2 (20) := 'Demurrage';
+   v_inb_inv_unit_detention         VARCHAR2 (20) := 'Detention';
+   v_inb_inv_unit_portstorage       VARCHAR2 (20) := 'Local Port Storage';
+   v_inb_inv_unit_dem_det_storg     VARCHAR2 (40)
+      := 'DemurrageDetentionPortStorageCombined';
+   v_inb_inv_unit_dem_det           VARCHAR2 (40)
+                                       := 'DemurrageDetentionCombined';
+   v_inb_shiptype_fcl               NUMBER := 6;
+   v_inb_shiptype_lcl               NUMBER := 7;
+   v_inb_shiptype_mcc               NUMBER := 8;
+   v_inb_inv_matching_completed     NUMBER := 320;
+   v_inb_shiping_mode               VARCHAR2 (20) := 'LCL MCC';
+   /* INB Notifications */
+   v_inb_customer_missing           VARCHAR2 (30) := 'Customer Missing';
+   v_inb_customer_added             VARCHAR2 (30) := 'New Customer is Added';
+   v_inb_ion_missing                VARCHAR2 (30) := 'ION Missing';
+   v_inb_shpt_ion_missing           VARCHAR2 (30) := 'ION Missing - Shipment';
+   v_inb_gl_acct_missing            VARCHAR2 (30) := 'GL Account Missing';
+   v_inb_inv_pdf_not_received       VARCHAR2 (30) := 'Invoice PDF not Received';
+   v_inb_inv_cn_auto_requested		VARCHAR2 (30) := 'Invoice Notify Carrier';
+   v_inb_inv_dispute_internal		VARCHAR2 (30) := 'Dispute Internal';
+
+   v_inb_inv_loading_error_cat 		VARCHAR2(30):='Invoice Loading Error';
+   v_out_inv_loading_error_cat 		VARCHAR2(30):='Outbound Invoice Loading Error';
+
+   v_inb_missed_mandatory_fields    VARCHAR2(85):='This invoice has been rejected as below mandatory field(s) are missing or invalid :';
+   v_inb_missed_container_fields    VARCHAR2(85):='This invoice has been rejected as below mandatory field(s) are missing or invalid :';
+   v_inb_missed_costtype_fields     VARCHAR2(85):='This invoice has been rejected as below mandatory field(s) are missing or invalid :';
+   v_inb_cost_difference    		VARCHAR2(85):='This invoice has been rejected due to integrity error as mentioned below.';
+   v_inb_duplicate_cost_exist    	VARCHAR2(90):='The invoice has been rejected as the cost type is repeated for the same container or BL';
+   v_out_shipment_count_notmatch   	VARCHAR2(90):='Outbound Shipments count does not Match';
+   v_inb_wrong_costtypes_tag		VARCHAR2(90):='The invoice has been rejected as the cost type is wrongly tagged the container or BL.';
+   v_inb_loading_problem			VARCHAR2(85):='Problem During Invoice Loading';
+   v_inb_costsplit_error			VARCHAR2(60):='Cost split process failed for this invoice.';
+   v_inb_costcalculation_error		VARCHAR2(60):='Configuration missing for the cost type and incoterm';
+   v_inb_legal_processing_error		VARCHAR2(60):='Vendor mapping is missing for this';
+   v_inb_ilti_processing_error		VARCHAR2(60):='Publish to ILTI failed for this invoice';
+   v_inb_sap_processing_error		VARCHAR2(60):='Publish to SAP failed for this invoice';
+   v_inb_sap_vendor_hdr_txt_err		VARCHAR2(60):='Vendor Header Text is missed';
+
+   v_inb_costsplit_cat				VARCHAR2(60):='Invoice Processing Error';
+   v_inb_costcalculation_cat		VARCHAR2(60):='Invoice Processing Error';
+   v_inb_legal_cat					VARCHAR2(60):='Invoice Processing Error-Vendor Missing';
+   v_inb_publish_cat				VARCHAR2(60):='Invoice Publish Error';
+
+   v_inb_inv_rates_missing_cat		VARCHAR2(30):='Invoice Processing Error';
+   v_inb_inv_rates_missing_msg		VARCHAR2(50):='No rate found for One or More line items';
+
+  -- v_inb_inv_dispute_notify_msg		VARCHAR2(100):='Invoice is disputed due to container and cost type or bl and cost type already exists';
+   v_inb_inv_dispute_notify_msg		VARCHAR2(150):='Invoice is disputed due to container and cost type or bl and cost type already invoiced. Please provide credit note.';
+   v_inb_inv_dispute_notify_cat		VARCHAR2(30) :='Invoice Processing Error';
+
+   v_inv_po_missing_material_ctry	VARCHAR2(30):='PO MISSING';  --<<WAVE2 Requirement >>----
+   v_inv_po_missing_escalation		VARCHAR2(30):='Missing COMASN Details';
+   v_inv_po_miss_escalation_cat		VARCHAR2(30):='PO Missing Escalation';
+
+
+   v_inb_inv_matching_failed        VARCHAR2 (30)
+                                       := 'Invoice Matching Failed';
+   v_inb_inv_fss_threshold          VARCHAR2 (30) := 'Invoice FSS Threshold';
+   v_inb_mcc_shiptype_code          VARCHAR2 (20) :='MCCHANDLING';
+   v_pre_process_carrier            VARCHAR2 (40) :='MAEU';
+   V_pre_process_cost_code          VARCHAR2 (10) :='1016';
+
+    v_new_status_for_correct_inv		NUMBER        :=1000;
+	--Wave1
+   -- Added below for Outbound invoice SAP Posting
+   --WAVE1
+	v_outb_sap_publish_start              NUMBER := 840;
+	v_outb_sap_publish_error              NUMBER := 841;
+	v_outb_sap_publish_completed          NUMBER := 800;
+	id_for_sap_outb_invoice                NUMBER := 1;
+	v_outb_status_approved                VARCHAR2 (30) :='Approved';
+	v_outb_inv_approved                   NUMBER := 830;
+	v_outb_pdf_not_rcvd                   VARCHAR2(60):='Outbound invoice PDF not received';
+	v_zero_bytes_file_rcvd                VARCHAR2(60):='Zero bytes file received';
+	v_outb_carriers_with_pdf              VARCHAR2(30):='OUTB_CARRIERS_WITH_PDF';
+
+
+	--Phase II
+	v_ocean_shipmode_1					NUMBER:=1;
+	v_truck_shipmode_2					NUMBER:=2;
+	v_air_shipmode_3					NUMBER:=3;
+
+	v_truck_pickup_mode					VARCHAR2(2):='PR';
+	v_truck_mainhaulage_mode			VARCHAR2(2):='ST';
+	v_not_applicable_shiptype			NUMBER:=11;
+	v_inb_bill_to_costmap_miss			VARCHAR2(100):='Incorrect Bill To address found';
+
+  --Omnihub shipment loading
+  v_omn_carton_load_completed          NUMBER := 1010;
+  v_omn_shpmt_load_completed        NUMBER := 1030;
+  v_omn_order_load_completed           NUMBER := 1050;
+
+  	--RFC149
+	v_sailtype_prepaid					NUMBER:=8;
+	v_sailtype_collect					NUMBER:=9;
+	v_sailtype_prepaid_asl				NUMBER:=10;
+
+
+	--PRB0052468 failed reasons for processing errors
+	v_costsplit_failed_reason                     VARCHAR2(1000):= 'Technical failure during cost split process; Needs manual intervention from FIP IT team.';
+	v_awaitingion_failed_reason                   VARCHAR2(1000):= 'ION not available for the invoice, FIP Support needs to update ION via the "PODelivery ION" mapping master data screen and raise ticket to IT.';
+	v_incoterm_config_fld_reason               VARCHAR2(1000):= 'Mapping not setup for Incoterm<XX> and Cost type <YY>; FIP Support needs to update the mapping in the consolidated master data and raise ticket to IT.';
+	v_verification_failed_reason                  VARCHAR2(1000):= 'Technical failure during cost calculation; FIP Support needs to update the mapping in the consolidated master data and raise ticket to IT.';
+	v_sailcost_failed_reason                      VARCHAR2(1000):= 'Mapping not setup for Sail Type <XX> and Cost type <YY>; FIP Support needs to update the mapping in the consolidated master data and raise ticket to IT.';
+	v_legalcheck_failed_reason                    VARCHAR2(1000):= 'Vendor code not setup for Vendor <XX>; FIP Support needs to update the mapping in the Vendor mapping screen; Invoice will be automatically updated.';
+	v_taxcode_failed_reason                    	  VARCHAR2(1000):= 'Mapping not setup for Taxcode; FIP Support needs to take appropriate action i.e. setup the tax code in master data if this is valid and raise ticket to IT, Or reject the invoice otherwise.';
+	v_ilti_publish_failed_reason                  VARCHAR2(1000):= 'Technical failure during publish to ILTI; Needs manual intervention from FIP IT team.';
+	v_sap_publish_failed_reason                   VARCHAR2(1000):= 'Technical failure during Publish to SAP; Needs manual intervention from FIP IT team.';
+    v_inv_publish_failed_reason                   VARCHAR2(1000):= 'Technical failure during Publish to INV; Needs manual intervention from FIP IT team.';
+	v_sap_header_failed_reason                    VARCHAR2(1000):= 'Mapping not setup for Vendor No. <XX> and Country <YY>; FIP Support needs to update the mapping in the consolidated master data and raise ticket to IT.';
+
+
+    --Ship From Store shipment loading
+	v_sfs_carton_load_completed              NUMBER := 1110;
+	v_sfs_pltshpmt_load_completed        	 NUMBER := 1130;
+	v_sfs_parshpmt_load_completed        	 NUMBER := 1130;
+	v_sfs_order_load_completed               NUMBER := 1150;
+    v_storeloading_job_id              		 NUMBER := 38;
+
+    --Cutoff date for Ocean Costs
+    v_start_date_new_ocean_tender             DATE := '01-JUL-2020' ;
+
+
+    -- Shipmet record inactive status when function code in com-asn is cancel
+    v_shp_fn_code_cancel_inactive           NUMBER := 111;
+
+    v_cancel_function_code                  VARCHAR(20):= 'CANCEL';
+    v_inb_s4_default_ion                    VARCHAR(30):= 's4-default-ion';
+    v_s4_source_system                      VARCHAR(4):= 'S4';
+    g_s4_po_level                           VARCHAR2(2) := 'PO';
+    g_s4_gl_level                           VARCHAR2(2) := 'GL';
+
+    --FIPINB-1402 - S4 interface establishment - further enhancements (New company code changes)
+    v_company_code_s4                       VARCHAR2(20) := 'S4';
+    v_abscent_company_code                  VARCHAR2(20) := '0610';
+    v_receiver_cntry_id_switlnd             NUMBER  := 208;
+
+   FUNCTION fn_check_job (p_job_id NUMBER)
+      RETURN VARCHAR2;
+
+   FUNCTION fn_enable_flag (p_job_id NUMBER)
+      RETURN VARCHAR2;
+
+   PROCEDURE pr_update_start_t_job (p_job_id NUMBER, p_status VARCHAR2);
+
+   PROCEDURE pr_update_t_job (p_job_id NUMBER, p_status VARCHAR2);
+
+   PROCEDURE pr_event_log (p_event_id            NUMBER,
+                           p_process_id          NUMBER,
+                           p_proc_name           VARCHAR2,
+                           p_no_of_rec_proce     NUMBER,
+                           p_status              VARCHAR2,
+                           p_process_name        VARCHAR2,
+                           p_error_message       VARCHAR2 DEFAULT NULL,
+                           p_warehouse_code      VARCHAR2 DEFAULT 'ALL',
+                           p_last_modified_by    VARCHAR2 DEFAULT NULL);
+
+   PROCEDURE pr_error_log (p_event_id            NUMBER,
+                           p_entity_pkey         NUMBER DEFAULT NULL,
+                           p_warehouse_id        NUMBER DEFAULT NULL,
+                           p_carrier_id          NUMBER DEFAULT NULL,
+                           p_flow_id             NUMBER DEFAULT NULL,
+                           p_shipment_no         VARCHAR2 DEFAULT NULL,
+                           p_delivery_note_no    VARCHAR2 DEFAULT NULL,
+                           p_carton_nbr          VARCHAR2 DEFAULT NULL,
+                           p_invoice_no          VARCHAR2 DEFAULT NULL,
+                           p_misc1               VARCHAR2 DEFAULT NULL,
+                           p_misc2               VARCHAR2 DEFAULT NULL,
+                           p_misc3               VARCHAR2 DEFAULT NULL,
+                           p_misc4               VARCHAR2 DEFAULT NULL,
+                           p_misc5               VARCHAR2 DEFAULT NULL,
+                           p_fia_error_code      VARCHAR2 DEFAULT NULL,
+                           p_error_type          VARCHAR2,
+                           p_error_process       VARCHAR2,
+                           p_log_level           VARCHAR2,
+                           p_log_message         VARCHAR2,
+                           p_created_by          VARCHAR2);
+
+   PROCEDURE send_mail (p_to          IN VARCHAR2,
+                        p_from        IN VARCHAR2,
+                        p_subject     IN VARCHAR2,
+                        p_message     IN VARCHAR2,
+                        p_smtp_host   IN VARCHAR2,
+                        p_smtp_port   IN NUMBER DEFAULT 25);
+
+   PROCEDURE pr_email_message (p_jobname           VARCHAR2,
+                               p_error_process     VARCHAR2,
+                               p_process_id        NUMBER,
+                               p_interface_name    VARCHAR2);
+
+  PROCEDURE pr_inv_email_message (p_jobname           VARCHAR2,
+                                   p_error_process     VARCHAR2,
+                                   p_process_id        NUMBER,
+                                   p_interface_name    VARCHAR2,
+                                   p_invoice_no        VARCHAR2);
+
+  PROCEDURE pr_inv_email_message_cl_tk (p_jobname           VARCHAR2,
+                                         p_error_process     VARCHAR2,
+                                         p_process_id        NUMBER,
+                                         p_interface_name    VARCHAR2,
+                                         p_invoice_no        VARCHAR2);
+
+   PROCEDURE pr_email_message_cl_tk (p_jobname           VARCHAR2,
+                                     p_error_process     VARCHAR2,
+                                     p_process_id        NUMBER,
+                                     p_interface_name    VARCHAR2);
+
+   FUNCTION fn_get_warehouse (p_sender VARCHAR2, p_reciever VARCHAR2)
+      RETURN VARCHAR2;
+
+/*-----------------------------------------------------------------------------
+    NAME:       fn_get_fia_config_det
+    PURPOSE:    This function is used to return entire fia_config table row
+                based on key and value pair
+    REVISIONS:
+    VER            DATE                   AUTHOR             DESCRIPTION
+------------------------------------------------------------------------------
+    1.0        10/DEC/2015               Naresh           Created this Package.
+-----------------------------------------------------------------------------*/
+FUNCTION fn_get_fia_config_det
+(
+    pi_key_category                    IN        VARCHAR2,
+    pi_key_name                        IN        VARCHAR2,
+    po_config_rec                      OUT        t_fia_config%ROWTYPE
+) RETURN NUMBER;
+
+/*-------------------------------------------------------------------------------------------------
+         NAME:          FN_BL_CHECK
+         PURPOSE:       For RFC 219- This method is used to check BL NO from shipment and invoice data.
+						It will return 0 when BL NO of shipment data matches with BL no of invoice data with/without SCAC code, else it will return 1.
+         REVISIONS:
+         VER            DATE                     AUTHOR                       DESCRIPTION
+         ---------  ----------                  ---------------       ------------------------------------
+         1.0        9/02/2021                    Ankita Dhingra               Function is created.
+      -------------------------------------------------------------------------------------------------*/
+FUNCTION fn_bl_check (
+    shipment_bl_no       IN   VARCHAR2,
+    invoice_bl_no        IN   VARCHAR2,
+    invoice_carrier_id   IN   NUMBER,
+    shipment_id          IN   VARCHAR2,
+    shipment_version     IN   NUMBER
+) RETURN NUMBER;
+
+END pkg_common_util;

@@ -1,0 +1,348 @@
+create or replace PACKAGE BODY     pkg_purge_stg_tables
+IS
+   /*****************************************************************************************
+         NAME:          PKG_PURGE_STG_TABLES
+         PURPOSE:    To load the shipment data from wms_* tables to FIA staging tables
+         REVISIONS:
+         VER            DATE                     AUTHOR                       DESCRIPTION
+         ---------  ----------                  ---------------       ------------------------------------
+         1.0        03/18/2015                 Suneeja               CREATED THIS PACKAGE BODY.
+      ****************************************************************************************/
+   v_interface_name              VARCHAR2 (100) := 'PKG_PURGE_STG_TABLES';
+   v_event_id                    NUMBER;
+   v_process_id                  NUMBER;
+   v_no_of_rec_proces            NUMBER;
+   const_key_category   CONSTANT VARCHAR2 (50) := 'FIA_STG_TABLES';
+   const_key_name       CONSTANT VARCHAR2 (50) := 'DELETE';
+   v_purge_date                  DATE;
+   v_err_msg                     VARCHAR2 (4000);
+   v_procedure_name              VARCHAR2 (200);
+
+   PROCEDURE pr_load_config
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       PR_LOAD_CONFIG
+         PURPOSE:    This procedure used to load and set the date for purge process
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        23/04/2015                 Suneeja         Created this Procedure.
+      ****************************************************************************************************************************************************/
+   BEGIN
+      pkg_common_util.v_procedure_name := 'PR_LOAD_CONFIG';
+
+      -- Get date to PURGE data from T_*_STG tables
+      SELECT TRUNC (ADD_MONTHS (SYSDATE, -key_value))
+        INTO v_purge_date
+        FROM t_fia_config
+       WHERE key_name = const_key_name AND key_category = const_key_category;
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_process_inmt,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_interface_name);
+   END pr_load_config;
+
+   PROCEDURE pr_delete_fia_shp_stg_data
+   IS
+   /*****************************************************************************************************
+       NAME:       pr_delete_fia_shp_stg_data
+       PURPOSE:    This procedure is used to delete records from staging tables after populating data into main tables
+REVISIONS:
+VER            DATE                   AUTHOR             DESCRIPTION
+---------  ----------            ---------------     ------------------------------------
+1.0        03/18/2015                 Suneeja         Created this Procedure.
+*****************************************************************************************************/
+   BEGIN
+      -- load config data from t_fia_config table to get the no.of months to purge
+      pr_load_config;
+      pkg_common_util.v_procedure_name := 'PR_DELETE_FIA_SHP_STG_DATA';
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+      v_process_id := sq_job_id.NEXTVAL;
+      -- log event into t_fia_event_log table with Started status
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => pkg_common_util.v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      -- delete shipments from carton dtl stg arc based on pickup date
+      DELETE FROM fipob_arch.t_wms_carton_dtl_stg_arc cartondtl
+            WHERE EXISTS
+                     (SELECT 1
+                        FROM fipob_arch.t_wms_carton_stg_arc carton
+                       WHERE     carton.carton_no = cartondtl.carton_no
+                             AND EXISTS
+                                    (SELECT 1
+                                       FROM fipob_arch.t_wms_shipment_stg_arc shp
+                                      WHERE     shp.shipment_no =
+                                                   carton.shipment_no
+                                            AND shp.carrier_id =
+                                                   carton.carrier_id
+                                            AND shp.warehouse_id =
+                                                   carton.warehouse_id
+                                            AND shp.flow_id = carton.flow_id
+                                            AND shp.pickup_date <
+                                                   v_purge_date));
+
+      -- delete shipments from carton stg arc based on pickup date
+      DELETE FROM fipob_arch.t_wms_carton_stg_arc carton
+            WHERE EXISTS
+                     (SELECT 1
+                        FROM fipob_arch.t_wms_shipment_stg_arc shp
+                       WHERE     shp.shipment_no = carton.shipment_no
+                             AND shp.carrier_id = carton.carrier_id
+                             AND shp.warehouse_id = carton.warehouse_id
+                             AND shp.flow_id = carton.flow_id
+                             AND shp.pickup_date < v_purge_date);
+
+      -- delete shipments from order dtl stg arc based on pickup date
+      DELETE FROM fipob_arch.t_wms_pkt_instr_stg_arc pkt
+            WHERE EXISTS
+                     (SELECT 1
+                        FROM fipob_arch.t_wms_order_stg_arc ord
+                       WHERE     pkt.pkt_ctrl_nbr = ord.delivery_note_no
+                             AND EXISTS
+                                    (SELECT 1
+                                       FROM fipob_arch.t_wms_shipment_stg_arc shp
+                                      WHERE     shp.shipment_no =
+                                                   ord.shipment_no
+                                            AND shp.carrier_id =
+                                                   ord.carrier_id
+                                            AND shp.warehouse_id =
+                                                   ord.warehouse_id
+                                            AND shp.flow_id = ord.flow_id
+                                            AND shp.pickup_date <
+                                                   v_purge_date));
+
+      -- delete shipments from order stg based on pickup date
+      DELETE FROM fipob_arch.t_wms_order_stg_arc ord
+            WHERE EXISTS
+                     (SELECT 1
+                        FROM fipob_arch.t_wms_shipment_stg_arc shp
+                       WHERE     shp.shipment_no = ord.shipment_no
+                             AND shp.carrier_id = ord.carrier_id
+                             AND shp.warehouse_id = ord.warehouse_id
+                             AND shp.flow_id = ord.flow_id
+                             AND shp.pickup_date < v_purge_date);
+
+      -- delete shipments from shipment stg based on pickup date
+      DELETE FROM fipob_arch.t_wms_shipment_stg_arc shp
+            WHERE shp.pickup_date < v_purge_date;
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+      END IF;
+
+      COMMIT;
+      -- log event into t_fia_event_log table with Completed status
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => pkg_common_util.v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   END pr_delete_fia_shp_stg_data;
+
+   PROCEDURE pr_delete_fia_inv_stg_data
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       PR_DELETE_FIA_INV_STG_DATA
+         PURPOSE:    This procedure is used to delete data permanantly from Invoice loading related archival tables
+                     based on date criteria from config table.
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        17/04/2015                 Vivek         Created this Procedure.
+      ****************************************************************************************************************************************************/
+   BEGIN
+      -- load config data from t_fia_config table to get the no.of months to purge
+      pr_load_config;
+      v_procedure_name := 'PR_DELETE_FIA_INV_STG_DATA';
+      v_process_id := sq_job_id.NEXTVAL;
+      v_event_id := sq_event_id.NEXTVAL;
+      v_no_of_rec_proces := 0;
+      /* DELETE INVOICE ARCHIVAL TABLE DATA FLOW */
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_start,
+         p_process_name      => v_interface_name);
+
+      -- delete data from UPS archival table
+      DELETE FROM fipob_arch.t_inv_shpmt_ups_stg_arc upsarc
+            WHERE upsarc.creation_date < v_purge_date;
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+      END IF;
+
+      -- delete data from DPD archival table
+      DELETE FROM fipob_arch.t_inv_shpmt_dpd_stg_arc dpdarc
+            WHERE dpdarc.creation_date < v_purge_date;
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+      END IF;
+
+      -- delete data from NOL archival table
+      DELETE FROM fipob_arch.t_inv_shpmt_nol_stg_arc nolarc
+            WHERE nolarc.creation_date < v_purge_date;
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+      END IF;
+
+      -- delete data from DHL Outbound archival table
+      DELETE FROM fipob_arch.t_inv_shpmt_dhl_stg_arc dhlarc
+            WHERE dhlarc.creation_date < v_purge_date;
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+      END IF;
+
+      -- delete data from DHL returns 1 archival table
+      DELETE FROM fipob_arch.t_inv_shpmt_dhlr1_stg_arc dhlr1arc
+            WHERE dhlr1arc.creation_date < v_purge_date;
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+      END IF;
+
+      -- delete data from DHL return 2 archival table
+      DELETE FROM fipob_arch.t_inv_shpmt_dhlr2_stg_arc dhl2arc
+            WHERE dhl2arc.creation_date < v_purge_date;
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+      END IF;
+
+      -- delete data from DAC details archival table
+      DELETE FROM fipob_arch.t_inv_shpmt_dac_stg_dtls_arc dacdtls
+            WHERE invoice_no IN (SELECT invoice_no
+                                   FROM fipob_arch.t_inv_shpmt_dac_stg_ovrw_arc dacovw
+                                  WHERE dacovw.creation_date < v_purge_date);
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+      END IF;
+
+      -- delete data from DAC shipment sum archival table
+      DELETE FROM fipob_arch.t_inv_shpmt_dac_stg_sum_arc dacsum
+            WHERE invoice_no IN (SELECT invoice_no
+                                   FROM fipob_arch.t_inv_shpmt_dac_stg_ovrw_arc dacovw
+                                  WHERE dacovw.creation_date < v_purge_date);
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+      END IF;
+
+      -- delete data from DAC Overview archival table
+      DELETE FROM fipob_arch.t_inv_shpmt_dac_stg_ovrw_arc dacovw
+            WHERE dacovw.creation_date < v_purge_date;
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+      END IF;
+
+      -- delete data from DAC combined stage archival table
+      DELETE FROM fipob_arch.t_inv_shpmt_dac_stg_arc dacstg
+            WHERE dacstg.creation_date < v_purge_date;
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+      END IF;
+
+      -- delete data from EWL archival table
+      DELETE FROM fipob_arch.t_inv_shpmt_ewl_stg_arc ewlarc
+            WHERE ewlarc.creation_date < v_purge_date;
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+      END IF;
+
+      -- delete data from GWE archival table
+      DELETE FROM fipob_arch.t_inv_shpmt_gwe_stg_arc gwearc
+            WHERE gwearc.creation_date < v_purge_date;
+
+      IF SQL%FOUND
+      THEN
+         v_no_of_rec_proces := v_no_of_rec_proces + SQL%ROWCOUNT;
+      END IF;
+
+      pkg_common_util.pr_event_log (
+         p_event_id          => v_event_id,
+         p_process_id        => v_process_id,
+         p_proc_name         => v_procedure_name,
+         p_no_of_rec_proce   => v_no_of_rec_proces,
+         p_status            => pkg_common_util.v_status_end,
+         p_process_name      => v_interface_name);
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_err_process_inld,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_procedure_name);
+   END pr_delete_fia_inv_stg_data;
+
+   PROCEDURE pr_delete_stg_archival_tables
+   IS
+   /***************************************************************************************************************************************************
+         NAME:       pr_delete_stg_archival_tables
+         PURPOSE:    This procedure used to load and set the date for purge process
+         REVISIONS:
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------     -------------------------
+         1.0        23/04/2015                 Suneeja         Created this Procedure.
+      ****************************************************************************************************************************************************/
+   BEGIN
+      pr_delete_fia_shp_stg_data;
+      pr_delete_fia_inv_stg_data;
+   EXCEPTION
+      WHEN OTHERS
+      THEN
+         v_err_msg := SQLERRM;
+         v_err_msg :=
+            v_err_msg || SUBSTR (DBMS_UTILITY.format_error_backtrace, 1, 300);
+         pkg_common_util.pr_error_log (
+            p_event_id        => v_event_id,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => pkg_common_util.v_err_process_inld,
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => v_err_msg,
+            p_created_by      => v_procedure_name);
+   END pr_delete_stg_archival_tables;
+END pkg_purge_stg_tables;

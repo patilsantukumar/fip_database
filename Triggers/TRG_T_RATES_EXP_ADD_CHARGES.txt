@@ -1,0 +1,217 @@
+create or replace TRIGGER FIA.TRG_T_RATES_EXP_ADD_CHARGES
+   AFTER INSERT OR
+         DELETE OR
+         UPDATE OF SHIP_RATE,RATE_UNIT,TRADE_INFO
+   ON FIA.T_RATES_EXP_ADD_CHARGES    FOR EACH ROW
+DECLARE
+   l_action   VARCHAR2 (1);
+   l_notes    VARCHAR2 (250);
+BEGIN
+   IF DELETING
+   THEN
+      l_action := 'D';
+      l_notes := 'Record is Deleted ';
+   ELSIF INSERTING
+   THEN
+      l_action := 'I';
+      l_notes := 'Record is Inserted ';
+   ELSIF UPDATING
+   THEN
+      l_action := 'M';
+      l_notes := 'Record is Updated';
+   END IF;
+
+   IF ( (l_action = 'D') OR (l_action = 'I'))
+   THEN
+      BEGIN
+         INSERT INTO T_AUDIT_MST_DATA (HISTORY_ID,
+                                       TOLERANCE_ID,
+                                        VOLFAC_ID,
+                                        LOGIC_ID,
+                                        RATES_ADDSUR_ID,
+                                        RATES_EXP_ID,
+                                        RATES_ID,
+                                        CUSTOMER_ID,
+                                        INV_ID,
+                                       tbl_name,
+                                       cre_date,
+                                       action,
+                                       notes,
+                                       cre_by)
+              VALUES (
+                        T_AUDIT_MST_DATA_SEQ.NEXTVAL,
+                         '',
+                        
+                          '',
+                        '',
+                         DECODE (l_action,
+                                'D', :old.RATES_ADDSUR_ID,
+                                :new.RATES_ADDSUR_ID),
+                        '',
+                       
+                        '',
+                        '',
+                        '',
+                        'T_RATES_EXP_ADD_CHARGES',
+                        SYSDATE,
+                        l_action,
+                        l_notes,
+                        DECODE (l_action,
+                                'D', :old.LAST_MODIFIED_BY,
+                                :new.LAST_MODIFIED_BY));
+
+         RETURN;
+      END;
+   END IF;
+
+   IF l_action = 'M'
+   THEN
+      IF NVL (:old.SHIP_RATE, -1000) != NVL (:new.SHIP_RATE, -1000)
+      THEN
+         INSERT INTO T_AUDIT_MST_DATA (HISTORY_ID,
+                                       TOLERANCE_ID,
+                                        VOLFAC_ID,
+                                        LOGIC_ID,
+                                        RATES_ADDSUR_ID,
+                                        RATES_EXP_ID,
+                                        RATES_ID,
+                                        CUSTOMER_ID,
+                                        INV_ID,
+                                       column_name,
+                                       old_val,
+                                       new_val,
+                                       tbl_name,
+                                       cre_date,
+                                       action,
+                                       notes,
+                                       cre_by)
+              VALUES (
+                        T_AUDIT_MST_DATA_SEQ.NEXTVAL,
+                      '',
+                       
+                     
+                        '',
+                        '',
+                        DECODE (l_action,
+                                'D', :old.RATES_ADDSUR_ID,
+                                :new.RATES_ADDSUR_ID),
+                        '',
+                         
+                        '',
+                        '',
+                        '',
+                        
+                        'SHIP_RATE',
+                        :old.SHIP_RATE,
+                        :new.SHIP_RATE,
+                        'T_RATES_EXP_ADD_CHARGES',
+                        SYSDATE,
+                        'U',
+                        l_notes,
+                        DECODE (l_action,
+                                'D', :old.LAST_MODIFIED_BY,
+                                :new.LAST_MODIFIED_BY));
+      END IF;
+      
+       IF NVL (:old.RATE_UNIT, -1000) != NVL (:new.RATE_UNIT, -1000)
+      THEN
+         INSERT INTO T_AUDIT_MST_DATA (HISTORY_ID,
+                                       TOLERANCE_ID,
+                                        VOLFAC_ID,
+                                        LOGIC_ID,
+                                        RATES_ADDSUR_ID,
+                                        RATES_EXP_ID,
+                                        RATES_ID,
+                                        CUSTOMER_ID,
+                                        INV_ID,
+                                       column_name,
+                                       old_val,
+                                       new_val,
+                                       tbl_name,
+                                       cre_date,
+                                       action,
+                                       notes,
+                                       cre_by)
+              VALUES (
+                        T_AUDIT_MST_DATA_SEQ.NEXTVAL,
+                      '',
+                       
+                     
+                        '',
+                        '',
+                        DECODE (l_action,
+                                'D', :old.RATES_ADDSUR_ID,
+                                :new.RATES_ADDSUR_ID),
+                        '',
+                         
+                        '',
+                        '',
+                        '',
+                        
+                        'RATE_UNIT',
+                        :old.RATE_UNIT,
+                        :new.RATE_UNIT,
+                        'T_RATES_EXP_ADD_CHARGES',
+                        SYSDATE,
+                        'U',
+                        l_notes,
+                        DECODE (l_action,
+                                'D', :old.LAST_MODIFIED_BY,
+                                :new.LAST_MODIFIED_BY));
+      END IF;
+      
+      IF NVL (:old.TRADE_INFO, -1000) != NVL (:new.TRADE_INFO, -1000)
+      THEN
+         INSERT INTO T_AUDIT_MST_DATA (HISTORY_ID,
+                                       TOLERANCE_ID,
+                                        VOLFAC_ID,
+                                        LOGIC_ID,
+                                        RATES_ADDSUR_ID,
+                                        RATES_EXP_ID,
+                                        RATES_ID,
+                                        CUSTOMER_ID,
+                                        INV_ID,
+                                       column_name,
+                                       old_val,
+                                       new_val,
+                                       tbl_name,
+                                       cre_date,
+                                       action,
+                                       notes,
+                                       cre_by)
+              VALUES (
+                        T_AUDIT_MST_DATA_SEQ.NEXTVAL,
+                      '',
+                       
+                     
+                        '',
+                        '',
+                        DECODE (l_action,
+                                'D', :old.RATES_ADDSUR_ID,
+                                :new.RATES_ADDSUR_ID),
+                        '',
+                         
+                        '',
+                        '',
+                        '',
+                        
+                        'TRADE_INFO',
+                        :old.TRADE_INFO,
+                        :new.TRADE_INFO,
+                        'T_RATES_EXP_ADD_CHARGES',
+                        SYSDATE,
+                        'U',
+                        l_notes,
+                        DECODE (l_action,
+                                'D', :old.LAST_MODIFIED_BY,
+                                :new.LAST_MODIFIED_BY));
+      END IF;
+     
+   END IF;
+EXCEPTION
+   WHEN OTHERS
+   THEN
+      Raise_Application_Error (-20020, SUBSTR (SQLERRM, 1, 80));
+END; 
+
+

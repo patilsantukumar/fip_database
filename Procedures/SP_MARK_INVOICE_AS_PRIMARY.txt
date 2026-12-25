@@ -1,0 +1,159 @@
+create or replace PROCEDURE SP_MARK_INVOICE_AS_PRIMARY(
+    p_inv_id     IN          T_INB_INVOICE.INV_ID%TYPE,
+    response     OUT         VARCHAR2)
+IS
+
+ v_prmy_invoice_id          T_INB_INVOICE.INV_ID%TYPE ;
+ v_prmy_inv_status          T_INB_INVOICE.INVOICE_STATUS%TYPE ;
+ v_inv_no                   T_INB_INVOICE.INVOICE_NO%TYPE;
+ v_carr_id                  T_INB_INVOICE.CARRIER_ID%TYPE;
+ v_service_prvd_cod         T_INB_INVOICE.SERVICE_PROVIDER_CODE%TYPE;
+ v_inv_ver                  T_INB_INVOICE.INV_VERSION%TYPE;
+ v_msg_id                   T_INB_INVOICE.MESSAGE_ID%TYPE;
+ v_inv_year                 T_INB_INVOICE.INVOICE_YEAR%TYPE;
+ v_temp_inv_ver	            NUMBER          := 999;
+ v_event_id 			    NUMBER          := sq_event_id.NEXTVAL;
+
+BEGIN
+
+        response := 'false';
+
+        pkg_common_util.v_procedure_name := 'SP_MARK_INVOICE_AS_PRIMARY';
+
+        pkg_common_util.pr_event_log
+        (
+            p_event_id          => v_event_id,
+            p_process_id        => null,
+            p_proc_name         => pkg_common_util.v_procedure_name,
+            p_no_of_rec_proce   => 0,
+            p_status            => pkg_common_util.v_status_start,
+            p_process_name      => null
+
+        );
+
+        SELECT INV_VERSION ,
+                INVOICE_NO ,
+                CARRIER_ID ,
+                SERVICE_PROVIDER_CODE,
+                MESSAGE_ID,
+                INVOICE_YEAR
+            INTO v_inv_ver,
+                 v_inv_no,
+                 v_carr_id ,
+                 v_service_prvd_cod,
+                 v_msg_id,
+                 v_inv_year
+            FROM T_INB_INVOICE WHERE
+                INV_ID = p_inv_id;
+
+         DBMS_OUTPUT.PUT_LINE(v_inv_no||'-'||v_carr_id||'-'||v_service_prvd_cod||'-'||v_inv_year||'-'||pkg_common_util.v_inb_inv_version_def||'-'||pkg_common_util.v_y_status);
+
+        SELECT INV_ID
+            INTO  v_prmy_invoice_id
+            FROM T_INB_INVOICE INV
+            WHERE INV.INVOICE_NO = v_inv_no AND
+                    INV.CARRIER_ID = v_carr_id AND
+                    INV.SERVICE_PROVIDER_CODE = v_service_prvd_cod AND
+                    INV.INVOICE_YEAR = v_inv_year AND
+                    INV.INV_VERSION = pkg_common_util.v_inb_inv_version_def AND
+                    INV.ACTIVE_STATUS = pkg_common_util.v_y_status;
+                  --  AND (INV.INVOICE_STATUS NOT IN (6) OR INV.INVOICE_STATUS IS NULL);
+
+        SELECT INVOICE_STATUS INTO v_prmy_inv_status FROM T_INB_INVOICE WHERE INV_ID = v_prmy_invoice_id;
+
+        IF(v_prmy_inv_status = pkg_common_util.v_auto_approved_status OR
+                v_prmy_inv_status =  pkg_common_util.v_invoice_approved) THEN
+
+            response := 'ApprovedInvoice';
+            return;
+        ELSIF (v_prmy_inv_status = pkg_common_util.v_reject_invoice) THEN
+
+            response := 'RejectedInvoice';
+            return;
+        ELSIF (v_prmy_inv_status = pkg_common_util.v_inv_duplicate_status) THEN
+
+            response := 'DuplicateInvoice';
+            return;
+
+        END IF;
+
+        UPDATE T_INB_INVOICE 			SET INV_VERSION = v_temp_inv_ver where INV_ID = v_prmy_invoice_id;
+        UPDATE T_INB_INV_CONTAINER 		SET INV_VERSION = v_temp_inv_ver where INV_ID = v_prmy_invoice_id;
+        UPDATE T_INB_INV_CONT_LINE_ITEM SET INV_VERSION = v_temp_inv_ver where INV_ID = v_prmy_invoice_id;
+        UPDATE T_INB_INV_BL 		    SET INV_VERSION = v_temp_inv_ver where INV_ID = v_prmy_invoice_id;
+        UPDATE T_INB_INV_BL_LINE_ITEM   SET INV_VERSION = v_temp_inv_ver where INV_ID = v_prmy_invoice_id;
+        UPDATE T_INB_INV_SO 			SET INV_VERSION = v_temp_inv_ver where INV_ID = v_prmy_invoice_id;
+        UPDATE T_INB_INV_SO_LINE_ITEM 	SET INV_VERSION = v_temp_inv_ver where INV_ID = v_prmy_invoice_id;
+
+        UPDATE T_INB_INVOICE
+            SET INV_VERSION = pkg_common_util.v_inb_inv_version_def,
+            STATUS = pkg_common_util.v_inb_inv_load_to_final_comp,
+            NOTES =  'Older version of this invoice was marked as duplicate',
+            INVOICE_STATUS = NULL,
+            MODIFICATION_DATE = SYSDATE,
+            LAST_MODIFIED_BY = pkg_common_util.v_procedure_name
+            WHERE INV_ID = p_inv_id;
+
+        UPDATE T_INB_INV_CONTAINER SET INV_VERSION = pkg_common_util.v_inb_inv_version_def where INV_ID = p_inv_id;
+        UPDATE T_INB_INV_CONT_LINE_ITEM SET INV_VERSION = pkg_common_util.v_inb_inv_version_def where INV_ID = p_inv_id;
+
+        UPDATE T_INB_INV_BL SET INV_VERSION = pkg_common_util.v_inb_inv_version_def where INV_ID = p_inv_id;
+        UPDATE T_INB_INV_BL_LINE_ITEM SET INV_VERSION = pkg_common_util.v_inb_inv_version_def where INV_ID = p_inv_id;
+
+        UPDATE T_INB_INV_SO SET INV_VERSION = pkg_common_util.v_inb_inv_version_def where INV_ID = p_inv_id;
+        UPDATE T_INB_INV_SO_LINE_ITEM SET INV_VERSION = pkg_common_util.v_inb_inv_version_def where INV_ID = p_inv_id;
+
+        UPDATE T_INB_INVOICE
+			SET INV_VERSION = v_inv_ver,
+			INVOICE_STATUS = pkg_common_util.v_inv_duplicate_status,
+			NOTES = 'Another version of this invoice was marked as Primary, and hence this is marked as Duplicate',
+			MODIFICATION_DATE = SYSDATE,
+			LAST_MODIFIED_BY = pkg_common_util.v_procedure_name
+			where INV_ID = v_prmy_invoice_id;
+
+        UPDATE T_INB_INV_CONTAINER 		SET INV_VERSION = v_inv_ver where INV_ID = v_prmy_invoice_id;
+        UPDATE T_INB_INV_CONT_LINE_ITEM SET INV_VERSION = v_inv_ver where INV_ID = v_prmy_invoice_id;
+
+        UPDATE T_INB_INV_BL 		    SET INV_VERSION = v_inv_ver where INV_ID = v_prmy_invoice_id;
+        UPDATE T_INB_INV_BL_LINE_ITEM   SET INV_VERSION = v_inv_ver where INV_ID = v_prmy_invoice_id;
+
+        UPDATE T_INB_INV_SO 			SET INV_VERSION = v_inv_ver where INV_ID = v_prmy_invoice_id;
+        UPDATE T_INB_INV_SO_LINE_ITEM 	SET INV_VERSION = v_inv_ver where INV_ID = v_prmy_invoice_id;
+
+        COMMIT;
+
+        PKG_LOAD_INBOUND_INVOICES.PR_RELINK_INVOICES(
+                v_prmy_invoice_id,
+                'Inactivated the link for inv_id: '||v_prmy_invoice_id||'
+                    as another version of invoice was accepted as primary invoice',
+                FALSE);
+
+        pkg_common_util.pr_event_log
+        (
+            p_event_id          => v_event_id,
+            p_process_id        => null,
+            p_proc_name         => pkg_common_util.v_procedure_name,
+            p_no_of_rec_proce   => 0,
+            p_status            => pkg_common_util.v_status_end,
+            p_process_name      => null
+
+        );
+
+        response := 'true';
+
+    EXCEPTION WHEN OTHERS THEN
+
+    response := 'false';
+
+    ROLLBACK;
+      pkg_common_util.pr_error_log
+        (
+            p_event_id        => NULL,
+            p_error_type      => pkg_common_util.v_technical_error,
+            p_error_process   => 'Primary',
+            p_log_level       => pkg_common_util.v_error_5,
+            p_log_message     => DBMS_UTILITY.FORMAT_ERROR_BACKTRACE||'-Error:'||SUBSTR(SQLERRM,1,500),
+            p_created_by      => pkg_common_util.v_procedure_name
+        );
+
+END SP_MARK_INVOICE_AS_PRIMARY;

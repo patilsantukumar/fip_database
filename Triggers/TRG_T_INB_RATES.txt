@@ -1,0 +1,282 @@
+create or replace TRIGGER TRG_T_INB_RATES
+   AFTER INSERT OR
+         DELETE OR
+         UPDATE OF FACTORY_ID,
+                   ORIGIN_REGION_ID,
+                   ORIGIN_COUNTRY_ID,
+                   PORT_LOADING_NAME,
+                   DEST_REGION_ID,
+                   DISCHARGE_COUNTRY_ID,
+                   DISCHARGE_PORT_NAME,
+                   FINAL_DEST_COUNTRY_ID,
+                   PORT_LOADING_ID,
+                   DISCHARGE_PORT_ID,
+                   FINAL_DEST_ID,
+                   YARD_DOOR,
+                   NOTES,
+				   CARRIER_ID,
+				   FINAL_DEST_NAME,
+				   MCC_HUB_ID,
+				   ONCARRIAGE_TRANS_MODE,
+				   DEMURRAGE_DETENTION,
+				   DEMURRAGE_DETENTION_STORAGE,
+				   COST_UNIT,
+				   START_DATE,
+				   END_DATE
+   ON T_INB_RATES
+   FOR EACH ROW
+DECLARE
+   l_action        VARCHAR2 (1);
+   l_notes         VARCHAR2 (250);
+
+   l_audit_check   INTEGER;
+BEGIN
+   SELECT COUNT (1)
+     INTO l_audit_check
+     FROM T_USER
+    WHERE USER_LOGIN = :NEW.LAST_MODIFIED_BY;
+
+   IF l_audit_check <> 0
+   THEN
+      IF DELETING
+      THEN
+         l_action := 'D';
+         l_notes := 'Record is Deleted ';
+      ELSIF INSERTING
+      THEN
+         l_action := 'I';
+         l_notes := 'Record is Inserted ';
+      ELSIF UPDATING
+      THEN
+         l_action := 'U';
+         l_notes := 'Record is Updated';
+      END IF;
+
+      IF ( (l_action = 'D') OR (l_action = 'I'))
+      THEN
+         BEGIN
+            pr_inb_audit_data_insert (
+               p_rates_id   => CASE l_action
+                                 WHEN 'D' THEN :old.RATES_ID
+                                 ELSE :new.RATES_ID
+                              END,
+               p_user       => CASE l_action
+                                 WHEN 'D' THEN :old.LAST_MODIFIED_BY
+                                 ELSE :new.LAST_MODIFIED_BY
+                              END,
+               p_notes      => l_notes,
+               p_action     => l_action,
+               p_tbl_name   => 'T_INB_RATES');
+
+
+            RETURN;
+         END;
+      END IF;
+
+      IF l_action = 'U'
+      THEN
+         pr_inb_audit_data_insert (p_rates_id   => :NEW.RATES_ID,
+                                   p_old_val    => :OLD.FACTORY_ID,
+                                   p_new_val    => :NEW.FACTORY_ID,
+                                   p_column     => 'FACTORY_ID',
+                                   p_user       => :new.LAST_MODIFIED_BY,
+                                   p_notes      => l_notes,
+                                   p_action     => l_action,
+                                   p_tbl_name   => 'T_INB_RATES');
+
+         pr_inb_audit_data_insert (p_rates_id   => :NEW.RATES_ID,
+                                   p_old_val    => fn_get_column_descriptions('T_REGION','REGION_ID',:OLD.ORIGIN_REGION_ID),
+                                   p_new_val    => fn_get_column_descriptions('T_REGION','REGION_ID',:NEW.ORIGIN_REGION_ID),
+                                   p_column     => 'ORIGIN_REGION_ID',
+                                   p_user       => :new.LAST_MODIFIED_BY,
+                                   p_notes      => l_notes,
+                                   p_action     => l_action,
+                                   p_tbl_name   => 'T_INB_RATES');
+
+         pr_inb_audit_data_insert (p_rates_id   => :NEW.RATES_ID,
+                                   p_old_val    => fn_get_common_description(:OLD.ORIGIN_COUNTRY_ID,'COUNTRY'),
+                                   p_new_val    => fn_get_common_description(:NEW.ORIGIN_COUNTRY_ID,'COUNTRY'),
+                                   p_column     => 'ORIGIN_COUNTRY_ID',
+                                   p_user       => :new.LAST_MODIFIED_BY,
+                                   p_notes      => l_notes,
+                                   p_action     => l_action,
+                                   p_tbl_name   => 'T_INB_RATES');
+
+         pr_inb_audit_data_insert (p_rates_id   => :NEW.RATES_ID,
+                                   p_old_val    => :OLD.PORT_LOADING_NAME,
+                                   p_new_val    => :NEW.PORT_LOADING_NAME,
+                                   p_column     => 'PORT_LOADING_NAME',
+                                   p_user       => :new.LAST_MODIFIED_BY,
+                                   p_notes      => l_notes,
+                                   p_action     => l_action,
+                                   p_tbl_name   => 'T_INB_RATES');
+
+         pr_inb_audit_data_insert (p_rates_id   => :NEW.RATES_ID,
+                                   p_old_val    => fn_get_column_descriptions('T_REGION','REGION_ID',:OLD.DEST_REGION_ID),
+                                   p_new_val    => fn_get_column_descriptions('T_REGION','REGION_ID',:NEW.DEST_REGION_ID),
+                                   p_column     => 'DEST_REGION_ID',
+                                   p_user       => :new.LAST_MODIFIED_BY,
+                                   p_notes      => l_notes,
+                                   p_action     => l_action,
+                                   p_tbl_name   => 'T_INB_RATES');
+
+         pr_inb_audit_data_insert (p_rates_id   => :NEW.RATES_ID,
+                                   p_old_val    => fn_get_common_description(:OLD.DISCHARGE_COUNTRY_ID,'COUNTRY'),
+                                   p_new_val    => fn_get_common_description(:NEW.DISCHARGE_COUNTRY_ID,'COUNTRY'),
+                                   p_column     => 'DISCHARGE_COUNTRY_ID',
+                                   p_user       => :new.LAST_MODIFIED_BY,
+                                   p_notes      => l_notes,
+                                   p_action     => l_action,
+                                   p_tbl_name   => 'T_INB_RATES');
+
+         pr_inb_audit_data_insert (p_rates_id   => :NEW.RATES_ID,
+                                   p_old_val    => :OLD.DISCHARGE_PORT_NAME,
+                                   p_new_val    => :NEW.DISCHARGE_PORT_NAME,
+                                   p_column     => 'DISCHARGE_PORT_NAME',
+                                   p_user       => :new.LAST_MODIFIED_BY,
+                                   p_notes      => l_notes,
+                                   p_action     => l_action,
+                                   p_tbl_name   => 'T_INB_RATES');
+
+         pr_inb_audit_data_insert (p_rates_id   => :NEW.RATES_ID,
+                                   p_old_val    => fn_get_common_description(:OLD.FINAL_DEST_COUNTRY_ID,'COUNTRY'),
+                                   p_new_val    => fn_get_common_description(:NEW.FINAL_DEST_COUNTRY_ID,'COUNTRY'),
+                                   p_column     => 'FINAL_DEST_COUNTRY_ID',
+                                   p_user       => :new.LAST_MODIFIED_BY,
+                                   p_notes      => l_notes,
+                                   p_action     => l_action,
+                                   p_tbl_name   => 'T_INB_RATES');
+
+         pr_inb_audit_data_insert (p_rates_id   => :NEW.RATES_ID,
+                                   p_old_val    => fn_get_column_descriptions('T_LOCATION_CODE','LOCATION_ID',:OLD.DISCHARGE_PORT_ID),
+                                   p_new_val    => fn_get_column_descriptions('T_LOCATION_CODE','LOCATION_ID',:NEW.DISCHARGE_PORT_ID),
+                                   p_column     => 'DISCHARGE_PORT_ID',
+                                   p_user       => :new.LAST_MODIFIED_BY,
+                                   p_notes      => l_notes,
+                                   p_action     => l_action,
+                                   p_tbl_name   => 'T_INB_RATES');
+
+         pr_inb_audit_data_insert (p_rates_id   => :NEW.RATES_ID,
+                                   p_old_val    => fn_get_column_descriptions('T_LOCATION_CODE','LOCATION_ID',:OLD.PORT_LOADING_ID),
+                                   p_new_val    => fn_get_column_descriptions('T_LOCATION_CODE','LOCATION_ID',:NEW.PORT_LOADING_ID),
+                                   p_column     => 'PORT_LOADING_ID',
+                                   p_user       => :new.LAST_MODIFIED_BY,
+                                   p_notes      => l_notes,
+                                   p_action     => l_action,
+                                   p_tbl_name   => 'T_INB_RATES');
+
+         pr_inb_audit_data_insert (p_rates_id   => :NEW.RATES_ID,
+                                   p_old_val    => fn_get_column_descriptions('T_LOCATION_CODE','LOCATION_ID',:OLD.FINAL_DEST_ID),
+                                   p_new_val    => fn_get_column_descriptions('T_LOCATION_CODE','LOCATION_ID',:NEW.FINAL_DEST_ID),
+                                   p_column     => 'FINAL_DEST_ID',
+                                   p_user       => :new.LAST_MODIFIED_BY,
+                                   p_notes      => l_notes,
+                                   p_action     => l_action,
+                                   p_tbl_name   => 'T_INB_RATES');
+
+         pr_inb_audit_data_insert (p_rates_id   => :NEW.RATES_ID,
+                                   p_old_val    => :OLD.YARD_DOOR,
+                                   p_new_val    => :NEW.YARD_DOOR,
+                                   p_column     => 'YARD_DOOR',
+                                   p_user       => :new.LAST_MODIFIED_BY,
+                                   p_notes      => l_notes,
+                                   p_action     => l_action,
+                                   p_tbl_name   => 'T_INB_RATES');
+
+         pr_inb_audit_data_insert (p_rates_id   => :NEW.RATES_ID,
+                                   p_old_val    => :OLD.NOTES,
+                                   p_new_val    => :NEW.NOTES,
+                                   p_column     => 'NOTES',
+                                   p_user       => :new.LAST_MODIFIED_BY,
+                                   p_notes      => l_notes,
+                                   p_action     => l_action,
+                                   p_tbl_name   => 'T_INB_RATES');
+
+		pr_inb_audit_data_insert (p_rates_id   => :NEW.RATES_ID,
+                                   p_old_val    => fn_get_common_description(:OLD.CARRIER_ID,'CARRIER'),
+                                   p_new_val    => fn_get_common_description(:OLD.CARRIER_ID,'CARRIER'),
+                                   p_column     => 'CARRIER_ID',
+                                   p_user       => :new.LAST_MODIFIED_BY,
+                                   p_notes      => l_notes,
+                                   p_action     => l_action,
+                                   p_tbl_name   => 'T_INB_RATES');
+
+		pr_inb_audit_data_insert (p_rates_id   => :NEW.RATES_ID,
+                                   p_old_val    => :OLD.FINAL_DEST_NAME,
+                                   p_new_val    => :NEW.FINAL_DEST_NAME,
+                                   p_column     => 'FINAL_DEST_NAME',
+                                   p_user       => :new.LAST_MODIFIED_BY,
+                                   p_notes      => l_notes,
+                                   p_action     => l_action,
+                                   p_tbl_name   => 'T_INB_RATES');
+
+		pr_inb_audit_data_insert (p_rates_id   => :NEW.RATES_ID,
+                                   p_old_val    => fn_get_column_descriptions('T_LOCATION_CODE','LOCATION_ID',:OLD.MCC_HUB_ID),
+                                   p_new_val    => fn_get_column_descriptions('T_LOCATION_CODE','LOCATION_ID',:NEW.MCC_HUB_ID),
+                                   p_column     => 'MCC_HUB_ID',
+                                   p_user       => :new.LAST_MODIFIED_BY,
+                                   p_notes      => l_notes,
+                                   p_action     => l_action,
+                                   p_tbl_name   => 'T_INB_RATES');
+
+		pr_inb_audit_data_insert (p_rates_id   => :NEW.RATES_ID,
+                                   p_old_val    => :OLD.ONCARRIAGE_TRANS_MODE,
+                                   p_new_val    => :NEW.ONCARRIAGE_TRANS_MODE,
+                                   p_column     => 'ONCARRIAGE_TRANS_MODE',
+                                   p_user       => :new.LAST_MODIFIED_BY,
+                                   p_notes      => l_notes,
+                                   p_action     => l_action,
+                                   p_tbl_name   => 'T_INB_RATES');
+
+		pr_inb_audit_data_insert (p_rates_id   => :NEW.RATES_ID,
+                                   p_old_val    => :OLD.DEMURRAGE_DETENTION,
+                                   p_new_val    => :NEW.DEMURRAGE_DETENTION,
+                                   p_column     => 'DEMURRAGE_DETENTION',
+                                   p_user       => :new.LAST_MODIFIED_BY,
+                                   p_notes      => l_notes,
+                                   p_action     => l_action,
+                                   p_tbl_name   => 'T_INB_RATES');
+
+		pr_inb_audit_data_insert (p_rates_id   => :NEW.RATES_ID,
+                                   p_old_val    => :OLD.DEMURRAGE_DETENTION_STORAGE,
+                                   p_new_val    => :NEW.DEMURRAGE_DETENTION_STORAGE,
+                                   p_column     => 'DEMURRAGE_DETENTION_STORAGE',
+                                   p_user       => :new.LAST_MODIFIED_BY,
+                                   p_notes      => l_notes,
+                                   p_action     => l_action,
+                                   p_tbl_name   => 'T_INB_RATES');
+
+		pr_inb_audit_data_insert (p_rates_id   => :NEW.RATES_ID,
+                                   p_old_val    => :OLD.COST_UNIT,
+                                   p_new_val    => :NEW.COST_UNIT,
+                                   p_column     => 'COST_UNIT',
+                                   p_user       => :new.LAST_MODIFIED_BY,
+                                   p_notes      => l_notes,
+                                   p_action     => l_action,
+                                   p_tbl_name   => 'T_INB_RATES');
+
+		pr_inb_audit_data_insert (p_rates_id   => :NEW.RATES_ID,
+                                   p_old_val    => :OLD.START_DATE,
+                                   p_new_val    => :NEW.START_DATE,
+                                   p_column     => 'START_DATE',
+                                   p_user       => :new.LAST_MODIFIED_BY,
+                                   p_notes      => l_notes,
+                                   p_action     => l_action,
+                                   p_tbl_name   => 'T_INB_RATES');
+
+		pr_inb_audit_data_insert (p_rates_id   => :NEW.RATES_ID,
+                                   p_old_val    => :OLD.END_DATE,
+                                   p_new_val    => :NEW.END_DATE,
+                                   p_column     => 'END_DATE',
+                                   p_user       => :new.LAST_MODIFIED_BY,
+                                   p_notes      => l_notes,
+                                   p_action     => l_action,
+                                   p_tbl_name   => 'T_INB_RATES');
+
+      END IF;
+   END IF;
+EXCEPTION
+   WHEN OTHERS
+   THEN
+      Raise_Application_Error (-20020, SUBSTR (SQLERRM, 1, 80));
+END;

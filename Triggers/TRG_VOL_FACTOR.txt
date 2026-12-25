@@ -1,0 +1,119 @@
+create or replace TRIGGER FIA.TRG_VOL_FACTOR
+   AFTER INSERT OR
+         DELETE OR
+         UPDATE OF VOLUMETRIC_FACTOR
+   ON FIA.T_VOL_FACTOR    FOR EACH ROW
+DECLARE
+   l_action   VARCHAR2 (1);
+   l_notes    VARCHAR2 (250);
+BEGIN
+   IF DELETING
+   THEN
+      l_action := 'D';
+      l_notes := 'Record is Deleted ';
+   ELSIF INSERTING
+   THEN
+      l_action := 'I';
+      l_notes := 'Record is Inserted ';
+   ELSIF UPDATING
+   THEN
+      l_action := 'M';
+      l_notes := 'Record is Updated';
+   END IF;
+
+   IF ( (l_action = 'D') OR (l_action = 'I'))
+   THEN
+      BEGIN
+         INSERT INTO T_AUDIT_MST_DATA (HISTORY_ID,
+                                       TOLERANCE_ID,
+                                        VOLFAC_ID,
+                                        LOGIC_ID,
+                                        RATES_ADDSUR_ID,
+                                        RATES_EXP_ID,
+                                        RATES_ID,
+                                        CUSTOMER_ID,
+                                        INV_ID,
+                                       tbl_name,
+                                       cre_date,
+                                       action,
+                                       notes,
+                                       cre_by)
+              VALUES (
+                        T_AUDIT_MST_DATA_SEQ.NEXTVAL,
+                         '',
+                        DECODE (l_action,
+                                'D', :old.VOLFAC_ID,
+                                :new.VOLFAC_ID),
+                          '',
+                        '',
+                        '',
+                        '',
+                        '',
+                        '',
+                        'T_VOL_FACTOR',
+                        SYSDATE,
+                        l_action,
+                        l_notes,
+                        DECODE (l_action,
+                                'D', :old.LAST_MODIFIED_BY,
+                                :new.LAST_MODIFIED_BY));
+
+         RETURN;
+      END;
+   END IF;
+
+   IF l_action = 'M'
+   THEN
+      IF NVL (:old.VOLUMETRIC_FACTOR, -1000) != NVL (:new.VOLUMETRIC_FACTOR, -1000)
+      THEN
+         INSERT INTO T_AUDIT_MST_DATA (HISTORY_ID,
+                                       TOLERANCE_ID,
+                                        VOLFAC_ID,
+                                        LOGIC_ID,
+                                        RATES_ADDSUR_ID,
+                                        RATES_EXP_ID,
+                                        RATES_ID,
+                                        CUSTOMER_ID,
+                                        INV_ID,
+                                       column_name,
+                                       old_val,
+                                       new_val,
+                                       tbl_name,
+                                       cre_date,
+                                       action,
+                                       notes,
+                                       cre_by)
+              VALUES (
+                        T_AUDIT_MST_DATA_SEQ.NEXTVAL,
+                      '',
+                        DECODE (l_action,
+                                'D', :old.VOLFAC_ID,
+                                :new.VOLFAC_ID),
+                     
+                        '',
+                        '',
+                        '',
+                        '',
+                        '',
+                        '',
+                        
+                        'VOLUMETRIC_FACTOR',
+                        :old.VOLUMETRIC_FACTOR,
+                        :new.VOLUMETRIC_FACTOR,
+                        'T_VOL_FACTOR',
+                        SYSDATE,
+                        'U',
+                        l_notes,
+                        DECODE (l_action,
+                                'D', :old.LAST_MODIFIED_BY,
+                                :new.LAST_MODIFIED_BY));
+      END IF;
+     
+   END IF;
+EXCEPTION
+   WHEN OTHERS
+   THEN
+      Raise_Application_Error (-20020, SUBSTR (SQLERRM, 1, 80));
+END; 
+
+

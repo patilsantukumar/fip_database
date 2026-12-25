@@ -1,0 +1,269 @@
+create or replace TRIGGER FIA.TRG_RATE_EXP
+   AFTER INSERT OR
+         DELETE OR
+         UPDATE OF ZONE_SENDING,ZONE_RECEIVING,VALIDITY_START,VALIDITY_END
+   ON FIA.T_RATE_EXP    FOR EACH ROW
+DECLARE
+   l_action   VARCHAR2 (1);
+   l_notes    VARCHAR2 (250);
+BEGIN
+   IF DELETING
+   THEN
+      l_action := 'D';
+      l_notes := 'Record is Deleted ';
+   ELSIF INSERTING
+   THEN
+      l_action := 'I';
+      l_notes := 'Record is Inserted ';
+   ELSIF UPDATING
+   THEN
+      l_action := 'M';
+      l_notes := 'Record is Updated';
+   END IF;
+
+   IF ( (l_action = 'D') OR (l_action = 'I'))
+   THEN
+      BEGIN
+         INSERT INTO T_AUDIT_MST_DATA (HISTORY_ID,
+                                       TOLERANCE_ID,
+                                        VOLFAC_ID,
+                                        LOGIC_ID,
+                                        RATES_ADDSUR_ID,
+                                        RATES_EXP_ID,
+                                        RATES_EXPDET_ID,
+                                        RATES_ID,
+                                         RATES_DET_ID,
+                                        CUSTOMER_ID,
+                                        INV_ID,
+                                       tbl_name,
+                                       cre_date,
+                                       action,
+                                       notes,
+                                       cre_by)
+              VALUES (
+                        T_AUDIT_MST_DATA_SEQ.NEXTVAL,
+                         '',
+                         '',
+                        '',
+                        '',
+                       DECODE (l_action,
+                                'D', :old.RATES_EXP_ID,
+                                :new.RATES_EXP_ID),
+                                 '',
+                        '',
+                         '',
+                         '',
+                         '',
+                        'T_RATE_EXP',
+                        SYSDATE,
+                        l_action,
+                        l_notes,
+                        DECODE (l_action,
+                                'D', :old.LAST_MODIFIED_BY,
+                                :new.LAST_MODIFIED_BY));
+
+         RETURN;
+      END;
+   END IF;
+
+   IF l_action = 'M'
+   THEN
+      IF NVL (:old.ZONE_SENDING, -1000) != NVL (:new.ZONE_SENDING, -1000)
+      THEN
+         INSERT INTO T_AUDIT_MST_DATA (HISTORY_ID,
+                                       TOLERANCE_ID,
+                                        VOLFAC_ID,
+                                        LOGIC_ID,
+                                        RATES_ADDSUR_ID,
+                                        RATES_EXP_ID,
+                                           RATES_EXPDET_ID,
+                                           RATES_DET_ID,
+                                        RATES_ID,
+                                        
+                                        CUSTOMER_ID,
+                                        INV_ID,
+                                       column_name,
+                                       old_val,
+                                       new_val,
+                                       tbl_name,
+                                       cre_date,
+                                       action,
+                                       notes,
+                                       cre_by)
+              VALUES (
+                        T_AUDIT_MST_DATA_SEQ.NEXTVAL,
+                      '',                
+                        '',
+                        '',
+                        '',
+                         DECODE (l_action,
+                                'D', :old.RATES_EXP_ID,
+                                :new.RATES_EXP_ID),
+                        '',
+                        '',
+                        '',
+                        '',
+                        '',
+                        'ZONE_SENDING',
+                        :old.ZONE_SENDING,
+                        :new.ZONE_SENDING,
+                        'T_RATE_EXP',
+                        SYSDATE,
+                        'U',
+                        l_notes,
+                        DECODE (l_action,
+                                'D', :old.LAST_MODIFIED_BY,
+                                :new.LAST_MODIFIED_BY));
+      END IF;
+      
+       IF NVL (:old.ZONE_RECEIVING, -1000) != NVL (:new.ZONE_RECEIVING, -1000)
+      THEN
+         INSERT INTO T_AUDIT_MST_DATA (HISTORY_ID,
+                                       TOLERANCE_ID,
+                                        VOLFAC_ID,
+                                        LOGIC_ID,
+                                        RATES_ADDSUR_ID,
+                                        RATES_EXP_ID,
+                                        RATES_ID,
+                                        CUSTOMER_ID,
+                                        RATES_EXPDET_ID,
+                                           RATES_DET_ID,
+                                        INV_ID,
+                                       column_name,
+                                       old_val,
+                                       new_val,
+                                       tbl_name,
+                                       cre_date,
+                                       action,
+                                       notes,
+                                       cre_by)
+              VALUES (
+                        T_AUDIT_MST_DATA_SEQ.NEXTVAL,
+                      '',                
+                        '',
+                        '',
+                        '',
+                         DECODE (l_action,
+                                'D', :old.RATES_EXP_ID,
+                                :new.RATES_EXP_ID),
+                        '',
+                        '',
+                        '',
+                        '',
+                        '',
+                        'ZONE_RECEIVING',
+                        :old.ZONE_RECEIVING,
+                        :new.ZONE_RECEIVING,
+                        'T_RATE_EXP',
+                        SYSDATE,
+                        'U',
+                        l_notes,
+                        DECODE (l_action,
+                                'D', :old.LAST_MODIFIED_BY,
+                                :new.LAST_MODIFIED_BY));
+      END IF;
+      
+      IF NVL (:old.VALIDITY_START, sysdate-1 ) != NVL (:new.VALIDITY_START , sysdate-1 )
+      THEN
+         INSERT INTO T_AUDIT_MST_DATA (HISTORY_ID,
+                                          RATES_EXP_ID,
+                                           RATES_ID,
+                                           TOLERANCE_ID,
+                                            VOLFAC_ID,
+                                            LOGIC_ID,
+                                            RATES_ADDSUR_ID,
+                                             RATES_EXPDET_ID,
+                                              RATES_DET_ID,
+                                            CUSTOMER_ID,
+                                            INV_ID,
+                                           column_name,
+                                           old_val,
+                                           new_val,
+                                           tbl_name,
+                                           cre_date,
+                                           action,
+                                           notes,
+                                       cre_by)
+              VALUES (
+                        T_AUDIT_MST_DATA_SEQ.NEXTVAL,
+                     DECODE (l_action,
+                                'D', :old.RATES_EXP_ID,
+                                :new.RATES_EXP_ID),               
+                        '',
+                        '',
+                        '',
+                         
+                        '',
+                        '',
+                        '',
+                        '',
+                        '',
+                        '',
+                        'VALIDITY_START',
+                        :old.VALIDITY_START,
+                        :new.VALIDITY_START,
+                        'T_RATE_EXP',
+                        SYSDATE,
+                        'U',
+                        l_notes,
+                        DECODE (l_action,
+                                'D', :old.LAST_MODIFIED_BY,
+                                :new.LAST_MODIFIED_BY));
+      END IF;
+       IF NVL (:old.VALIDITY_END, sysdate-1 ) != NVL (:new.VALIDITY_END , sysdate-1 )
+      THEN
+         INSERT INTO T_AUDIT_MST_DATA (HISTORY_ID,
+                                    RATES_EXP_ID,
+                                      RATES_ID,
+                                       TOLERANCE_ID,
+                                        VOLFAC_ID,
+                                        LOGIC_ID,
+                                        RATES_ADDSUR_ID,
+                                       RATES_DET_ID,
+                                       RATES_EXPDET_ID,
+                                        CUSTOMER_ID,
+                                        INV_ID,
+                                       column_name,
+                                       old_val,
+                                       new_val,
+                                       tbl_name,
+                                       cre_date,
+                                       action,
+                                       notes,
+                                       cre_by)
+              VALUES (
+                        T_AUDIT_MST_DATA_SEQ.NEXTVAL,
+                     DECODE (l_action,
+                                'D', :old.RATES_EXP_ID,
+                                :new.RATES_EXP_ID),               
+                        '',
+                        '',
+                        '',
+                         
+                        '',
+                        '',
+                        '',
+                        '',
+                        '',
+                        '',
+                        'VALIDITY_END',
+                        :old.VALIDITY_END,
+                        :new.VALIDITY_END,
+                        'T_RATE_EXP',
+                        SYSDATE,
+                        'U',
+                        l_notes,
+                        DECODE (l_action,
+                                'D', :old.LAST_MODIFIED_BY,
+                                :new.LAST_MODIFIED_BY));
+      END IF;
+       
+     
+   END IF;
+EXCEPTION
+   WHEN OTHERS
+   THEN
+      Raise_Application_Error (-20020, SUBSTR (SQLERRM, 1, 80));
+END; 
+
+

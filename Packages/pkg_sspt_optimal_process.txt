@@ -1,0 +1,354 @@
+create or replace PACKAGE pkg_sspt_optimal_process
+IS
+	gv_sspt_carton_size			NUMBER;
+	gv_sspt_container_size			NUMBER;
+	gv_sspt_volume_weight_conv		NUMBER;
+	gv_sspt_lcl_countries			VARCHAR2(100);
+	gv_process_success				NUMBER:=0;
+	gv_process_failed				NUMBER:=1;
+	gv_process_exception			NUMBER:=2;
+	gv_rounding_precision			NUMBER:=3;
+	gv_start_date					DATE;
+	gv_end_date						DATE;
+	--FIA Configuration variables............
+	gv_sspt_fia_config				t_fia_config.key_category%TYPE	:='SSPT';
+	gv_sspt_carton_size_config		t_fia_config.key_name%TYPE		:='CARTON_SIZE';
+	gv_sspt_container_size_config	t_fia_config.key_name%TYPE		:='CONTAINER_SIZE';
+	gv_sspt_v_w_conv_config			t_fia_config.key_name%TYPE		:='VOLUME_WEIGHT';
+	gv_sspt_lcl_origin_config		t_fia_config.key_name%TYPE		:='LCL_ORIGIN_COUNTRIES';
+	gv_sspt_package_name			VARCHAR2(30):='PKG_SSPT_OPTIMAL_PROCESS';
+	gv_batch_id						VARCHAR2(40):=TO_CHAR(SYSTIMESTAMP,'YYYYMMDDHH24MISSFF6');
+	gv_respone_no					t_sspt_optimal_mode_temp.request_no%TYPE;
+
+	TYPE gv_assoc_array_lt IS TABLE OF NUMBER INDEX BY VARCHAR2(20);
+	gv_assoc_array_lt_val							gv_assoc_array_lt;
+	gv_assoc_array_cal_val							gv_assoc_array_lt;
+    gv_assoc_array_lt_val_US						gv_assoc_array_lt;--RFC 3
+	gv_assoc_array_cal_val_US						gv_assoc_array_lt;--RFC 3
+
+	TYPE gv_optimal_mode_det IS TABLE OF t_sspt_optimal_mode_det%ROWTYPE;
+	gv_optimal_mode_det_val								gv_optimal_mode_det;
+
+
+	PROCEDURE sp_optimal_shipmode_process
+	(
+		pi_request_no					IN t_sspt_optimal_mode_temp.request_no%TYPE
+	);
+
+	FUNCTION fn_core_volume_cal
+	(
+		pi_desire_quantity					IN NUMBER,
+		pi_piece_per_carton					IN NUMBER,
+		pi_carton_size						IN NUMBER,
+		pi_container_size					IN NUMBER,
+		pi_volume_weight_conversion			IN NUMBER,
+		po_chargeable_volume				OUT NUMBER,
+		po_chargeable_weight				OUT NUMBER,
+		po_no_container						OUT NUMBER,
+		po_sql_error_message				OUT VARCHAR2,
+		po_error_code						OUT VARCHAR2
+	) RETURN NUMBER;
+
+	FUNCTION fn_get_error_codes
+	(
+		pi_error_code						IN VARCHAR2
+	) RETURN VARCHAR2;
+
+	FUNCTION fn_get_article_det
+	(
+		pi_article_no				IN  t_spm_article.article_no%TYPE,
+		po_article_rec				OUT t_spm_article%ROWTYPE
+	) RETURN NUMBER;
+
+	FUNCTION fn_get_factory_det
+	(
+		pi_factory_code				IN  t_factory.factory_code%TYPE,
+		po_factory_rec				OUT t_factory%ROWTYPE
+	) RETURN NUMBER;
+
+	FUNCTION fn_get_customer_det
+	(
+		pi_customer_code			IN  t_customer.customer_code%TYPE,
+		po_customer_rec				OUT t_customer%ROWTYPE
+	) RETURN NUMBER;
+
+        --SSPT RFC 2 starts
+        FUNCTION fn_get_afs_code
+	(
+		pi_plantcode_code				IN  t_sspt_plntcd_PO_fnldest_map.AFS_PLANT_CODE%TYPE,
+		po_po_ship_to_rec   			OUT t_sspt_plntcd_PO_fnldest_map%ROWTYPE
+	) RETURN NUMBER;
+
+       FUNCTION fn_get_po_ship_to_det
+	(
+		pi_po_ship_to				IN  t_sspt_plntcd_PO_fnldest_map.po_ship_to%TYPE,
+        pi_plantcode_code				IN  t_sspt_plntcd_PO_fnldest_map.AFS_PLANT_CODE%TYPE,
+		lr_plantcode_rec    			OUT t_sspt_plntcd_PO_fnldest_map%ROWTYPE
+	) RETURN NUMBER;
+        --SSPT RFC 2 ends
+
+	FUNCTION fn_get_location_code_det
+	(
+		pi_location_id				IN  t_location_code.location_id%TYPE,
+		po_location_rec				OUT t_location_code%ROWTYPE
+	) RETURN NUMBER;
+
+	FUNCTION fn_get_market_region
+	(
+		pi_country_id					IN t_country.country_id%TYPE
+	) RETURN NUMBER;
+
+	FUNCTION fn_get_dwell_time_det
+	(
+		pi_shiptype_id						IN t_shiptype.shiptype_id%TYPE,
+		pi_origin_port_id					IN t_location_code.location_id%TYPE,
+		pi_final_dest_country_id			IN t_country.country_id%TYPE
+	) RETURN NUMBER;
+
+	FUNCTION fn_calculate_lead_time
+	(
+		pi_sno							IN  t_sspt_optimal_mode_temp.sno%TYPE,
+		pi_batch_id						IN  t_sspt_optimal_mode_temp.batch_id%TYPE,
+		pi_request_no					IN  t_sspt_optimal_mode_temp.request_no%TYPE,
+		pi_po_no						IN  t_sspt_optimal_mode_temp.po_no%TYPE,
+		pi_carrier_id					IN  t_inb_rates.carrier_id%TYPE,
+		pi_port_load_id					IN  t_inb_rates.port_loading_id%TYPE,
+		pi_discharge_port_id			IN  t_inb_rates.port_loading_id%TYPE,
+        pi_discharge_country_id         IN  t_country.country_id%TYPE,--RFC 5
+		pi_final_dest_id				IN  t_inb_rates.port_loading_id%TYPE,
+		pi_final_dest_country_id		IN  t_country.country_id%TYPE,
+		pi_exfactory_date				IN  t_sspt_optimal_mode_temp.ex_factory_date%TYPE,
+		pi_shiptype_id					IN 	t_sspt_optimal_config.ship_type_id%TYPE,
+		pi_ship_mode_id					IN  t_sspt_optimal_config.ship_mode_id%TYPE,
+        pi_US_flag                      IN NUMBER,--RFC 2
+		po_lead_time					OUT NUMBER,
+		po_trans_leg1					OUT  NUMBER,
+		po_trans_leg2					OUT  NUMBER,
+		po_trans_leg3					OUT  NUMBER,
+		po_trans_leg4					OUT  NUMBER,
+		po_trans_leg5					OUT  NUMBER,
+		po_trans_leg6					OUT  NUMBER,
+		po_error_code					OUT VARCHAR2,
+		po_sql_error_text				OUT VARCHAR2
+	) RETURN NUMBER;
+
+	PROCEDURE sp_optimal_shipmode_cal
+	(
+		pi_request_no					IN t_sspt_optimal_mode_temp.request_no%TYPE
+	);
+
+	PROCEDURE sp_optimal_shipmode_det
+	(
+		pi_sno							IN t_sspt_optimal_mode_det.sno%TYPE,
+		pi_request_no					IN t_sspt_optimal_mode_det.request_no%TYPE,
+		pi_po_no						IN t_sspt_optimal_mode_det.po_no%TYPE,
+		pi_batch_id						IN t_sspt_optimal_mode_det.batch_id%TYPE,
+		pi_carrier_id					IN  t_inb_rates.carrier_id%TYPE,
+		pi_port_load_id					IN  t_inb_rates.port_loading_id%TYPE,
+		pi_discharge_port_id			IN  t_inb_rates.port_loading_id%TYPE,
+		pi_final_dest_id				IN  t_inb_rates.port_loading_id%TYPE,
+		pi_shiptype_id					IN t_sspt_optimal_mode_det.shiptype_id%TYPE,
+		pi_ship_mode_id					IN t_sspt_optimal_mode_det.shiptype_id%TYPE,
+		pi_cost_type_id					IN t_sspt_optimal_mode_det.cost_type_id%TYPE,
+		pi_cost		 					IN t_sspt_optimal_mode_det.cost%TYPE,
+		pi_lt_factory_to_origin 		IN t_sspt_optimal_mode_det.lt_factory_to_origin%TYPE,
+		pi_lt_origin		 			IN t_sspt_optimal_mode_det.lt_origin%TYPE,
+		pi_lt_origin_to_dest 			IN t_sspt_optimal_mode_det.lt_origin_to_dest%TYPE,
+		pi_lt_dest				 		IN t_sspt_optimal_mode_det.lt_dest%TYPE,
+		pi_lt_dest_to_final	 			IN t_sspt_optimal_mode_det.lt_dest_to_final%TYPE,
+		pi_lt_final			 			IN t_sspt_optimal_mode_det.lt_final%TYPE,
+		pi_cost_type_cost_13            IN   t_sspt_optimal_mode_det.cost_type_cost_13%TYPE,
+		pi_cost_type_cost_15            IN t_sspt_optimal_mode_det.cost_type_cost_15%TYPE,
+		pi_cost_type_cost_20            IN t_sspt_optimal_mode_det.cost_type_cost_20%TYPE,
+		pi_cost_type_cost_1             IN t_sspt_optimal_mode_det.cost_type_cost_1%TYPE,
+		pi_cost_type_cost_5             IN t_sspt_optimal_mode_det.cost_type_cost_5%TYPE,
+		pi_cost_type_cost_3             IN t_sspt_optimal_mode_det.cost_type_cost_3%TYPE,
+		pi_cost_type_cost_9             IN t_sspt_optimal_mode_det.cost_type_cost_9%TYPE,
+		pi_cost_type_cost_139           IN t_sspt_optimal_mode_det.cost_type_cost_139%TYPE,
+		pi_cost_type_cost_31            IN t_sspt_optimal_mode_det.cost_type_cost_31%TYPE,
+		pi_cost_type_cost_2             IN t_sspt_optimal_mode_det.cost_type_cost_2%TYPE,
+		pi_cost_type_cost_6             IN t_sspt_optimal_mode_det.cost_type_cost_6%TYPE,
+		pi_cost_type_cost_134           IN t_sspt_optimal_mode_det.cost_type_cost_134%TYPE,
+		pi_cost_type_cost_243           IN t_sspt_optimal_mode_det.cost_type_cost_243%TYPE,
+		pi_cost_type_cost_53            IN t_sspt_optimal_mode_det.cost_type_cost_53%TYPE,
+		pi_cost_type_cost_54            IN t_sspt_optimal_mode_det.cost_type_cost_54%TYPE,
+		pi_cost_type_cost_145           IN t_sspt_optimal_mode_det.cost_type_cost_145%TYPE,
+		pi_cost_type_cost_144           IN t_sspt_optimal_mode_det.cost_type_cost_144%TYPE,
+		pi_cost_type_cost_18            IN t_sspt_optimal_mode_det.cost_type_cost_18%TYPE,
+		pi_cost_type_cost_180           IN t_sspt_optimal_mode_det.cost_type_cost_180%TYPE,
+		pi_cost_type_cost_181           IN t_sspt_optimal_mode_det.cost_type_cost_181%TYPE,
+		pi_cost_type_cost_182           IN t_sspt_optimal_mode_det.cost_type_cost_182%TYPE,
+		pi_cost_type_cost_176           IN t_sspt_optimal_mode_det.cost_type_cost_176%TYPE,
+		pi_cost_type_cost_174           IN t_sspt_optimal_mode_det.cost_type_cost_174%TYPE,
+		pi_cost_type_cost_179           IN t_sspt_optimal_mode_det.cost_type_cost_179%TYPE,
+		pi_cost_type_cost_175           IN t_sspt_optimal_mode_det.cost_type_cost_175%TYPE,
+		pi_cost_type_cost_177           IN t_sspt_optimal_mode_det.cost_type_cost_177%TYPE,
+		pi_cost_type_cost_166           IN t_sspt_optimal_mode_det.cost_type_cost_166%TYPE,
+		pi_cost_type_cost_168           IN t_sspt_optimal_mode_det.cost_type_cost_168%TYPE,
+		pi_cost_type_cost_172           IN t_sspt_optimal_mode_det.cost_type_cost_172%TYPE,
+		pi_cost_type_cost_170           IN t_sspt_optimal_mode_det.cost_type_cost_170%TYPE,
+		pi_cost_type_cost_173           IN t_sspt_optimal_mode_det.cost_type_cost_173%TYPE,
+		pi_cost_type_cost_253           IN t_sspt_optimal_mode_det.cost_type_cost_253%TYPE,
+		pi_cost_type_cost_264           IN t_sspt_optimal_mode_det.cost_type_cost_264%TYPE,
+		pi_cost_type_cost_265           IN t_sspt_optimal_mode_det.cost_type_cost_265%TYPE,
+		pi_cost_type_cost_266           IN t_sspt_optimal_mode_det.cost_type_cost_266%TYPE,
+		pi_cost_type_cost_255           IN t_sspt_optimal_mode_det.cost_type_cost_255%TYPE,
+		pi_cost_type_cost_256           IN t_sspt_optimal_mode_det.cost_type_cost_256%TYPE,
+		pi_cost_type_cost_257           IN t_sspt_optimal_mode_det.cost_type_cost_257%TYPE,
+		pi_cost_type_cost_258           IN t_sspt_optimal_mode_det.cost_type_cost_258%TYPE,
+		pi_cost_type_cost_259           IN t_sspt_optimal_mode_det.cost_type_cost_259%TYPE,
+		pi_cost_type_cost_260           IN t_sspt_optimal_mode_det.cost_type_cost_260%TYPE,
+		pi_cost_type_cost_14           	IN t_sspt_optimal_mode_det.cost_type_cost_14%TYPE,
+        pi_cost_type_cost_269          	IN t_sspt_optimal_mode_det.cost_type_cost_269%TYPE,--RFC 5
+        pi_cost_type_cost_270          	IN t_sspt_optimal_mode_det.cost_type_cost_270%TYPE,--RFC 5
+		po_error_code					OUT VARCHAR2,
+		po_sql_error_text				OUT VARCHAR2
+	);
+
+	PROCEDURE sp_optimal_shipmode_det_insert;
+
+	PROCEDURE sp_optimal_shipmode_insert
+	(
+		pi_batch_id						IN 		t_sspt_optimal_mode_det.batch_id%TYPE
+	);
+
+	/*FUNCTION fn_get_lt
+	(
+		pi_ship_mode_id					IN  t_shipmode.ship_mode_id%TYPE,
+		pi_shiptype_id					IN  t_shiptype.shiptype_id%TYPE,
+		pi_trans_leg_id					IN  t_sspt_optimal_config.transport_leg_id%TYPE
+        ) RETURN NUMBER;*/
+
+        --RFC 3
+        FUNCTION fn_get_lt
+	(
+		pi_ship_mode_id					IN  t_shipmode.ship_mode_id%TYPE,
+		pi_shiptype_id					IN  t_shiptype.shiptype_id%TYPE,
+		pi_trans_leg_id					IN  t_sspt_optimal_config.transport_leg_id%TYPE,
+        pi_dest_ctry_id                 IN  t_country.country_id%TYPE
+	) RETURN NUMBER;
+
+	FUNCTION fn_currency_conversion
+	(
+		pi_currency_id				IN t_currency.currency_id%TYPE,
+		pi_validity_date			IN DATE
+	) RETURN NUMBER;
+
+	FUNCTION fn_cost_calculation
+	(
+		pi_sno							IN t_sspt_optimal_mode_det.sno%TYPE,
+		pi_request_no					IN t_sspt_optimal_mode_det.request_no%TYPE,
+		pi_batch_id						IN t_sspt_optimal_mode_det.batch_id%TYPE,
+		pi_ship_mode_id					IN t_shipmode.ship_mode_id%TYPE,
+		pi_shiptype_id					IN  t_shiptype.shiptype_id%TYPE,
+		pi_port_load_id					IN  t_inb_rates.port_loading_id%TYPE,
+		pi_discharge_port_id			IN  t_inb_rates.port_loading_id%TYPE,
+        pi_discharge_country_id         IN  t_country.country_id%TYPE,--RFC 3
+		pi_final_dest_id				IN  t_inb_rates.port_loading_id%TYPE,
+		pi_final_dest_country_id		IN  t_country.country_id%TYPE,
+		pi_carrier_id					IN  t_carrier.carrier_id%TYPE,
+		pi_exfactory_date				IN  t_sspt_optimal_mode_temp.ex_factory_date%TYPE,
+		pi_factory_id					IN  t_factory.factory_id%TYPE,
+		pi_volume						IN  t_sspt_optimal_mode.chargeable_volumn%TYPE,
+		pi_weight						IN  t_sspt_optimal_mode.chargeable_weight%TYPE,
+		pi_no_of_containers				IN  t_sspt_optimal_mode.no_of_containers%TYPE,
+		pi_qty							IN  NUMBER,
+		pi_split_ratio					IN  NUMBER,
+		pi_incoterm_id					IN  NUMBER,
+		pi_origin_country_id			IN  t_country.country_id%TYPE,
+		pi_lead_time					IN  NUMBER,
+		pi_trans_leg1					IN  NUMBER,
+		pi_trans_leg2					IN  NUMBER,
+		pi_trans_leg3					IN  NUMBER,
+		pi_trans_leg4					IN  NUMBER,
+		pi_trans_leg5					IN  NUMBER,
+		pi_trans_leg6					IN  NUMBER,
+        pi_US_flag                      IN  NUMBER,
+		po_cost							OUT NUMBER,
+		po_error_message				OUT VARCHAR2,
+		po_error_code					OUT VARCHAR2,
+		po_sql_error_text				OUT VARCHAR2,
+		po_rail_percontainer_cost		OUT NUMBER,
+		po_rail_other_cost				OUT NUMBER
+	) RETURN NUMBER;
+
+	FUNCTION fn_cal_lead_cost_calculation
+	(
+		pi_sno							IN  t_sspt_optimal_mode_temp.sno%TYPE,
+		pi_batch_id						IN  t_sspt_optimal_mode_temp.batch_id%TYPE,
+		pi_request_no					IN  t_sspt_optimal_mode_temp.request_no%TYPE,
+		pi_po_no						IN  t_sspt_optimal_mode_temp.po_no%TYPE,
+		pi_ship_mode_id					IN  t_shipmode.ship_mode_id%TYPE,
+		pi_shiptype_id					IN  t_shiptype.shiptype_id%TYPE,
+		pi_port_load_id					IN  t_inb_rates.port_loading_id%TYPE,
+		pi_discharge_port_id		   	IN  t_inb_rates.port_loading_id%TYPE,
+        pi_discharge_country_id         IN  t_country.country_id%TYPE,--RFC 3
+		pi_final_dest_id				IN  t_inb_rates.port_loading_id%TYPE,
+		pi_final_dest_country_id		IN  t_country.country_id%TYPE,
+		pi_carrier_id					IN  t_carrier.carrier_id%TYPE,
+		pi_exfactory_date				IN  t_sspt_optimal_mode_temp.ex_factory_date%TYPE,
+		pi_factory_id					IN  t_factory.factory_id%TYPE,
+		pi_volume						IN  t_sspt_optimal_mode.chargeable_volumn%TYPE,
+		pi_weight						IN  t_sspt_optimal_mode.chargeable_weight%TYPE,
+		pi_no_of_containers				IN  t_sspt_optimal_mode.no_of_containers%TYPE,
+		pi_qty							IN  NUMBER,
+		pi_split_ratio					IN  NUMBER,
+		pi_incoterm_id					IN  NUMBER,
+		pi_origin_country_id			IN  t_country.country_id%TYPE,
+        pi_US_flag                      IN NUMBER,
+		po_lead_time					OUT NUMBER,
+		po_cost							OUT NUMBER,
+		po_error_message				OUT VARCHAR2,
+		po_error_code					OUT VARCHAR2,
+		po_sql_error_text				OUT VARCHAR2,
+		po_rail_percontainer_cost		OUT NUMBER,
+		po_rail_other_cost				OUT NUMBER
+	) RETURN NUMBER;
+
+	/*FUNCTION fn_get_cal_default
+	(
+		pi_shiptype_id					IN 	t_sspt_optimal_config.ship_type_id%TYPE,
+		pi_ship_mode_id					IN  t_sspt_optimal_config.ship_mode_id%TYPE,
+		pi_costtype_id					IN  t_costtype.cost_type_id%TYPE
+	) RETURN NUMBER;*/
+
+        --RFC 3
+        FUNCTION fn_get_cal_default
+	(
+        pi_ship_mode_id					IN  t_sspt_optimal_config.ship_mode_id%TYPE,
+		pi_shiptype_id					IN 	t_sspt_optimal_config.ship_type_id%TYPE,
+		pi_costtype_id					IN  t_costtype.cost_type_id%TYPE,
+        pi_dest_ctry_id                 IN  t_country.country_id%TYPE
+	) RETURN NUMBER;
+
+	FUNCTION fn_find_best_optimal_mode
+	(
+		pi_exfactory_date				IN t_sspt_optimal_mode_temp.ex_factory_date%TYPE,
+		pi_material_avail_date  		IN t_sspt_optimal_mode_temp.material_avail_date%TYPE,
+		pi_ocean_lt						IN t_sspt_optimal_mode_temp.ocean_lt%TYPE,
+		pi_ocean_cost					IN t_sspt_optimal_mode_temp.ocean_cost%TYPE,
+		pi_air_lt						IN t_sspt_optimal_mode_temp.air_lt%TYPE,
+		pi_air_cost						IN t_sspt_optimal_mode_temp.air_cost%TYPE,
+		pi_seaair_lt					IN t_sspt_optimal_mode_temp.seaair_lt%TYPE,
+		pi_seaair_cost					IN t_sspt_optimal_mode_temp.seaair_cost%TYPE,
+		pi_rail_lt						IN t_sspt_optimal_mode_temp.rail_lt%TYPE,
+		pi_rail_cost					IN t_sspt_optimal_mode_temp.rail_cost%TYPE,
+        pi_searail_lt					IN t_sspt_optimal_mode_temp.searail_lt%TYPE,--RFC 5
+		pi_searail_cost					IN t_sspt_optimal_mode_temp.searail_cost%TYPE,--RFC 5
+        pi_seatruck_lt					IN t_sspt_optimal_mode_temp.seatruck_lt%TYPE,--RFC 5
+		pi_seatruck_cost				IN t_sspt_optimal_mode_temp.seatruck_cost%TYPE--RFC 5
+	) RETURN VARCHAR2;
+
+	FUNCTION fn_get_oncarriage_lt
+	(
+		pi_final_dest_id				IN  t_inb_rates.port_loading_id%TYPE
+	) RETURN NUMBER;
+
+    --SSPT RFC 2
+    FUNCTION fn_get_final_dest_US
+	(
+		pi_AFS_PLANT_CODE    IN t_sspt_plntcd_PO_fnldest_map.AFS_PLANT_CODE%TYPE,
+        pi_PO_SHIP_TO        IN t_sspt_plntcd_PO_fnldest_map.PO_SHIP_TO%TYPE,
+        pi_is_US_direct_shpt IN NUMBER
+	) RETURN NUMBER;
+END pkg_sspt_optimal_process;

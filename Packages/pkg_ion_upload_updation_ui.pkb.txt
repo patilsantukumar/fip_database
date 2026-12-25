@@ -1,0 +1,99 @@
+create or replace PACKAGE BODY pkg_ion_upload_updation_ui
+IS 
+PROCEDURE sp_upload_process
+(
+	pi_invoice							IN 	VARCHAR2,
+	pi_shipment_no						IN 	ion_type,
+	pi_ion								IN 	ion_type,
+	pi_login_user						IN  VARCHAR2,
+	po_error_message					OUT  VARCHAR2
+)
+IS 
+	lv_count						NUMBER;
+	lv_error_message				VARCHAR2(200);
+BEGIN 
+	--Job is running or not 
+		NULL;
+	--
+	EXECUTE IMMEDIATE 'TRUNCATE TABLE temp_ion_update';
+	
+	FORALL i IN pi_shipment_no.FIRST..pi_shipment_no.COUNT
+	INSERT INTO temp_ion_update(delivery_note,internal_order_no)
+	VALUES (pi_shipment_no(i).shipment_no,pi_ion(i).ion);
+	COMMIT;
+	
+	--Duplicate check -- Remove one of the duplicate record
+	DELETE temp_ion_update WHERE ROWID NOT IN (
+		SELECT MAX(ROWID) 
+		FROM  temp_ion_update
+		GROUP BY delivery_note
+	);
+	COMMIT;
+	--sp_update_ion(pi_invoice,pi_login_user,lv_error_message);	
+	po_error_message:=lv_error_message;
+EXCEPTION 
+	WHEN OTHERS THEN 
+			lv_error_message:='Problem During ION Upload/Update Process';
+			po_error_message:=lv_error_message;
+END sp_upload_process;
+
+FUNCTION sp_update_ion
+(
+	pi_invoice							IN 	VARCHAR2,
+	pi_login_user						IN 	VARCHAR2
+)	RETURN NUMBER
+IS 
+	lv_sys_ddmmyyyy			VARCHAR2(10):=TO_CHAR(SYSDATE,'YYYYMMDD');
+BEGIN 
+	--Updating Invoice orders based on invoice number
+	UPDATE 	t_invoice_order tio 
+	SET		last_modified_by = pi_login_user||lv_sys_ddmmyyyy,
+			status = 800,
+			tio.internal_order_no = 
+			(
+				SELECT  tiu.internal_order_no 
+				FROM 	temp_ion_update tiu 
+				WHERE 	tiu.delivery_note = tio.shipment_no and tiu.flow_id = tio.flow_id
+			)
+	WHERE 
+			EXISTS 
+			(
+				SELECT 1 
+				FROM 	temp_ion_update tiu 
+				WHERE 	tiu.delivery_note = tio.shipment_no and tiu.flow_id = tio.flow_id
+			)
+		AND invoice_no = pi_invoice 
+		AND active_status = 'Y';
+	
+	--po_error_message:='Successfully Effected records in Invoice:'||sql%ROWCOUNT;	
+	--Updating Invoice shipments based on invoice number
+	UPDATE 	t_invoice_shipments tio 
+	SET		last_modified_by = pi_login_user||lv_sys_ddmmyyyy,
+			status = 800,
+			tio.internal_order_no = 
+			(
+				SELECT  tiu.internal_order_no 
+				FROM 	temp_ion_update tiu 
+				WHERE 	tiu.delivery_note = tio.shipment_no and tiu.flow_id = tio.flow_id
+			)
+	WHERE 
+			EXISTS 
+			(
+				SELECT 1 
+				FROM 	temp_ion_update tiu 
+				WHERE 	tiu.delivery_note = tio.shipment_no and tiu.flow_id = tio.flow_id
+			)
+		AND invoice_no = pi_invoice 
+		AND active_status = 'Y';		
+	--po_error_message:=po_error_message||', Effected records in Invoice Shipment:'||sql%ROWCOUNT;	
+	COMMIT;	
+  
+  RETURN 0;
+		
+EXCEPTION 
+	WHEN OTHERS THEN 
+  RETURN 1;
+		--po_error_message:='Problem During ION Upload/Update Process';
+END sp_update_ion;	
+		
+END pkg_ion_upload_updation_ui;

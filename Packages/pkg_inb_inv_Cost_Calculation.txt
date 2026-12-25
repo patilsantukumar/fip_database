@@ -1,0 +1,250 @@
+create or replace PACKAGE pkg_inb_inv_Cost_Calculation
+IS
+  /***************************************************************************************************************************************************
+         NAME        : PKG_INB_INV_COST_CALCULATION
+         PURPOSE     : This package is used for Invoice cost calculation
+         REVISIONS   :
+         VER            DATE                   AUTHOR             DESCRIPTION
+         ---------  ----------            ---------------        -----------------------
+         1.0        25/11/2015            Venkata Sudheer        CREATED THIS PACKAGE SPEC
+    ***************************************************************************************************************************************************/
+
+    /* Procedure to validate the eligibility of costTypes against Incoterm */
+    PROCEDURE pr_cost_type_validation ( p_job_id NUMBER) ;
+
+    /* Procedure to derive cost based on the configured value in Rates Master */
+    PROCEDURE pr_cost_calculation ( p_job_id NUMBER);
+
+    /* Function to derive unit Type based on ShipType and CostType*/
+    FUNCTION fn_derive_unittype (p_cost_type_id       INTEGER,
+                                 p_shiptype_id        INTEGER,
+                                 p_rates_id           VARCHAR2,
+								 p_shipment_date	  DATE
+                                )
+    RETURN VARCHAR2;
+
+
+     TYPE cost_rec IS RECORD (v_calc_cost NUMBER(10,2),v_unit_rate NUMBER(10,2), v_min_cost NUMBER(10,2));
+
+    /* Function to calculate cost based on several combinations and return  calculated cost for line item */
+    FUNCTION fn_derive_cost (p_rates_id           VARCHAR2,
+                             p_calc_units         VARCHAR2,
+                             p_currency_id        NUMBER,
+                             p_container_type     VARCHAR2 DEFAULT NULL,
+                             p_split_ratio        NUMBER,
+                             p_chargeable_days    NUMBER ,
+                             p_weight             NUMBER DEFAULT NULL,
+                             p_volume             NUMBER DEFAULT NULL,
+                             p_quantity           NUMBER DEFAULT NULL,
+							 p_shiptype_id		  NUMBER DEFAULT NULL,
+                             p_cost_type_id		  NUMBER DEFAULT NULL)
+   RETURN cost_rec;
+
+
+
+	TYPE DeriveRateId_BL IS RECORD
+	(
+		inv_id                t_inb_invoice.inv_id%TYPE,
+		invoice_no            t_inb_invoice.invoice_no%TYPE,
+		bl_lne_itm_id         t_inb_inv_bl_line_item.bl_lne_itm_id%TYPE,
+		bl_no                 t_inb_inv_bl_line_item.bl_no%TYPE,
+		incoterm_id           t_inb_invoice.incoterm_id%TYPE,
+		shiptype_id           t_inb_invoice.shiptype_id%TYPE,
+		carrier_id            t_inb_invoice.carrier_id%TYPE,
+		cost_type_id          t_inb_inv_bl_line_item.cost_type_id%TYPE,
+		currency_id           t_inb_inv_bl_line_item.currency_id%TYPE,
+		ship_mode_id          t_inb_invoice.ship_mode_id%TYPE,
+		final_dest_ctry_id    t_inb_invoice.final_dest_ctry_id%TYPE,
+		origin_ctry_id        t_inb_invoice.origin_ctry_id%TYPE,
+		dest_port_id          t_inb_invoice.trans_dest_port_id%TYPE,
+		origin_port_id        t_inb_invoice.origin_port_id%TYPE,
+		factory_id            t_inb_invoice.factory_id%TYPE,
+		shipment_date         DATE,
+		oncarriage_trans_mode t_inb_inv_bl_line_item.oncarriage_trans_mode%TYPE,
+		split_ratio           t_inb_inv_bl_line_item.split_ratio%TYPE,
+		chargeable_days       t_inb_inv_bl_line_item.chargeable_days%TYPE,
+		qty                   t_inb_inv_bl_line_item.qty%TYPE,
+		error_status          t_inb_invoice.error_status%TYPE,
+		status                t_inb_invoice.status%TYPE,
+		active_status         t_inb_invoice.active_status%TYPE,
+		container_type        t_container.container_code%TYPE,
+		dest_region_id        t_region.region_id%TYPE,
+		mcc_hub_code          t_location_code.location_code%TYPE,
+		mcc_hub_id            t_location_code.location_id%TYPE,
+		rates_id              VARCHAR2(40),
+		rate_qualifier        VARCHAR2(100),
+		calculated_cost       NUMBER(10,2),
+		calculated_rate       NUMBER(10,2),
+		process_status        VARCHAR2(1),
+		is_material_country	  VARCHAR2(1),
+		tax_level 			  VARCHAR2(2),
+		calculated_tax_per 	  NUMBER,
+		invoiced_cost		  NUMBER,
+		net_amount_include_tax NUMBER,
+		dest_ctry_id		   NUMBER,
+		exchange_rate			NUMBER,
+		invoiced_exchange_net_amount NUMBER,
+		volume					NUMBER,
+		chargable_weight		NUMBER,
+		actual_weight			NUMBER,
+		trans_final_dest_city   NUMBER,
+		ata_flag				VARCHAR2(2),
+		error_message			VARCHAR2(500),
+		carrier_shpt            NUMBER,
+		shiptype_id_line        NUMBER,
+		service_level_id		NUMBER,
+        dest_railramp_port_id   NUMBER  --FIPINB-1604													 
+	);
+
+    TYPE DeriveRateId_BL_tab IS TABLE OF DeriveRateId_BL;
+
+   DeriveRateId_BL_Rec          DeriveRateId_BL_tab;
+   DeriveRateId_so_Rec          DeriveRateId_BL_tab;
+
+ TYPE DeriveRateId_Cont IS RECORD
+    (
+    inv_id                t_inb_invoice.inv_id%TYPE,
+    invoice_no            t_inb_invoice.invoice_no%TYPE,
+    cont_lne_itm_id       t_inb_inv_cont_line_item.cont_lne_itm_id%TYPE,
+    inv_cont_id           t_inb_inv_cont_line_item.inv_cont_id%TYPE,
+    container_no          t_inb_inv_cont_line_item.container_no%TYPE,
+    incoterm_id           t_inb_invoice.incoterm_id%TYPE,
+    shiptype_id           t_inb_invoice.shiptype_id%TYPE,
+    carrier_id            t_inb_invoice.carrier_id%TYPE,
+    cost_type_id          t_inb_inv_bl_line_item.cost_type_id%TYPE,
+    currency_id           t_inb_inv_bl_line_item.currency_id%TYPE,
+    ship_mode_id          t_inb_invoice.ship_mode_id%TYPE,
+    final_dest_ctry_id    t_inb_invoice.final_dest_ctry_id%TYPE,
+    origin_ctry_id        t_inb_invoice.origin_ctry_id%TYPE,
+    dest_port_id          t_inb_invoice.trans_dest_port_id%TYPE,
+    origin_port_id        t_inb_invoice.origin_port_id%TYPE,
+    factory_id            t_inb_invoice.factory_id%TYPE,
+    shipment_date         			DATE,
+    oncarriage_trans_mode t_inb_inv_bl_line_item.oncarriage_trans_mode%TYPE,
+    split_ratio           t_inb_inv_bl_line_item.split_ratio%TYPE,
+    chargeable_days       t_inb_inv_bl_line_item.chargeable_days%TYPE,
+    error_status          t_inb_invoice.error_status%TYPE,
+    status                t_inb_invoice.status%TYPE,
+    active_status         t_inb_invoice.active_status%TYPE,
+    container_type        t_container.container_code%TYPE,
+    dest_region_id        t_region.region_id%TYPE,
+    mcc_hub_code          t_location_code.location_code%TYPE,
+    mcc_hub_id            t_location_code.location_id%TYPE,
+    rates_id              			VARCHAR2(40),
+    rate_qualifier           		VARCHAR2(100),
+    calculated_cost       			NUMBER(10,2),
+    calculated_rate       			NUMBER(10,2),
+    process_status        			VARCHAR2(1),
+	is_material_country	  			VARCHAR2(1),
+	tax_level 			  			VARCHAR2(2),
+	calculated_tax_per 	 			NUMBER,
+	invoiced_cost		  			NUMBER,
+	net_amount_include_tax 			NUMBER,
+	dest_ctry_id		   			NUMBER,
+	exchange_rate					NUMBER,
+	invoiced_exchange_net_amount 	NUMBER,
+	volume							NUMBER,
+	chargable_weight				NUMBER,
+	actual_weight					NUMBER,
+	trans_final_dest_city   		NUMBER,
+    ata_flag						VARCHAR2(2),
+	error_message					VARCHAR2(500),
+    carrier_shpt            		NUMBER,
+    shiptype_id_line        		NUMBER,
+	service_level_id				NUMBER,
+    dest_railramp_port_id           NUMBER
+    );
+
+   TYPE DeriveRateId_Cont_tab IS TABLE OF DeriveRateId_Cont;
+
+   DeriveRateId_Cont_Rec          DeriveRateId_Cont_tab;
+
+     TYPE DeriveRateId_BL_rct IS REF CURSOR RETURN DeriveRateId_BL;
+     TYPE DeriveRateId_Cont_rct IS REF CURSOR RETURN DeriveRateId_Cont;
+
+	 lv_lcl_shiptype_id 		NUMBER:=7;
+	 lv_mcc_shiptype_id 		NUMBER:=8;
+
+    /*This function is used for reading the Invoice BL line items and get the RatesId ,
+     UnitType and Calculated cost for each line item.
+     Pipeline is used to process the records faster with parallelism technique*/
+    FUNCTION pipeline_rate_derive_bl(
+    p_source_data_bl IN DeriveRateId_bl_rct
+    ) RETURN invoice_bl_rec_tb PIPELINED;
+
+
+    /*This function is used for reading the Invoice Container line items and get the RatesId ,
+     UnitType and Calculated cost for each line item.
+     Pipeline is used to process the records faster with parallelism technique*/
+    FUNCTION pipeline_rate_derive_cont(
+    p_source_data_cont IN DeriveRateId_cont_rct
+    ) RETURN invoice_cont_rec_tb PIPELINED;
+
+FUNCTION fn_mat_ctry_tax_validation
+(
+	pi_tax_level					IN	VARCHAR2,
+	pi_destination_ctry				IN 	VARCHAR2,
+	pi_cost_type_id					IN 	VARCHAR2,
+	pi_tax_code						IN 	VARCHAR2,
+	po_tax_percentage				OUT NUMBER
+) RETURN VARCHAR2;
+
+TYPE dnd_rec IS RECORD
+(
+   v_invoice_status			NUMBER(5,0),
+   v_market_user_grp_id		NUMBER(5,0),
+   v_error_message			VARCHAR2(1000),
+   v_dest_rail_ramp_id 		NUMBER(10,0),
+   v_oncarr_mot 			VARCHAR2(50)
+);
+
+FUNCTION fn_derive_dnd_rate
+(
+     pi_inv_id               	IN NUMBER,
+	 pi_cost_type_id		  	IN NUMBER,
+	 pi_container_no		  	IN VARCHAR2
+) RETURN dnd_rec;
+
+FUNCTION fn_bl_no_check (
+    shp_bl_no             IN   VARCHAR2,
+    inv_bl_no             IN   VARCHAR2,
+    shp_carrier_id        IN   NUMBER,
+    shp_carrier_frwd_id   IN   NUMBER,
+    inv_carrier_id        IN   NUMBER
+) RETURN NUMBER;
+
+PROCEDURE sp_cost_calculation_air_truck
+(
+    pi_inv_id                       IN NUMBER,
+    pi_lne_itm_id                   IN NUMBER,
+	pi_cost_type_id					IN NUMBER,
+	pi_ship_mode_id					IN NUMBER,
+	pi_carrier_id					IN NUMBER,
+	pi_shiptype_id					IN NUMBER,
+	pi_trans_origin_port_id			IN NUMBER,
+	pi_trans_dest_port_id			IN NUMBER,
+	pi_trans_final_dest_port_id		IN NUMBER,
+	pi_shipment_date				IN DATE,
+	pi_qty							IN NUMBER,  --No of Pallets
+	pi_actual_weight				IN NUMBER,
+	pi_chargable_weight				IN NUMBER,
+	pi_chargable_days				IN NUMBER,
+	pi_ata_flag						IN VARCHAR2,
+	pi_currency_id					IN NUMBER,
+	pi_volume						IN NUMBER,
+    pi_split_ratio                  IN NUMBER,
+	po_rates_id						OUT VARCHAR2,
+	po_unit_rate					OUT NUMBER,
+	po_calculated_cost				OUT NUMBER,
+	po_error_message				OUT VARCHAR2,
+	po_unittype						OUT VARCHAR2,
+	po_rates_cnt_excl_shpdate		OUT NUMBER,
+	po_rates_cnt_excl_curr			OUT NUMBER
+);
+
+   gv_no_cal_logic				VARCHAR2(50) := 'No calculation Logic exists';
+   gv_lane_not_contracted		VARCHAR2(50) := 'Lane/MOT';
+   gv_validity_period			VARCHAR2(50) := 'validity period';
+   gv_oncarr_inv_not_found		VARCHAR2(50) := 'OnCarriage invoice not found';
+END pkg_inb_inv_Cost_Calculation;
+/

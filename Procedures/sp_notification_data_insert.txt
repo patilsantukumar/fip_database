@@ -1,0 +1,381 @@
+create or replace PROCEDURE sp_notification_data_insert
+IS
+	CURSOR cur_moved_sent_notifications
+	IS
+	SELECT * FROM t_inb_notifications
+	WHERE   email_flag IN ('Y','C')  OR (notification_category = 'Invoice Notify Carrier');
+
+	CURSOR cur_status_notifications
+	IS
+	SELECT inv_id,invoice_no,fn_get_common_description(inv.carrier_id,'CARRIER') carrier_name,
+		   fn_get_column_descriptions('T_INB_INVOICE','INVOICE_STATUS',invoice_status) invoice_status,
+		   (select role_id from t_groups where role_code = (select c.carrier_code from t_carrier c
+					where c.carrier_id  = inv.carrier_id and c.active_status = 'Y')
+			and active_status = 'Y') market_user_grp_id,
+			(SELECT
+				SUBSTR(CASE WHEN NOTES IS NOT NULL THEN NOTES || ' | ' END
+				||
+				CASE WHEN VALIDATION_NOTES IS NOT NULL THEN VALIDATION_NOTES || ' | ' END
+				||
+				(SELECT LISTAGG(comments,',') WITHIN GROUP (order by creation_date) FROM t_inb_invoice_comments WHERE INV_ID = inv.inv_id
+				AND ACTION IN ('REQUEST CN','DISPUTED CARRIER')), 1, 3900)
+				FROM T_INB_INVOICE WHERE INV_ID = inv.inv_id
+			) reason,
+            (select c.country_name||' ('||c.country_code||')' from t_country c where
+                c.country_id = inv.final_dest_ctry_id and c.active_status = 'Y') as final_dest_ctry
+	FROM   t_inb_invoice inv
+	WHERE  invoice_status IN (8,12,13)
+		   AND active_status = 'Y'
+		   AND inv_version = 1
+		   AND is_cancelled_cn IS NULL;
+
+	--RFC 181
+	CURSOR cur_assigned_status_notifications
+	IS
+	SELECT inv_id,invoice_no,fn_get_common_description(inv.carrier_id,'CARRIER') carrier_name,
+		   fn_get_column_descriptions('T_INB_INVOICE','INVOICE_STATUS',invoice_status) invoice_status,
+		   MARKET_USER_GRP_ID,
+			(SELECT
+				SUBSTR(CASE WHEN NOTES IS NOT NULL THEN NOTES || ' | ' END
+				||
+				CASE WHEN VALIDATION_NOTES IS NOT NULL THEN VALIDATION_NOTES || ' | ' END
+				||
+				(SELECT LISTAGG(comments,',') WITHIN GROUP (order by creation_date) FROM t_inb_invoice_comments WHERE INV_ID = inv.inv_id
+				AND ACTION IN ('ASSIGN TO MARKET','DISPUTED CARRIER')), 1, 3900)
+				FROM T_INB_INVOICE WHERE INV_ID = inv.inv_id
+			) reason,
+            (select c.country_name||' ('||c.country_code||')' from t_country c where
+                c.country_id = inv.final_dest_ctry_id and c.active_status = 'Y') as final_dest_ctry,
+                invoice_date
+	FROM   t_inb_invoice inv
+	WHERE inv.inv_id in (
+    select invoice.inv_id from t_inb_invoice invoice where invoice.active_status = 'Y' and invoice.inv_version = 1
+	and invoice.invoice_status = 5 AND STATUS NOT IN (246, 247) AND (SELECT min(TRUNC(created_date)) FROM T_INB_AUDIT_MST_DATA aud
+            where aud.inv_id = invoice.inv_id and aud.new_val = 'Assigned' and aud.column_name = 'INVOICE_STATUS') = TRUNC(sysdate-1)
+    )
+    AND NVL(MARKET_USER_GRP_ID,-1) NOT IN (5,108,-1);
+
+
+
+	CURSOR cur_assigned_esc1_status_notifications
+	IS
+	SELECT inv_id,invoice_no,fn_get_common_description(inv.carrier_id,'CARRIER') carrier_name,
+		   fn_get_column_descriptions('T_INB_INVOICE','INVOICE_STATUS',invoice_status) invoice_status,
+		   MARKET_USER_GRP_ID,
+			(SELECT
+				SUBSTR(CASE WHEN NOTES IS NOT NULL THEN NOTES || ' | ' END
+				||
+				CASE WHEN VALIDATION_NOTES IS NOT NULL THEN VALIDATION_NOTES || ' | ' END
+				||
+				(SELECT LISTAGG(comments,',') WITHIN GROUP (order by creation_date) FROM t_inb_invoice_comments WHERE INV_ID = inv.inv_id
+				AND ACTION IN ('ASSIGN TO MARKET','DISPUTED CARRIER')), 1, 3900)
+				FROM T_INB_INVOICE WHERE INV_ID = inv.inv_id
+			) reason,
+            (select c.country_name||' ('||c.country_code||')' from t_country c where
+                c.country_id = inv.final_dest_ctry_id and c.active_status = 'Y') as final_dest_ctry,
+                invoice_date
+	FROM   t_inb_invoice inv
+	WHERE inv.inv_id in (
+    select invoice.inv_id from t_inb_invoice invoice where invoice.active_status = 'Y' and invoice.inv_version = 1
+	and invoice.invoice_status = 5 AND STATUS NOT IN (246, 247) AND (SELECT min(TRUNC(created_date)) FROM T_INB_AUDIT_MST_DATA aud
+            where aud.inv_id = invoice.inv_id and aud.new_val = 'Assigned' and aud.column_name = 'INVOICE_STATUS') = TRUNC(sysdate-7)
+    UNION
+    select invoice.inv_id from t_inb_invoice invoice where invoice.active_status = 'Y' and invoice.inv_version = 1
+	and invoice.invoice_status = 13 AND (SELECT min(TRUNC(created_date)) FROM T_INB_AUDIT_MST_DATA aud
+            where aud.inv_id = invoice.inv_id and aud.new_val = 'Disputed Carrier' and aud.column_name = 'INVOICE_STATUS') = TRUNC(sysdate-7)
+    )
+    AND NVL(MARKET_USER_GRP_ID,-1) NOT IN (5,108,-1);
+
+	CURSOR cur_assigned_esc2_status_notifications
+	IS
+	SELECT inv_id,invoice_no,fn_get_common_description(inv.carrier_id,'CARRIER') carrier_name,
+		   fn_get_column_descriptions('T_INB_INVOICE','INVOICE_STATUS',invoice_status) invoice_status,
+		   MARKET_USER_GRP_ID,
+			(SELECT
+				SUBSTR(CASE WHEN NOTES IS NOT NULL THEN NOTES || ' | ' END
+				||
+				CASE WHEN VALIDATION_NOTES IS NOT NULL THEN VALIDATION_NOTES || ' | ' END
+				||
+				(SELECT LISTAGG(comments,',') WITHIN GROUP (order by creation_date) FROM t_inb_invoice_comments WHERE INV_ID = inv.inv_id
+				AND ACTION IN ('ASSIGN TO MARKET','DISPUTED CARRIER')), 1, 3900)
+				FROM T_INB_INVOICE WHERE INV_ID = inv.inv_id
+			) reason,
+            (select c.country_name||' ('||c.country_code||')' from t_country c where
+                c.country_id = inv.final_dest_ctry_id and c.active_status = 'Y') as final_dest_ctry,
+                invoice_date
+	FROM   t_inb_invoice inv
+	WHERE inv.inv_id in (
+    select invoice.inv_id from t_inb_invoice invoice where invoice.active_status = 'Y' and invoice.inv_version = 1
+	and invoice.invoice_status = 5 AND STATUS NOT IN (246, 247) AND (SELECT min(TRUNC(created_date)) FROM T_INB_AUDIT_MST_DATA aud
+            where aud.inv_id = invoice.inv_id and aud.new_val = 'Assigned' and aud.column_name = 'INVOICE_STATUS') = TRUNC(sysdate-14)
+    UNION
+    select invoice.inv_id from t_inb_invoice invoice where invoice.active_status = 'Y' and invoice.inv_version = 1
+	and invoice.invoice_status = 13 AND (SELECT min(TRUNC(created_date)) FROM T_INB_AUDIT_MST_DATA aud
+            where aud.inv_id = invoice.inv_id and aud.new_val = 'Disputed Carrier' and aud.column_name = 'INVOICE_STATUS') = TRUNC(sysdate-14)
+    )
+    AND NVL(MARKET_USER_GRP_ID,-1) NOT IN (5,108,-1);
+
+	CURSOR cur_assigned_esc3_status_notifications
+	IS
+	SELECT inv_id,invoice_no,fn_get_common_description(inv.carrier_id,'CARRIER') carrier_name,
+		   fn_get_column_descriptions('T_INB_INVOICE','INVOICE_STATUS',invoice_status) invoice_status,
+		   market_user_grp_id,
+			(SELECT
+				SUBSTR(CASE WHEN NOTES IS NOT NULL THEN NOTES || ' | ' END
+				||
+				CASE WHEN VALIDATION_NOTES IS NOT NULL THEN VALIDATION_NOTES || ' | ' END
+				||
+				(SELECT LISTAGG(comments,',') WITHIN GROUP (order by creation_date) FROM t_inb_invoice_comments WHERE INV_ID = inv.inv_id
+				AND ACTION IN ('ASSIGN TO MARKET','DISPUTED CARRIER')), 1, 3900)
+				FROM T_INB_INVOICE WHERE INV_ID = inv.inv_id
+			) reason,
+            (select c.country_name||' ('||c.country_code||')' from t_country c where
+                c.country_id = inv.final_dest_ctry_id and c.active_status = 'Y') as final_dest_ctry,
+                invoice_date
+	FROM   t_inb_invoice inv
+	WHERE inv.inv_id in (
+    select invoice.inv_id from t_inb_invoice invoice where invoice.active_status = 'Y' and invoice.inv_version = 1
+	and invoice.invoice_status = 5 AND STATUS NOT IN (246, 247) AND (SELECT min(TRUNC(created_date)) FROM T_INB_AUDIT_MST_DATA aud
+            where aud.inv_id = invoice.inv_id and aud.new_val = 'Assigned' and aud.column_name = 'INVOICE_STATUS') = TRUNC(sysdate-21)
+    UNION
+    select invoice.inv_id from t_inb_invoice invoice where invoice.active_status = 'Y' and invoice.inv_version = 1
+	and invoice.invoice_status = 13 AND (SELECT min(TRUNC(created_date)) FROM T_INB_AUDIT_MST_DATA aud
+            where aud.inv_id = invoice.inv_id and aud.new_val = 'Disputed Carrier' and aud.column_name = 'INVOICE_STATUS') = TRUNC(sysdate-21)
+    )
+    AND NVL(MARKET_USER_GRP_ID,-1) NOT IN (5,108,-1);
+
+	TYPE nt_arch_notification IS TABLE OF cur_moved_sent_notifications%ROWTYPE;
+	nt_arch_notification_val 		nt_arch_notification;
+
+	TYPE nt_status_notifications IS TABLE OF cur_status_notifications%ROWTYPE;
+	nt_status_notifications_val 	nt_status_notifications;
+
+	TYPE nt_assigned_status_notifications IS TABLE OF cur_assigned_status_notifications%ROWTYPE;
+	nt_assigned_status_notifications_val 	nt_assigned_status_notifications;
+
+	TYPE nt_assigned_esc1_status_notifications IS TABLE OF cur_assigned_esc1_status_notifications%ROWTYPE;
+	nt_assigned_esc1_status_notifications_val 	nt_assigned_esc1_status_notifications;
+
+	TYPE nt_assigned_esc2_status_notifications IS TABLE OF cur_assigned_esc2_status_notifications%ROWTYPE;
+	nt_assigned_esc2_status_notifications_val 	nt_assigned_esc2_status_notifications;
+
+	TYPE nt_assigned_esc3_status_notifications IS TABLE OF cur_assigned_esc3_status_notifications%ROWTYPE;
+	nt_assigned_esc3_status_notifications_val 	nt_assigned_esc3_status_notifications;
+
+	lv_failed_cnt				NUMBER;
+	lv_failed_index				NUMBER;
+
+BEGIN
+	--Backuping data
+	OPEN cur_moved_sent_notifications;
+	LOOP
+	FETCH cur_moved_sent_notifications BULK COLLECT INTO nt_arch_notification_val LIMIT 1000;
+	EXIT WHEN nt_arch_notification_val.COUNT =0;
+		--Moving to Arch table after successfully notification sent records
+		BEGIN
+			FORALL i IN nt_arch_notification_val.FIRST..nt_arch_notification_val.COUNT SAVE EXCEPTIONS
+			INSERT INTO fia_arch.t_inb_notifications_arch
+			(
+			 shipment_id,po_no,notification_reason,notification_category,msg_id,market_user_grp_id,mail_sent_date,invoice_no,
+			 invoiced_cost,fss_threshold,email_flag,customer_no,customer_name,created_date,cost_type,container_no,carrier,bl_no,
+			 so_no, escalation_grp_id, reminder_count, final_dest_ctry, invoice_status, currency, sap_sent_date, invoice_date, inv_id
+			)
+			VALUES
+			(
+			 nt_arch_notification_val(i).shipment_id,nt_arch_notification_val(i).po_no,nt_arch_notification_val(i).notification_reason,
+			 nt_arch_notification_val(i).notification_category,nt_arch_notification_val(i).msg_id,nt_arch_notification_val(i).market_user_grp_id,
+			 nt_arch_notification_val(i).mail_sent_date,nt_arch_notification_val(i).invoice_no,
+			 nt_arch_notification_val(i).invoiced_cost,nt_arch_notification_val(i).fss_threshold,
+			 CASE WHEN nt_arch_notification_val(i).email_flag IN ('Y','C') THEN nt_arch_notification_val(i).email_flag ELSE 'D' END,
+			 --If Email flag is Y means successfully notification has been sent otherwise deleted records from notification tables
+			 nt_arch_notification_val(i).customer_no,nt_arch_notification_val(i).customer_name,nt_arch_notification_val(i).created_date,
+			 nt_arch_notification_val(i).cost_type,nt_arch_notification_val(i).container_no,nt_arch_notification_val(i).carrier,
+			 nt_arch_notification_val(i).bl_no,
+			 nt_arch_notification_val(i).so_no, nt_arch_notification_val(i).escalation_grp_id, nt_arch_notification_val(i).reminder_count,
+			 nt_arch_notification_val(i).final_dest_ctry, nt_arch_notification_val(i).invoice_status, nt_arch_notification_val(i).currency,
+			 nt_arch_notification_val(i).sap_sent_date, nt_arch_notification_val(i).invoice_date, nt_arch_notification_val(i).inv_id
+			);
+			COMMIT;
+		EXCEPTION
+			WHEN OTHERS THEN
+				lv_failed_cnt := SQL%BULK_EXCEPTIONS.count;
+				 FOR i IN 1..lv_failed_cnt
+				 LOOP
+						lv_failed_index:=SQL%BULK_EXCEPTIONS(i).error_index;
+						nt_arch_notification_val.DELETE(lv_failed_index);
+				 END LOOP;
+		END;
+
+		--DELETE Archived Records
+		BEGIN
+			FORALL i IN INDICES OF nt_arch_notification_val SAVE EXCEPTIONS
+			DELETE t_inb_notifications WHERE msg_id=nt_arch_notification_val(i).msg_id;
+			COMMIT;
+		EXCEPTION
+			WHEN OTHERS THEN
+				NULL;
+		END;
+	END LOOP;
+
+	CLOSE cur_moved_sent_notifications;
+
+	---Status based notifications
+	OPEN cur_status_notifications;
+	LOOP
+		FETCH cur_status_notifications BULK COLLECT INTO nt_status_notifications_val LIMIT 200;
+		EXIT WHEN nt_status_notifications_val.COUNT =0;
+
+		BEGIN
+			FORALL i IN nt_status_notifications_val.FIRST..nt_status_notifications_val.COUNT SAVE EXCEPTIONS
+			INSERT INTO t_inb_notifications
+			(
+				msg_id, notification_category, inv_id, invoice_no, carrier, notification_reason, created_date, email_flag, market_user_grp_id, invoice_status,final_dest_ctry
+			)
+			VALUES
+			(
+			   seq_inb_notifications.NEXTVAL,'Invoice Notify Carrier',nt_status_notifications_val(i).inv_id,
+			   nt_status_notifications_val(i).invoice_no,
+			   nt_status_notifications_val(i).carrier_name,  nt_status_notifications_val(i).reason, SYSDATE , 'N',
+			   nt_status_notifications_val(i).market_user_grp_id, nt_status_notifications_val(i).invoice_status,
+               nt_status_notifications_val(i).final_dest_ctry
+			);
+			COMMIT;
+
+		EXCEPTION
+			WHEN OTHERS THEN
+				NULL;
+		END;
+
+	END LOOP;
+	CLOSE cur_status_notifications;
+
+
+
+	--RFC 181
+	OPEN cur_assigned_status_notifications;
+	LOOP
+		FETCH cur_assigned_status_notifications BULK COLLECT INTO nt_assigned_status_notifications_val LIMIT 200;
+		EXIT WHEN nt_assigned_status_notifications_val.COUNT =0;
+
+		BEGIN
+			FORALL i IN nt_assigned_status_notifications_val.FIRST..nt_assigned_status_notifications_val.COUNT SAVE EXCEPTIONS
+			INSERT INTO t_inb_notifications
+			(
+				msg_id, notification_category, inv_id, invoice_no, carrier, notification_reason, created_date, email_flag, market_user_grp_id, invoice_status,final_dest_ctry, invoice_date
+			)
+			VALUES
+			(
+			   seq_inb_notifications.NEXTVAL,'Invoice Assigned',nt_assigned_status_notifications_val(i).inv_id,
+			   nt_assigned_status_notifications_val(i).invoice_no,
+			   nt_assigned_status_notifications_val(i).carrier_name,  nt_assigned_status_notifications_val(i).reason, SYSDATE , 'N',
+			   nt_assigned_status_notifications_val(i).market_user_grp_id, nt_assigned_status_notifications_val(i).invoice_status,
+               nt_assigned_status_notifications_val(i).final_dest_ctry,
+               nt_assigned_status_notifications_val(i).invoice_date
+			);
+			COMMIT;
+
+		EXCEPTION
+			WHEN OTHERS THEN
+				NULL;
+		END;
+
+	END LOOP;
+	CLOSE cur_assigned_status_notifications;
+
+
+	OPEN cur_assigned_esc1_status_notifications;
+	LOOP
+		FETCH cur_assigned_esc1_status_notifications BULK COLLECT INTO nt_assigned_esc1_status_notifications_val LIMIT 200;
+		EXIT WHEN nt_assigned_esc1_status_notifications_val.COUNT =0;
+
+		BEGIN
+			FORALL i IN nt_assigned_esc1_status_notifications_val.FIRST..nt_assigned_esc1_status_notifications_val.COUNT SAVE EXCEPTIONS
+			INSERT INTO t_inb_notifications
+			(
+				msg_id, notification_category, inv_id, invoice_no, carrier, notification_reason, created_date, email_flag, market_user_grp_id, invoice_status,final_dest_ctry,REMINDER_COUNT, invoice_date
+			)
+			VALUES
+			(
+			   seq_inb_notifications.NEXTVAL,'Invoice Assigned Escalation 1',nt_assigned_esc1_status_notifications_val(i).inv_id,
+			   nt_assigned_esc1_status_notifications_val(i).invoice_no,
+			   nt_assigned_esc1_status_notifications_val(i).carrier_name,  nt_assigned_esc1_status_notifications_val(i).reason, SYSDATE , 'N',
+			   nt_assigned_esc1_status_notifications_val(i).market_user_grp_id, nt_assigned_esc1_status_notifications_val(i).invoice_status,
+               nt_assigned_esc1_status_notifications_val(i).final_dest_ctry, 1,
+               nt_assigned_esc1_status_notifications_val(i).invoice_date
+			);
+			COMMIT;
+
+		EXCEPTION
+			WHEN OTHERS THEN
+            dbms_output.put_line('Error '||dbms_utility.format_error_backtrace||sqlerrm);
+				--NULL;
+		END;
+
+	END LOOP;
+	CLOSE cur_assigned_esc1_status_notifications;
+
+
+	OPEN cur_assigned_esc2_status_notifications;
+	LOOP
+		FETCH cur_assigned_esc2_status_notifications BULK COLLECT INTO nt_assigned_esc2_status_notifications_val LIMIT 200;
+		EXIT WHEN nt_assigned_esc2_status_notifications_val.COUNT =0;
+
+		BEGIN
+			FORALL i IN nt_assigned_esc2_status_notifications_val.FIRST..nt_assigned_esc2_status_notifications_val.COUNT SAVE EXCEPTIONS
+			INSERT INTO t_inb_notifications
+			(
+				msg_id, notification_category, inv_id, invoice_no, carrier, notification_reason, created_date, email_flag, market_user_grp_id, invoice_status,final_dest_ctry,REMINDER_COUNT , invoice_date
+			)
+			VALUES
+			(
+			   seq_inb_notifications.NEXTVAL,'Invoice Assigned Escalation 2',nt_assigned_esc2_status_notifications_val(i).inv_id,
+			   nt_assigned_esc2_status_notifications_val(i).invoice_no,
+			   nt_assigned_esc2_status_notifications_val(i).carrier_name,  nt_assigned_esc2_status_notifications_val(i).reason, SYSDATE , 'N',
+			   nt_assigned_esc2_status_notifications_val(i).market_user_grp_id, nt_assigned_esc2_status_notifications_val(i).invoice_status,
+               nt_assigned_esc2_status_notifications_val(i).final_dest_ctry, 2,
+               nt_assigned_esc2_status_notifications_val(i).invoice_date
+			);
+			COMMIT;
+
+		EXCEPTION
+			WHEN OTHERS THEN
+				NULL;
+		END;
+
+	END LOOP;
+	CLOSE cur_assigned_esc2_status_notifications;
+
+	OPEN cur_assigned_esc3_status_notifications;
+	LOOP
+		FETCH cur_assigned_esc3_status_notifications BULK COLLECT INTO nt_assigned_esc3_status_notifications_val LIMIT 200;
+		EXIT WHEN nt_assigned_esc3_status_notifications_val.COUNT =0;
+
+		BEGIN
+			FORALL i IN nt_assigned_esc3_status_notifications_val.FIRST..nt_assigned_esc3_status_notifications_val.COUNT SAVE EXCEPTIONS
+			INSERT INTO t_inb_notifications
+			(
+				msg_id, notification_category, inv_id, invoice_no, carrier, notification_reason, created_date, email_flag, market_user_grp_id, invoice_status,final_dest_ctry,REMINDER_COUNT, invoice_date
+			)
+			VALUES
+			(
+			   seq_inb_notifications.NEXTVAL,'Invoice Assigned Escalation 3',nt_assigned_esc3_status_notifications_val(i).inv_id,
+			   nt_assigned_esc3_status_notifications_val(i).invoice_no,
+			   nt_assigned_esc3_status_notifications_val(i).carrier_name,  nt_assigned_esc3_status_notifications_val(i).reason, SYSDATE , 'N',
+			   nt_assigned_esc3_status_notifications_val(i).market_user_grp_id, nt_assigned_esc3_status_notifications_val(i).invoice_status,
+               nt_assigned_esc3_status_notifications_val(i).final_dest_ctry, 3,
+               nt_assigned_esc3_status_notifications_val(i).invoice_date
+			);
+			COMMIT;
+
+		EXCEPTION
+			WHEN OTHERS THEN
+				NULL;
+		END;
+
+	END LOOP;
+	CLOSE cur_assigned_esc3_status_notifications;
+
+EXCEPTION
+	WHEN OTHERS THEN
+		NULL;
+END sp_notification_data_insert;

@@ -1,0 +1,508 @@
+create or replace TRIGGER TRG_T_VENDOR_MAP
+   AFTER INSERT OR
+         DELETE OR
+         UPDATE OF VENDOR_ID,CURRENCY_ID,FINAL_DEST_CTRY_ID,SRV_PRVDR_CITY_ID,VENDOR_NO,ACTIVE_STATUS
+   ON T_VENDOR_MAP
+   FOR EACH ROW
+DECLARE
+   l_action        VARCHAR2 (1);
+   l_notes         VARCHAR2 (250);
+   l_audit_check   INTEGER;
+   l_new_value        VARCHAR2(200);
+   l_old_value        VARCHAR2(200);
+   lv_invoice_status VARCHAR2(100);
+   lv_status          VARCHAR2(100);
+   lv_old_vendor_name			T_VENDOR.VENDOR_NAME%TYPE;
+   lv_new_vendor_name			T_VENDOR.VENDOR_NAME%TYPE;
+
+   lv_old_currency				T_CURRENCY.CURRENCY%TYPE;
+   lv_new_currency				T_CURRENCY.CURRENCY%TYPE;
+
+   lv_old_service_city		T_LOCATION_CODE.LOCATION_NAME%TYPE;
+   lv_new_service_city		T_LOCATION_CODE.LOCATION_NAME%TYPE;
+
+   lv_old_final_ctry		T_COUNTRY.COUNTRY_NAME%TYPE;
+   lv_new_final_ctry		T_COUNTRY.COUNTRY_NAME%TYPE;
+
+   lv_count					NUMBER;
+   lv_error_message			VARCHAR2(4000);
+   lv_ven_err_count			NUMBER;
+
+   le_exception 			EXCEPTION;
+
+   PRAGMA AUTONOMOUS_TRANSACTION;
+BEGIN
+	IF DELETING  THEN
+		l_action := 'D';
+		l_notes := 'Record is Deleted ';
+	ELSIF INSERTING  THEN
+		l_action := 'I';
+		l_notes := 'Record is Inserted ';
+	ELSIF UPDATING     THEN
+		l_action := 'U';
+		l_notes := 'Record is Updated';
+	END IF;
+
+	lv_error_message:=NULL;
+	--Checking for unique constraint issue in invoice table.
+	--CR98
+    --EXECUTE IMMEDIATE 'TRUNCATE TABLE T_VENDOR_ERROR_LOG';
+	IF l_action IN ('I') AND NVL(:new.active_status,'-')<>'Y' THEN
+
+		ROLLBACK;
+		lv_error_message:='Newly Created record should be in Active status mode only';
+		RAISE le_exception;
+
+	END IF;
+
+	IF l_action IN ('U','D') THEN
+    dbms_output.put_line('Entered 1');
+		IF (NVL(:new.active_status,'-')<>NVL(:old.active_status,'-') AND NVL(:new.active_status,'-')='N') OR l_action='D' THEN
+
+			BEGIN
+            dbms_output.put_line('Entered 2 ');
+            --dbms_output.put_line('final_dest_ctry_id '||:old.final_dest_ctry_id||' :new.vendor_id'||:old.vendor_id||':new.srv_prvdr_city_id'||:old.srv_prvdr_city_id||'::new.currency_id'||:old.currency_id||'::new.vendor_no'||:old.vendor_no);
+                BEGIN
+
+              FOR inv in (
+				SELECT  INV_ID,INVOICE_NO,
+                (SELECT carrier_name FROM t_carrier WHERE inv.carrier_id = carrier_id ) CARRIER,
+                (SELECT SHIP_MODE FROM t_shipmode WHERE inv.ship_mode_id = ship_mode_id ) SHIPMODE,
+                (SELECT SHIPTYPE_CODE FROM t_shiptype WHERE inv.shiptype_id = shiptype_id ) SHIPTYPE,
+                 inv.SERVICE_PROVIDER, inv.SERVICE_PROVIDER_CODE,
+                (select currency from t_currency cur where cur.currency_id = inv.currency_id and cur.active_status = 'Y') CURRENCY,
+                (select c.country_name||' ('||c.country_code||')' from t_country c where c.country_id = inv.final_dest_ctry_id
+                        and c.active_status = 'Y') FINAL_DEST_CTRY,
+                (select c.location_name||' ('||c.location_code||')' from t_location_code c where c.location_id = inv.SRV_PRVDR_CITY_ID
+                        and c.active_status = 'Y') SRV_PRVDR_CITY,
+                 inv.INVOICE_DATE,inv.REFERENCE_INVOICE_NO,
+                ( CASE WHEN invoice_status = 3 AND is_cancelled_cn = 'Y' THEN 'Auto Approved-CN'
+                        WHEN invoice_status = 4  AND is_cancelled_cn = 'Y' THEN  'Approved-CN'
+                        ELSE fn_get_column_descriptions('T_INB_INVOICE', 'INVOICE_STATUS', invoice_status)
+                         END ) || '/' || (
+                    CASE WHEN status IN (220 ) THEN 'PDF Received'
+                        WHEN status IN ( 222 ) THEN 'PDF not received'
+                        WHEN status IN ( 210 ) THEN 'Received, Awaiting PDF'
+                        WHEN status IN ( 240, 245, 250, 300, 310, 320, 330 ) THEN 'In Process'
+                        WHEN status IN ( 241, 311, 312, 313, 341 ) THEN 'In Process (Error)'
+                        WHEN status IN ( 500, 510, 600 ) THEN 'Publish in Process'
+                        WHEN status IN ( 501, 601, 602 ) THEN 'Publish (Error)'
+                        WHEN status = 610 THEN 'Sent to SAP'
+                        WHEN status = 246 THEN 'Awaiting ION Update'
+                        WHEN status = 247 THEN 'Missing PO'
+                        ELSE fn_get_column_descriptions('T_INB_INVOICE', 'STATUS', status)
+                         END ) invoice_status,
+                         error_message, validation_notes, notes
+				FROM 	t_inb_invoice inv
+				WHERE  	UPPER(TRIM(service_provider)) IN (SELECT UPPER(TRIM(vendor_name)) FROM t_vendor WHERE vendor_id=:old.vendor_id)
+						AND final_dest_ctry_id = :old.final_dest_ctry_id
+						AND srv_prvdr_city_id  = :old.srv_prvdr_city_id
+						AND currency_id		  = :old.currency_id
+						AND active_status      = 'Y'
+						AND inv_version = pkg_common_util.v_inb_inv_version_def
+						AND status >=500) LOOP
+                        INSERT INTO T_VENDOR_ERROR_LOG(INV_ID, INVOICE_NO, CARRIER, SHIPMODE, SHIPTYPE, INVOICE_DATE,
+                                    SERVICE_PROVIDER, CURRENCY, FINAL_DEST_CTRY, SRV_PRVDR_CITY, SERVICE_PROVIDER_CODE,
+                                    REFERENCE_INVOICE_NO, INVOICE_STATUS, ERROR_MESSAGE, VALIDATION_NOTES, NOTES)
+                        VALUES(inv.INV_ID,inv.INVOICE_NO,inv.CARRIER,inv.SHIPMODE,inv.SHIPTYPE,inv.INVOICE_DATE,
+                                        inv.SERVICE_PROVIDER, inv.CURRENCY , inv.FINAL_DEST_CTRY, inv.SRV_PRVDR_CITY, inv.SERVICE_PROVIDER_CODE,
+                                           inv.REFERENCE_INVOICE_NO,inv.INVOICE_STATUS,inv.ERROR_MESSAGE,inv.VALIDATION_NOTES,inv.NOTES);
+                        COMMIT;
+                        END LOOP;
+                        EXCEPTION
+				WHEN OTHERS THEN
+                dbms_output.put_line('Error :'|| dbms_utility.format_error_backtrace||sqlerrm);
+                end;
+			EXCEPTION
+				WHEN OTHERS THEN
+					NULL;
+			END;
+
+            SELECT COUNT(*) INTO lv_ven_err_count FROM T_VENDOR_ERROR_LOG;
+
+			IF  lv_ven_err_count<>0 THEN
+				lv_error_message:='Failure';
+				RAISE le_exception;
+            ELSE
+                lv_error_message:='Success';
+			END IF;
+
+			--Make all records with Default Vendor Code
+            dbms_output.put_line('Entered 4 ');
+			UPDATE 	t_inb_invoice inv
+			SET     service_provider_code = pkg_load_inbound_invoices.gv_def_vendor_no,
+					failed_reason		  = failed_reason||'| Vendor Number changed from '||service_provider_code||' to '||pkg_load_inbound_invoices.gv_def_vendor_no
+			WHERE   UPPER(TRIM(service_provider)) IN (SELECT UPPER(TRIM(vendor_name)) FROM t_vendor WHERE vendor_id=:old.vendor_id)
+					AND final_dest_ctry_id = :old.final_dest_ctry_id
+					AND srv_prvdr_city_id  = :old.srv_prvdr_city_id
+					AND currency_id		  = :old.currency_id
+					AND active_status      = 'Y'
+					AND inv_version = pkg_common_util.v_inb_inv_version_def;
+			COMMIT;
+			dbms_output.put_line('count :'||sql%ROWCOUNT);
+			lv_count:=1;
+
+		END IF;
+	END IF;
+
+	--dbms_output.put_line('Hi');
+	--dbms_output.put_line('final_dest_ctry_id '||:new.final_dest_ctry_id||' :new.vendor_id'||:new.vendor_id||':new.srv_prvdr_city_id'||:new.srv_prvdr_city_id||'::new.currency_id'||:new.currency_id||'::new.vendor_no'||:new.vendor_no);
+	IF l_action IN ('I','U') AND lv_count IS NULL THEN
+    dbms_output.put_line('Entered 5 ');
+		BEGIN
+			 FOR inv in (
+				SELECT  INV_ID,INVOICE_NO,
+                (SELECT carrier_name FROM t_carrier WHERE inv.carrier_id = carrier_id ) CARRIER,
+                (SELECT SHIP_MODE FROM t_shipmode WHERE inv.ship_mode_id = ship_mode_id ) SHIPMODE,
+                (SELECT SHIPTYPE_CODE FROM t_shiptype WHERE inv.shiptype_id = shiptype_id ) SHIPTYPE,
+                inv.SERVICE_PROVIDER, inv.SERVICE_PROVIDER_CODE,
+                (select currency from t_currency cur where cur.currency_id = inv.currency_id and cur.active_status = 'Y') CURRENCY,
+                (select c.country_name||' ('||c.country_code||')' from t_country c where c.country_id = inv.final_dest_ctry_id
+                        and c.active_status = 'Y') FINAL_DEST_CTRY,
+                (select c.location_name||' ('||c.location_code||')' from t_location_code c where c.location_id = inv.SRV_PRVDR_CITY_ID
+                        and c.active_status = 'Y') SRV_PRVDR_CITY,
+                 inv.INVOICE_DATE,inv.REFERENCE_INVOICE_NO,
+                ( CASE WHEN invoice_status = 3 AND is_cancelled_cn = 'Y' THEN 'Auto Approved-CN'
+                        WHEN invoice_status = 4  AND is_cancelled_cn = 'Y' THEN  'Approved-CN'
+                        ELSE fn_get_column_descriptions('T_INB_INVOICE', 'INVOICE_STATUS', invoice_status)
+                         END ) || '/' || (
+                    CASE WHEN status IN (220 ) THEN 'PDF Received'
+                        WHEN status IN ( 222 ) THEN 'PDF not received'
+                        WHEN status IN ( 210 ) THEN 'Received, Awaiting PDF'
+                        WHEN status IN ( 240, 245, 250, 300, 310, 320, 330 ) THEN 'In Process'
+                        WHEN status IN ( 241, 311, 312, 313, 341 ) THEN 'In Process (Error)'
+                        WHEN status IN ( 500, 510, 600 ) THEN 'Publish in Process'
+                        WHEN status IN ( 501, 601, 602 ) THEN 'Publish (Error)'
+                        WHEN status = 610 THEN 'Sent to SAP'
+                        WHEN status = 246 THEN 'Awaiting ION Update'
+                        WHEN status = 247 THEN 'Missing PO'
+                        ELSE fn_get_column_descriptions('T_INB_INVOICE', 'STATUS', status)
+                         END ) invoice_status,
+                         error_message, validation_notes, notes
+				FROM 	t_inb_invoice inv
+			WHERE (invoice_no,carrier_id,service_provider_code) IN
+			(
+				SELECT inv.invoice_no,inv.carrier_id,:new.vendor_no service_provider_code
+				FROM   t_inb_invoice inv
+				WHERE  UPPER(TRIM(service_provider)) IN (SELECT UPPER(TRIM(vendor_name)) FROM t_vendor WHERE vendor_id=:new.vendor_id)
+					   AND final_dest_ctry_id = :new.final_dest_ctry_id
+					   AND srv_prvdr_city_id  = :new.srv_prvdr_city_id
+					   AND currency_id		  = :new.currency_id
+					   AND active_status      = 'Y'
+					   AND inv_version = pkg_common_util.v_inb_inv_version_def
+			) AND active_status ='Y'
+			  AND inv_version = pkg_common_util.v_inb_inv_version_def) LOOP
+                         INSERT INTO T_VENDOR_ERROR_LOG(INV_ID, INVOICE_NO, CARRIER, SHIPMODE, SHIPTYPE, INVOICE_DATE,
+                                    SERVICE_PROVIDER, CURRENCY, FINAL_DEST_CTRY, SRV_PRVDR_CITY, SERVICE_PROVIDER_CODE,
+                                    REFERENCE_INVOICE_NO, INVOICE_STATUS, ERROR_MESSAGE, VALIDATION_NOTES, NOTES)
+                        VALUES(inv.INV_ID,inv.INVOICE_NO,inv.CARRIER,inv.SHIPMODE,inv.SHIPTYPE,inv.INVOICE_DATE,
+                                        inv.SERVICE_PROVIDER, inv.CURRENCY , inv.FINAL_DEST_CTRY, inv.SRV_PRVDR_CITY, inv.SERVICE_PROVIDER_CODE,
+                                           inv.REFERENCE_INVOICE_NO,inv.INVOICE_STATUS,inv.ERROR_MESSAGE,inv.VALIDATION_NOTES,inv.NOTES);
+                         COMMIT;
+             END LOOP;
+		EXCEPTION
+			WHEN OTHERS THEN
+				NULL;
+		END;
+        lv_ven_err_count:=0;
+		 SELECT COUNT(*) INTO lv_ven_err_count FROM T_VENDOR_ERROR_LOG;
+
+			IF  lv_ven_err_count<>0  THEN
+				lv_error_message:='Failure';
+				RAISE le_exception;
+            ELSE
+                lv_error_message:='Success';
+			END IF;
+
+		--Vendor No mismatch with Already sent to SAP invoices
+		BEGIN
+        dbms_output.put_line('Entered 7 ');
+              FOR inv in (
+				SELECT  INV_ID,INVOICE_NO,
+                (SELECT carrier_name FROM t_carrier WHERE inv.carrier_id = carrier_id ) CARRIER,
+                (SELECT SHIP_MODE FROM t_shipmode WHERE inv.ship_mode_id = ship_mode_id ) SHIPMODE,
+                (SELECT SHIPTYPE_CODE FROM t_shiptype WHERE inv.shiptype_id = shiptype_id ) SHIPTYPE,
+                inv.SERVICE_PROVIDER, inv.SERVICE_PROVIDER_CODE,
+                (select currency from t_currency cur where cur.currency_id = inv.currency_id and cur.active_status = 'Y') CURRENCY,
+                (select c.country_name||' ('||c.country_code||')' from t_country c where c.country_id = inv.final_dest_ctry_id
+                        and c.active_status = 'Y') FINAL_DEST_CTRY,
+                (select c.location_name||' ('||c.location_code||')' from t_location_code c where c.location_id = inv.SRV_PRVDR_CITY_ID
+                        and c.active_status = 'Y') SRV_PRVDR_CITY,
+                 inv.INVOICE_DATE,inv.REFERENCE_INVOICE_NO,
+                ( CASE WHEN invoice_status = 3 AND is_cancelled_cn = 'Y' THEN 'Auto Approved-CN'
+                        WHEN invoice_status = 4  AND is_cancelled_cn = 'Y' THEN  'Approved-CN'
+                        ELSE fn_get_column_descriptions('T_INB_INVOICE', 'INVOICE_STATUS', invoice_status)
+                         END ) || '/' || (
+                    CASE WHEN status IN (220 ) THEN 'PDF Received'
+                        WHEN status IN ( 222 ) THEN 'PDF not received'
+                        WHEN status IN ( 210 ) THEN 'Received, Awaiting PDF'
+                        WHEN status IN ( 240, 245, 250, 300, 310, 320, 330 ) THEN 'In Process'
+                        WHEN status IN ( 241, 311, 312, 313, 341 ) THEN 'In Process (Error)'
+                        WHEN status IN ( 500, 510, 600 ) THEN 'Publish in Process'
+                        WHEN status IN ( 501, 601, 602 ) THEN 'Publish (Error)'
+                        WHEN status = 610 THEN 'Sent to SAP'
+                        WHEN status = 246 THEN 'Awaiting ION Update'
+                        WHEN status = 247 THEN 'Missing PO'
+                        ELSE fn_get_column_descriptions('T_INB_INVOICE', 'STATUS', status)
+                         END ) invoice_status,
+                         error_message, validation_notes, notes
+				FROM 	t_inb_invoice inv
+			WHERE  UPPER(TRIM(service_provider)) IN (SELECT UPPER(TRIM(vendor_name)) FROM t_vendor WHERE vendor_id=:new.vendor_id)
+				   AND final_dest_ctry_id = :new.final_dest_ctry_id
+				   AND srv_prvdr_city_id  = :new.srv_prvdr_city_id
+				   AND currency_id		  = :new.currency_id
+				   AND active_status      = 'Y'
+				   AND inv_version = pkg_common_util.v_inb_inv_version_def
+				   AND service_provider_code<>:new.vendor_no
+				   AND status >=500) LOOP
+                        INSERT INTO T_VENDOR_ERROR_LOG(INV_ID, INVOICE_NO, CARRIER, SHIPMODE, SHIPTYPE, INVOICE_DATE,
+                                    SERVICE_PROVIDER, CURRENCY, FINAL_DEST_CTRY, SRV_PRVDR_CITY, SERVICE_PROVIDER_CODE,
+                                    REFERENCE_INVOICE_NO, INVOICE_STATUS, ERROR_MESSAGE, VALIDATION_NOTES, NOTES)
+                        VALUES(inv.INV_ID,inv.INVOICE_NO,inv.CARRIER,inv.SHIPMODE,inv.SHIPTYPE,inv.INVOICE_DATE,
+                                        inv.SERVICE_PROVIDER, inv.CURRENCY , inv.FINAL_DEST_CTRY, inv.SRV_PRVDR_CITY, inv.SERVICE_PROVIDER_CODE,
+                                           inv.REFERENCE_INVOICE_NO,inv.INVOICE_STATUS,inv.ERROR_MESSAGE,inv.VALIDATION_NOTES,inv.NOTES);
+                        COMMIT;
+             END LOOP;
+		EXCEPTION
+			WHEN OTHERS THEN
+				NULL;
+		END;
+
+		 lv_ven_err_count:=0;
+		 SELECT COUNT(*) INTO lv_ven_err_count FROM T_VENDOR_ERROR_LOG;
+
+			IF  lv_ven_err_count<>0  THEN
+				lv_error_message:='Failure';
+				RAISE le_exception;
+            ELSE
+                lv_error_message:='Success';
+			END IF;
+
+        -----------------start------------------
+        dbms_output.put_line('Entered U ');
+		BEGIN
+			 FOR inv in (
+				SELECT  INV_ID,INVOICE_NO,
+                (SELECT carrier_name FROM t_carrier WHERE inv.carrier_id = carrier_id ) CARRIER,
+                (SELECT SHIP_MODE FROM t_shipmode WHERE inv.ship_mode_id = ship_mode_id ) SHIPMODE,
+                (SELECT SHIPTYPE_CODE FROM t_shiptype WHERE inv.shiptype_id = shiptype_id ) SHIPTYPE,
+                inv.SERVICE_PROVIDER, inv.SERVICE_PROVIDER_CODE,
+                (select currency from t_currency cur where cur.currency_id = inv.currency_id and cur.active_status = 'Y') CURRENCY,
+                (select c.country_name||' ('||c.country_code||')' from t_country c where c.country_id = inv.final_dest_ctry_id
+                        and c.active_status = 'Y') FINAL_DEST_CTRY,
+                (select c.location_name||' ('||c.location_code||')' from t_location_code c where c.location_id = inv.SRV_PRVDR_CITY_ID
+                        and c.active_status = 'Y') SRV_PRVDR_CITY,
+                 inv.INVOICE_DATE,inv.REFERENCE_INVOICE_NO,
+                ( CASE WHEN invoice_status = 3 AND is_cancelled_cn = 'Y' THEN 'Auto Approved-CN'
+                        WHEN invoice_status = 4  AND is_cancelled_cn = 'Y' THEN  'Approved-CN'
+                        ELSE fn_get_column_descriptions('T_INB_INVOICE', 'INVOICE_STATUS', invoice_status)
+                         END ) || '/' || (
+                    CASE WHEN status IN (220 ) THEN 'PDF Received'
+                        WHEN status IN ( 222 ) THEN 'PDF not received'
+                        WHEN status IN ( 210 ) THEN 'Received, Awaiting PDF'
+                        WHEN status IN ( 240, 245, 250, 300, 310, 320, 330 ) THEN 'In Process'
+                        WHEN status IN ( 241, 311, 312, 313, 341 ) THEN 'In Process (Error)'
+                        WHEN status IN ( 500, 510, 600 ) THEN 'Publish in Process'
+                        WHEN status IN ( 501, 601, 602 ) THEN 'Publish (Error)'
+                        WHEN status = 610 THEN 'Sent to SAP'
+                        WHEN status = 246 THEN 'Awaiting ION Update'
+                        WHEN status = 247 THEN 'Missing PO'
+                        ELSE fn_get_column_descriptions('T_INB_INVOICE', 'STATUS', status)
+                         END ) invoice_status,
+                         error_message, validation_notes, notes
+				FROM 	t_inb_invoice inv
+			WHERE  	UPPER(TRIM(service_provider)) IN (SELECT UPPER(TRIM(vendor_name)) FROM t_vendor WHERE vendor_id=:old.vendor_id)
+						AND final_dest_ctry_id = :old.final_dest_ctry_id
+						AND srv_prvdr_city_id  = :old.srv_prvdr_city_id
+						AND currency_id		  = :old.currency_id
+						AND active_status      = 'Y'
+						AND inv_version = pkg_common_util.v_inb_inv_version_def
+						AND status >=500) LOOP
+                        INSERT INTO T_VENDOR_ERROR_LOG(INV_ID, INVOICE_NO, CARRIER, SHIPMODE, SHIPTYPE, INVOICE_DATE,
+                                    SERVICE_PROVIDER, CURRENCY, FINAL_DEST_CTRY, SRV_PRVDR_CITY, SERVICE_PROVIDER_CODE,
+                                    REFERENCE_INVOICE_NO, INVOICE_STATUS, ERROR_MESSAGE, VALIDATION_NOTES, NOTES)
+                        VALUES(inv.INV_ID,inv.INVOICE_NO,inv.CARRIER,inv.SHIPMODE,inv.SHIPTYPE,inv.INVOICE_DATE,
+                                        inv.SERVICE_PROVIDER, inv.CURRENCY , inv.FINAL_DEST_CTRY, inv.SRV_PRVDR_CITY, inv.SERVICE_PROVIDER_CODE,
+                                           inv.REFERENCE_INVOICE_NO,inv.INVOICE_STATUS,inv.ERROR_MESSAGE,inv.VALIDATION_NOTES,inv.NOTES);
+                         COMMIT;
+             END LOOP;
+		EXCEPTION
+			WHEN OTHERS THEN
+				NULL;
+		END;
+        lv_ven_err_count:=0;
+		 SELECT COUNT(*) INTO lv_ven_err_count FROM T_VENDOR_ERROR_LOG;
+
+			IF  lv_ven_err_count<>0  THEN
+				lv_error_message:='Failure';
+				RAISE le_exception;
+            ELSE
+                lv_error_message:='Success';
+			END IF;
+
+			--Make all records with Default Vendor Code
+			UPDATE 	t_inb_invoice inv
+			SET     service_provider_code = pkg_load_inbound_invoices.gv_def_vendor_no,
+					failed_reason		  = failed_reason||'| Vendor Number changed from '||service_provider_code||' to '||pkg_load_inbound_invoices.gv_def_vendor_no
+			WHERE   UPPER(TRIM(service_provider)) IN (SELECT UPPER(TRIM(vendor_name)) FROM t_vendor WHERE vendor_id=:old.vendor_id)
+					AND final_dest_ctry_id = :old.final_dest_ctry_id
+					AND srv_prvdr_city_id  = :old.srv_prvdr_city_id
+					AND currency_id		  = :old.currency_id
+					AND active_status      = 'Y'
+					AND inv_version = pkg_common_util.v_inb_inv_version_def;
+			COMMIT;
+        ---------------end---------------------
+
+
+		--dbms_output.put_line('final_dest_ctry_id '||:new.final_dest_ctry_id||' :new.vendor_id'||:new.vendor_id||':new.srv_prvdr_city_id'||:new.srv_prvdr_city_id||'::new.currency_id'||:new.currency_id);
+
+			--Make all records with Default Vendor Code
+			UPDATE 	t_inb_invoice inv
+			SET     service_provider_code = :new.vendor_no,
+					failed_reason		  = failed_reason||'| Vendor Number changed from '||service_provider_code||' to '||:new.vendor_no
+			WHERE   UPPER(TRIM(service_provider)) IN (SELECT UPPER(TRIM(vendor_name)) FROM t_vendor WHERE vendor_id=:new.vendor_id)
+					AND final_dest_ctry_id = :new.final_dest_ctry_id
+					AND srv_prvdr_city_id  = :new.srv_prvdr_city_id
+					AND currency_id		  = :new.currency_id
+					AND active_status      = 'Y'
+					AND inv_version = pkg_common_util.v_inb_inv_version_def;
+			COMMIT;
+
+	END IF;
+
+    IF ( (l_action = 'D') OR (l_action = 'I')) THEN
+		pr_inb_audit_data_insert
+		(
+		   p_user       => CASE l_action   WHEN 'D' THEN :old.MODIFIED_BY ELSE :new.CREATED_BY END,
+		   p_notes      => l_notes,
+		   p_action     => l_action,
+		   p_tbl_name   => 'T_VENDOR_MAP',
+		   p_vendor_map_id     => CASE l_action   WHEN 'D' THEN :old.vendor_map_id  ELSE :new.vendor_map_id  END
+		);
+
+    ELSIF l_action = 'U'   THEN
+
+		BEGIN
+			SELECT vendor_name INTO lv_old_vendor_name FROM t_vendor WHERE vendor_id=:old.vendor_id;
+		EXCEPTION
+			WHEN OTHERS THEN
+				NULL;
+		END;
+		BEGIN
+			SELECT vendor_name INTO lv_new_vendor_name FROM t_vendor WHERE vendor_id=:new.vendor_id;
+		EXCEPTION
+			WHEN OTHERS THEN
+				NULL;
+		END;
+
+		BEGIN
+			SELECT CURRENCY INTO lv_old_currency FROM t_currency WHERE currency_id=:old.currency_id;
+		EXCEPTION
+			WHEN OTHERS THEN
+				NULL;
+		END;
+
+		BEGIN
+			SELECT CURRENCY INTO lv_new_currency FROM t_currency WHERE currency_id=:new.currency_id;
+		EXCEPTION
+			WHEN OTHERS THEN
+				NULL;
+		END;
+
+		BEGIN
+			SELECT location_code||'-'||location_name INTO lv_old_service_city FROM t_location_code WHERE location_id=:old.srv_prvdr_city_id;
+		EXCEPTION
+			WHEN OTHERS THEN
+				NULL;
+		END;
+
+		BEGIN
+			SELECT location_code||'-'||location_name INTO lv_new_service_city FROM t_location_code WHERE location_id=:new.srv_prvdr_city_id;
+		EXCEPTION
+			WHEN OTHERS THEN
+				NULL;
+		END;
+
+		BEGIN
+			SELECT COUNTRY_CODE||'-'||COUNTRY_NAME INTO lv_old_final_ctry FROM t_country WHERE country_id=:old.final_dest_ctry_id;
+		EXCEPTION
+			WHEN OTHERS THEN
+				NULL;
+		END;
+
+		BEGIN
+			SELECT COUNTRY_CODE||'-'||COUNTRY_NAME INTO lv_new_final_ctry FROM t_country WHERE country_id=:new.final_dest_ctry_id;
+		EXCEPTION
+			WHEN OTHERS THEN
+				NULL;
+		END;
+
+         pr_inb_audit_data_insert (
+                                   p_old_val    => lv_old_vendor_name,
+                                   p_new_val    => lv_new_vendor_name,
+                                   p_column     => 'VENDOR_ID',
+                                   p_user       => :new.MODIFIED_BY,
+                                   p_notes      => l_notes,
+                                   p_action     => l_action,
+                                   p_tbl_name   => 'T_VENDOR_MAP',
+								   p_vendor_map_id     => :new.vendor_map_id
+								   );
+
+         pr_inb_audit_data_insert (
+                                   p_old_val    => lv_old_currency,
+                                   p_new_val    => lv_new_currency,
+                                   p_column     => 'CURRENCY_ID',
+                                   p_user       => :new.MODIFIED_BY,
+                                   p_notes      => l_notes,
+								   p_action     => l_action,
+                                   p_tbl_name   => 'T_VENDOR_MAP',
+								   p_vendor_map_id     => :new.vendor_map_id);
+
+         pr_inb_audit_data_insert (
+                                   p_old_val    => lv_old_final_ctry,
+                                   p_new_val    => lv_new_final_ctry,
+                                   p_column     => 'FINAL_DEST_CTRY_ID',
+                                   p_user       => :new.MODIFIED_BY,
+                                   p_notes      => l_notes,
+								   p_action     => l_action,
+                                   p_tbl_name   => 'T_VENDOR_MAP',
+								   p_vendor_map_id     => :new.vendor_map_id);
+
+         pr_inb_audit_data_insert (
+                                   p_old_val    => lv_old_service_city,
+                                   p_new_val    => lv_new_service_city,
+                                   p_column     => 'SRV_PRVDR_CITY_ID',
+                                   p_user       => :new.MODIFIED_BY,
+                                   p_notes      => l_notes,
+								    p_action     => l_action,
+                                   p_tbl_name   => 'T_VENDOR_MAP',
+								   p_vendor_map_id     => :new.vendor_map_id);
+         pr_inb_audit_data_insert (
+                                   p_old_val    => :OLD.VENDOR_NO,
+                                   p_new_val    => :NEW.VENDOR_NO,
+                                   p_column     => 'VENDOR_NO',
+                                   p_user       => :new.MODIFIED_BY,
+                                   p_notes      => l_notes,
+								    p_action     => l_action,
+                                   p_tbl_name   => 'T_VENDOR_MAP',
+								   p_vendor_map_id     => :new.vendor_map_id);
+
+         pr_inb_audit_data_insert (
+                                   p_old_val    => :OLD.ACTIVE_STATUS,
+                                   p_new_val    => :NEW.ACTIVE_STATUS,
+                                   p_column     => 'ACTIVE_STATUS',
+                                   p_user       => :new.MODIFIED_BY,
+                                   p_notes      => l_notes,
+								    p_action     => l_action,
+                                   p_tbl_name   => 'T_VENDOR_MAP',
+								   p_vendor_map_id     => :new.vendor_map_id);
+    END IF;
+	COMMIT;
+EXCEPTION
+   WHEN le_exception THEN
+   dbms_output.put_line('Exception raise');
+		Raise_Application_Error (-20021,lv_error_message);
+   WHEN OTHERS
+   THEN
+      Raise_Application_Error (-20020, 'Problem During Vendor Data Modification');
+END TRG_T_VENDOR_MAP;

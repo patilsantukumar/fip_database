@@ -1,0 +1,47 @@
+create or replace PACKAGE pkg_inb_status_reports
+IS
+	gv_process_id				NUMBER;
+	gv_count					NUMBER;
+	gv_job_id					NUMBER:=37;
+	gv_interface_name			VARCHAR2(30):='PKG_INB_STATUS_REPORTS';
+	PROCEDURE sp_inb_status_rpt_controller
+	(
+		pi_start_date				DATE,
+		pi_end_date					DATE DEFAULT NULL,
+		pi_user						VARCHAR2
+	);
+
+	PROCEDURE sp_status_report_main
+	(
+		pi_start_date				DATE,
+		pi_end_date					DATE,
+		pi_user						VARCHAR2
+	);
+
+
+	TYPE type_cum_status_report IS RECORD
+    (
+    cur_date                DATE,
+    stg_total_no_invoice         NUMBER(10,0),
+    stg_total_success_records    NUMBER(10,0),
+    stg_total_failed_records     NUMBER(10,0),
+    main_total_inv_recieved      NUMBER(10,0),
+    main_awaiting_pdf            NUMBER(10,0),
+    main_rejected_duplicate_rec  NUMBER(10,0),
+    main_assigned_no_rates       NUMBER(10,0),
+    main_assigned_other          NUMBER(10,0),
+    main_disputed         		 NUMBER(10,0),
+    main_cn_requested    		 NUMBER(10,0),
+    main_disputed_internal       NUMBER(10,0),
+    main_disputed_carrier        NUMBER(10,0),
+    main_auto_cn_requested       NUMBER(10,0),
+    main_Auto_approved           NUMBER(10,0),
+    main_approved                NUMBER(10,0),
+    main_total_approved 		 NUMBER(10,0),
+    main_Send_SAP           	 NUMBER(10,0)
+    );
+
+    TYPE cum_status_report_tab IS TABLE OF type_cum_status_report;
+    nt_cur_status_cum_val          cum_status_report_tab;
+
+END pkg_inb_status_reports;

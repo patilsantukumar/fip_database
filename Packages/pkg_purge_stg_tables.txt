@@ -1,0 +1,12 @@
+create or replace PACKAGE     PKG_PURGE_STG_TABLES
+IS
+   /***************************************************************************************************************************************************
+         NAME:          PKG_PURGE_STG_TABLES
+         PURPOSE:    To delete shipments from all the FIA staging tables based on the configured duration
+         REVISIONS:
+         VER            DATE                     AUTHOR                       DESCRIPTION
+         ---------  ----------                  ---------------       ------------------------------------
+         1.0        03/18/2015                 Suneeja               CREATED THIS PACKAGE SPEC.
+      ****************************************************************************************************************************************************/
+   PROCEDURE pr_delete_stg_archival_tables;
+END PKG_PURGE_STG_TABLES;

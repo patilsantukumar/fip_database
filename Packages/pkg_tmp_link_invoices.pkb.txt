@@ -1,0 +1,236 @@
+create or replace PACKAGE BODY PKG_TMP_LINK_INVOICES
+AS
+
+PROCEDURE pr_link_existing_invoices(pr_invoices	IN 	PKG_TMP_LINK_INVOICES.t_invoices)
+IS
+	TYPE t_link_invoice IS RECORD
+	(invoice_no		VARCHAR2(40), 
+	 shipment_date	DATE,  
+     container_no	VARCHAR2(40),
+	 bl_no  		VARCHAR2(40), 
+     cost_type_id	NUMBER,
+	 carrier_id		NUMBER,
+	 shiptype_id    NUMBER,
+	 cost_type_code VARCHAR2(40)
+	 );
+
+    TYPE r_link_invoice IS TABLE OF t_link_invoice;
+    v_link_invoice_rec  r_link_invoice;
+
+	invoices_array          t_invoices;
+    invoices_all_array      t_invoices;
+
+    v_linked_inv_row_cnt    NUMBER;
+	v_main_leg_costtype     VARCHAR2(100); 
+BEGIN
+	DBMS_OUTPUT.PUT_LINE('Linking Process Started ... ' ||TO_CHAR(SYSDATE,'YYYY-MM-DD HH24:MI:SS'));
+	DBMS_OUTPUT.PUT_LINE('Total Input Invoices --'||pr_invoices.COUNT);
+	FOR i IN 1 .. pr_invoices.COUNT LOOP
+		invoices_all_array := NULL;
+		--CONTAINER LINE ITEM starts
+		EXECUTE IMMEDIATE 
+		'SELECT inv.invoice_no, inv.shipment_date, cont.container_no, NULL, cont.cost_type_id, inv.carrier_id,inv.shiptype_id,cont.cost_type_code FROM T_INB_INVOICE inv, T_INB_INV_CONT_LINE_ITEM cont
+		 where inv.inv_id = cont.inv_id and inv.inv_version =1 and cont.inv_version=1 and inv.active_status=''Y'' and cont.active_status = ''Y''
+		 and inv.inv_id = :1'
+		BULK COLLECT INTO v_link_invoice_rec
+		USING pr_invoices(i);
+
+		FOR idx in 1 .. v_link_invoice_rec.COUNT LOOP
+			select inv.inv_id BULK COLLECT INTO invoices_array FROM t_inb_invoice inv, t_inb_inv_cont_line_item cont
+			where inv.inv_id = cont.inv_id
+			and inv.active_status = pkg_common_util.v_y_status and CONT.ACTIVE_STATUS = pkg_common_util.v_y_status
+			and inv.inv_version = pkg_common_util.v_inb_inv_version_def and CONT.INV_VERSION = pkg_common_util.v_inb_inv_version_def
+			and inv.IS_CANCELLED_CN IS NULL	and inv.inv_credit_note_indicator = pkg_common_util.v_inv_indicator
+			and cont.container_no= v_link_invoice_rec(idx).container_no
+			and cont.cost_type_id = v_link_invoice_rec(idx).cost_type_id
+			and inv.invoice_no <> v_link_invoice_rec(idx).invoice_no
+			and CASE WHEN v_link_invoice_rec(idx).shiptype_id = 6 AND v_link_invoice_rec(idx).cost_type_id=20 THEN v_link_invoice_rec(idx).cost_type_code ELSE '1' END=
+				CASE WHEN v_link_invoice_rec(idx).shiptype_id = 6 AND v_link_invoice_rec(idx).cost_type_id=20 THEN cont.cost_type_code ELSE '1' END
+			--and inv.carrier_id = v_link_invoice_rec(idx).carrier_id
+			and (select NVL(sum(cont1.split_ratio),0) from t_inb_invoice inv1, t_inb_inv_cont_line_item cont1
+				where inv1.inv_id = cont1.inv_id
+				 and cont1.container_no = cont.container_no and cont1.cost_type_id = cont.cost_type_id
+				 and cont1.active_status = pkg_common_util.v_y_status and INV1.ACTIVE_STATUS = pkg_common_util.v_y_status
+				 and CONT1.INV_VERSION = pkg_common_util.v_inb_inv_version_def and inv1.inv_version =pkg_common_util.v_inb_inv_version_def
+				 and INV1.IS_CANCELLED_CN IS NULL
+				 and CASE WHEN v_link_invoice_rec(idx).shiptype_id = 6 AND v_link_invoice_rec(idx).cost_type_id=20 THEN v_link_invoice_rec(idx).cost_type_code ELSE '1' END=
+					 CASE WHEN v_link_invoice_rec(idx).shiptype_id = 6 AND v_link_invoice_rec(idx).cost_type_id=20 THEN cont1.cost_type_code ELSE '1' END
+				 --and inv1.invoice_no <> v_link_invoice_rec(idx).invoice_no
+				 and v_link_invoice_rec(idx).shipment_date BETWEEN inv1.SHIPMENT_DATE - 60 and inv1.SHIPMENT_DATE + 60)
+				 > (pkg_common_util.v_split_ratio_1 + 0.02)
+			and v_link_invoice_rec(idx).shipment_date BETWEEN inv.SHIPMENT_DATE - 60 and inv.SHIPMENT_DATE + 60
+			;
+
+			IF invoices_all_array IS NULL THEN invoices_all_array := invoices_array;
+			ELSE invoices_all_array := invoices_all_array MULTISET UNION invoices_array;
+			END IF;
+		END LOOP;
+		--CONTAINER LINE ITEM ends
+		----------------------------------------------------------------------------------------------------------------------------
+		--BL LINE ITEM starts
+		EXECUTE IMMEDIATE 
+		'SELECT inv.invoice_no, inv.shipment_date, NULL, bl.bl_no, bl.cost_type_id, inv.carrier_id,inv.shiptype_id,bl.cost_type_code FROM T_INB_INVOICE inv, T_INB_INV_BL_LINE_ITEM bl
+		 where inv.inv_id = bl.inv_id and inv.inv_version =1 and bl.inv_version=1 and inv.active_status=''Y'' and bl.active_status = ''Y''
+		 and inv.inv_id = :1'
+		BULK COLLECT INTO v_link_invoice_rec
+		USING pr_invoices(i);
+
+		v_main_leg_costtype:='216,217,229,230,231,232';
+
+		FOR idx in 1 .. v_link_invoice_rec.COUNT LOOP
+			select inv.inv_id BULK COLLECT INTO invoices_array FROM t_inb_invoice inv, t_inb_inv_bl_line_item bl
+			where inv.inv_id = bl.inv_id
+			and inv.active_status = pkg_common_util.v_y_status and bl.ACTIVE_STATUS = pkg_common_util.v_y_status
+			and inv.inv_version = pkg_common_util.v_inb_inv_version_def and bl.INV_VERSION = pkg_common_util.v_inb_inv_version_def
+			and inv.IS_CANCELLED_CN IS NULL	and inv.inv_credit_note_indicator = pkg_common_util.v_inv_indicator
+			and CASE WHEN instr(','||v_main_leg_costtype||',' , ','||cost_type_id||',')>0
+                THEN substr(bl.bl_no,0,length(bl.bl_no) -2)
+                ELSE bl.bl_no END
+                =
+                CASE WHEN instr(','||v_main_leg_costtype||',' , ','||cost_type_id||',')>0
+                THEN substr(v_link_invoice_rec(idx).bl_no,0,length(v_link_invoice_rec(idx).bl_no) -2)
+                ELSE v_link_invoice_rec(idx).bl_no END
+			and bl.cost_type_id = v_link_invoice_rec(idx).cost_type_id
+			and inv.invoice_no <> v_link_invoice_rec(idx).invoice_no
+			--and inv.carrier_id = v_link_invoice_rec(idx).carrier_id
+			and (select NVL(sum(bl1.split_ratio),0) from t_inb_invoice inv1, t_inb_inv_bl_line_item bl1
+				where inv1.inv_id = bl1.inv_id
+				 and CASE WHEN instr(','||v_main_leg_costtype||',' , ','||cost_type_id||',')>0
+                     THEN substr(bl1.bl_no,0,length(bl1.bl_no) -2)
+                     ELSE bl1.bl_no END
+                     =
+                     CASE WHEN instr(','||v_main_leg_costtype||',' , ','||cost_type_id||',')>0
+                     THEN substr(v_link_invoice_rec(idx).bl_no,0,length(v_link_invoice_rec(idx).bl_no) -2)
+                     ELSE v_link_invoice_rec(idx).bl_no END
+                 and bl1.cost_type_id = bl.cost_type_id
+				 and bl1.active_status = pkg_common_util.v_y_status and INV1.ACTIVE_STATUS = pkg_common_util.v_y_status
+				 and bl1.INV_VERSION = pkg_common_util.v_inb_inv_version_def and inv1.inv_version = pkg_common_util.v_inb_inv_version_def
+				 and INV1.IS_CANCELLED_CN IS NULL
+				 --and inv1.invoice_no <> v_link_invoice_rec(idx).invoice_no
+				 )
+				 > (pkg_common_util.v_split_ratio_1 + 0.02);     
+
+			IF invoices_all_array IS NULL THEN invoices_all_array := invoices_array;
+			ELSE invoices_all_array := invoices_all_array MULTISET UNION invoices_array;
+			END IF;   
+		END LOOP;
+		--BL LINE ITEM ends
+		----------------------------------------------------------------------------------------------------------------------------
+		IF invoices_all_array IS NOT NULL THEN
+			FOR idx2 in 1 ..invoices_all_array.COUNT LOOP
+				DBMS_OUTPUT.PUT_LINE('Source --'||pr_invoices(i)||'  Linked --'||invoices_all_array(idx2));
+				SELECT COUNT(1) INTO v_linked_inv_row_cnt FROM T_INB_INVOICE_LINKING WHERE  
+				(SOURCE_INV_ID = pr_invoices(i) AND LINKED_INV_ID = invoices_all_array(idx2))
+				OR
+				(SOURCE_INV_ID = invoices_all_array(idx2) AND LINKED_INV_ID = pr_invoices(i));
+
+				IF v_linked_inv_row_cnt =0 THEN
+					INSERT INTO T_INB_INVOICE_LINKING(SOURCE_INV_ID,LINKED_INV_ID)VALUES (pr_invoices(i),invoices_all_array(idx2)); 
+				END IF;
+			END LOOP;
+		END IF;
+	END LOOP;
+	COMMIT;
+
+EXCEPTION 
+	WHEN OTHERS THEN 
+		DBMS_OUTPUT.PUT_LINE('Exception occured--- ' ||SQLERRM);
+END pr_link_existing_invoices;
+
+
+
+PROCEDURE pr_revalidate_existing_invoice
+	(pr_invoices	IN 	PKG_TMP_LINK_INVOICES.t_invoices)
+IS
+	v_process_id              NUMBER;
+BEGIN
+	v_process_id           := sq_job_id.NEXTVAL;
+
+	FORALL idx IN 1 .. pr_invoices.COUNT
+		UPDATE t_inb_invoice
+		    SET job_id = v_process_id,
+			    last_modified_by = 'PKG_INB_INV_LEGAL_VERIFICATION',
+			    status = CASE WHEN status = pkg_common_util.g_po_missing_material_ctry THEN status
+							 WHEN po_missing_date IS NOT NULL AND inv_credit_note_indicator = 'ZZ' THEN pkg_common_util.v_inb_inv_matching_completed
+							 WHEN po_missing_date IS NOT NULL AND inv_credit_note_indicator = '00' THEN pkg_common_util.g_cost_split_sts
+							 ELSE pkg_common_util.v_inb_inv_received_pdf END, 
+			    modification_date = sysdate,
+			    revalidate_status = 'P',
+			    market_user_grp_id = CASE WHEN po_missing_date IS NOT NULL THEN market_user_grp_id ELSE NULL END,
+			    invoice_status = NULL
+		    WHERE inv_id = pr_invoices (idx);
+
+	FORALL idx IN 1 .. pr_invoices.COUNT
+		DELETE t_inb_notifications
+		WHERE (invoice_no , carrier , TRUNC(CREATED_DATE)) IN (
+		SELECT invoice_no , fn_get_common_description ( carrier_ID , 'CARRIER') , TRUNC(SYSDATE) FROM
+		t_inb_invoice WHERE inv_id = pr_invoices(idx));
+	COMMIT;
+
+	FORALL idx IN 1 .. pr_invoices.COUNT
+	DELETE t_inb_inv_po_line_item item
+	WHERE  inv_id = pr_invoices(idx)
+		   AND active_status = pkg_common_util.v_n_status
+		   AND EXISTS (SELECT 1 FROM t_inb_invoice inv WHERE inv.status = pkg_common_util.v_inb_inv_received_pdf
+		   AND inv.inv_id = item.inv_id AND inv.inv_id = pr_invoices(idx));
+	COMMIT;
+
+	FORALL idx IN 1 .. pr_invoices.COUNT
+	DELETE t_inb_inv_po po
+	WHERE  inv_id = pr_invoices(idx)
+		   AND active_status = pkg_common_util.v_n_status
+		   AND EXISTS (SELECT 1 FROM t_inb_invoice inv WHERE inv.status = pkg_common_util.v_inb_inv_received_pdf
+		   AND inv.inv_id = po.inv_id AND inv.inv_id = pr_invoices(idx));
+	COMMIT;
+
+
+	FORALL idx IN 1 .. pr_invoices.COUNT
+	UPDATE t_inb_inv_po po
+	SET	   active_status = pkg_common_util.v_n_status
+	WHERE  inv_id = pr_invoices(idx)
+		   AND active_status = pkg_common_util.g_active_sts
+		   AND EXISTS (SELECT 1 FROM t_inb_invoice inv WHERE inv.status = pkg_common_util.v_inb_inv_received_pdf
+		   AND inv.inv_id = po.inv_id AND inv.inv_id = pr_invoices(idx))						   ;
+	COMMIT;
+
+	FORALL idx IN 1 .. pr_invoices.COUNT
+	UPDATE t_inb_inv_po_line_item item
+	SET	   active_status = pkg_common_util.v_n_status
+	WHERE  inv_id = pr_invoices(idx)
+		   AND active_status = pkg_common_util.g_active_sts
+		   AND EXISTS (SELECT 1 FROM t_inb_invoice inv WHERE inv.status = pkg_common_util.v_inb_inv_received_pdf
+		   AND inv.inv_id = item.inv_id AND inv.inv_id = pr_invoices(idx))						   ;
+	COMMIT;
+
+	 PKG_COST_SPLIT_ACROSS_PO.sp_cost_spliting_po ( v_process_id ) ;
+
+    FORALL idx IN 1 .. pr_invoices.COUNT
+	DELETE t_inb_inv_po_line_item
+	WHERE  inv_id = pr_invoices(idx) AND active_status = pkg_common_util.v_n_status;
+	COMMIT;
+
+	FORALL idx IN 1 .. pr_invoices.COUNT
+	DELETE t_inb_inv_po
+	WHERE  inv_id = pr_invoices(idx) AND active_status = pkg_common_util.v_n_status;
+	COMMIT;
+
+
+	PKG_INB_INV_COST_CALCULATION.pr_cost_type_validation ( v_process_id );
+	PKG_INB_INV_COST_CALCULATION.pr_cost_calculation ( v_process_id ) ;
+	PKG_INB_INV_MATCHING.pr_invoice_validation ( v_process_id ) ;
+	PKG_INB_INV_MATCHING.sp_inb_inv_matching_main ( v_process_id ) ;
+	PKG_INB_INV_LEGAL_VERIFICATION.pr_inv_final_processing ( v_process_id ) ;
+
+    FORALL idx IN 1 .. pr_invoices.COUNT
+        UPDATE t_inb_invoice
+			SET last_modified_by = 'PKG_INB_INV_LEGAL_VERIFICATION',
+				modification_date = sysdate,
+                revalidate_status = NULL
+        WHERE inv_id = pr_invoices (idx);
+	COMMIT;	
+
+EXCEPTION WHEN OTHERS THEN NULL;	
+
+END pr_revalidate_existing_invoice;	
+
+END PKG_TMP_LINK_INVOICES;
